@@ -49,6 +49,7 @@ type runner struct {
 	clock        clock
 	pollInterval time.Duration
 	stdout       io.Writer
+	stderr       io.Writer
 }
 
 var messagesModelPattern = regexp.MustCompile(`^claude-[a-z0-9-]{1,60}$`)
@@ -81,7 +82,7 @@ func main() {
 	auth := claudeauth.NewFederation(claude.DefaultBaseURL, http.DefaultClient, claudeauth.ConfigFromEnv())
 	r := runner{
 		api: claude.New(claude.DefaultBaseURL, http.DefaultClient, auth), auth: auth,
-		clock: wallClock{}, pollInterval: 10 * time.Second, stdout: os.Stdout,
+		clock: wallClock{}, pollInterval: 10 * time.Second, stdout: os.Stdout, stderr: os.Stderr,
 	}
 	store, err := factorystate.FromEnv(http.DefaultClient)
 	if err != nil {

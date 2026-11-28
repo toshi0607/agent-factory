@@ -12,8 +12,10 @@ When shared state is configured, Cloud Storage holds two objects.
 collecting and while waiting, and asks an active session to stop when the flag
 is set. On successful collection or explicit `cleanup`, the work service
 account can remove the matching record once the session is gone or settled.
-The reflect gate checks the stop flag on each workflow attempt before reflect
-can run.
+Reflect requires the gate job from the same attempt because that job checks
+the stop flag when state is configured. Re-running only failed jobs is refused
+by design.
+If reflect fails, re-run all jobs to start a new unit of work.
 
 ## Recover a stale record
 

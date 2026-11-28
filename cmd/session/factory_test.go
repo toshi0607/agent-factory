@@ -554,30 +554,47 @@ func TestWorkerRechecksStopFlagWhileWaiting(t *testing.T) {
 
 func TestCleanupKeepsRecordUntilSessionSettles(t *testing.T) {
 	for _, tc := range []struct {
-		name, status, afterInterrupt, failingResource string
-		wantKept                                      bool
+		name, status, afterInterrupt, afterDelete, failingResource string
+		deleteStatus, rereadStatus                                 int
+		wantKept                                                   bool
 	}{
-		{"running session delete fails", "running", "", "session", true},
-		{"settled session delete fails", "terminated", "", "session", false},
-		{"session settles after interrupt", "running", "idle", "session", false},
-		{"environment delete fails", "idle", "", "environment", false},
+		{"running session delete fails", "running", "", "running", "session", 400, 200, true},
+		{"session started after initial idle", "idle", "", "running", "session", 400, 200, true},
+		{"session still idle after failed delete", "idle", "", "idle", "session", 400, 200, true},
+		{"session gone after failed delete", "idle", "", "", "session", 400, 404, false},
+		{"session read fails after failed delete", "idle", "", "", "session", 400, 403, true},
+		{"settled session delete fails", "terminated", "", "terminated", "session", 400, 200, false},
+		{"session settles after interrupt", "running", "idle", "idle", "session", 400, 200, true},
+		{"session deleted", "idle", "", "", "", 204, 0, false},
+		{"session already absent on delete", "idle", "", "", "", 404, 0, false},
+		{"environment delete fails", "idle", "", "", "environment", 204, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := testClock()
 			s := sessionState(clock.Now())
 			factory := &fakeFactory{record: &factorystate.InProgress{WorkID: s.WorkID}}
 			status := tc.status
+			deleted := false
+			rereads := 0
 			r := testRunner(func(req *http.Request) (int, string) {
 				switch {
 				case req.Method == http.MethodGet && req.URL.Path == "/v1/sessions/"+s.SessionID:
+					if deleted {
+						rereads++
+						return tc.rereadStatus, fmt.Sprintf(`{"status":%q}`, tc.afterDelete)
+					}
 					return 200, fmt.Sprintf(`{"status":%q}`, status)
 				case req.Method == http.MethodPost && req.URL.Path == "/v1/sessions/"+s.SessionID+"/events":
+					if settled(tc.status) {
+						t.Error("interrupted a settled session")
+					}
 					if tc.afterInterrupt == "" {
 						return 400, "{}"
 					}
 					status = tc.afterInterrupt
-				case tc.failingResource == "session" && req.Method == http.MethodDelete && req.URL.Path == "/v1/sessions/"+s.SessionID:
-					return 400, "{}"
+				case req.Method == http.MethodDelete && req.URL.Path == "/v1/sessions/"+s.SessionID:
+					deleted = true
+					return tc.deleteStatus, "{}"
 				case tc.failingResource == "environment" && strings.HasPrefix(req.URL.Path, "/v1/environments/"+s.EnvironmentID):
 					return 400, "{}"
 				}
@@ -585,10 +602,18 @@ func TestCleanupKeepsRecordUntilSessionSettles(t *testing.T) {
 			}, clock)
 			r.factory = factory
 			err := r.cleanup(t.Context(), s, "", false)
-			if err == nil || !strings.Contains(err.Error(), "could not remove "+tc.failingResource) ||
+			if (err != nil) != (tc.failingResource != "") ||
+				(err != nil && !strings.Contains(err.Error(), "could not remove "+tc.failingResource)) ||
 				errors.Is(err, errInProgressKept) != tc.wantKept ||
 				(factory.record != nil) != tc.wantKept {
 				t.Fatalf("cleanup = %v, record = %+v, want record kept: %v", err, factory.record, tc.wantKept)
+			}
+			wantRereads := 0
+			if tc.rereadStatus != 0 {
+				wantRereads = 1
+			}
+			if !deleted || rereads != wantRereads {
+				t.Fatalf("delete attempted = %t, re-reads = %d, want a delete and %d re-reads", deleted, rereads, wantRereads)
 			}
 			if tc.wantKept && !strings.Contains(err.Error(), "in-progress record kept: the session may still be running") {
 				t.Fatalf("cleanup error = %v", err)
@@ -739,26 +764,26 @@ func TestStateCommand(t *testing.T) {
 
 func TestStateRelease(t *testing.T) {
 	for _, tc := range []struct {
-		name, provided, stored, want string
-		endErr                       error
-		wantError                    bool
+		name, provided, stored, want, wantStderr string
+		endErr                                   error
+		wantError                                bool
 	}{
 		{name: "matching work ID", provided: "work-1", stored: "work-1", want: "{\"released\":true}\n"},
-		{name: "different work ID", provided: "work-1", stored: "work-2", want: "{\"released\":false}\n"},
-		{name: "no record", provided: "work-1", want: "{\"released\":false}\n"},
+		{name: "different work ID", provided: "work-1", stored: "work-2", want: "{\"released\":false}\n", wantStderr: "no record with this work id\n"},
+		{name: "no record", provided: "work-1", want: "{\"released\":false}\n", wantStderr: "no record with this work id\n"},
 		{name: "invalid work ID", provided: "bad ID", stored: "work-1", wantError: true},
 		{name: "missing work ID", stored: "work-1", wantError: true},
 		{name: "storage error", provided: "work-1", stored: "work-1", endErr: errors.New("storage unavailable"), wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var stdout bytes.Buffer
+			var stdout, stderr bytes.Buffer
 			stop := &factorystate.StopFlag{Reason: "paused"}
 			factory := &fakeFactory{stop: stop, endErr: tc.endErr}
 			if tc.stored != "" {
 				factory.record = &factorystate.InProgress{WorkID: tc.stored}
 			}
 			record := factory.record
-			r := runner{factory: factory, stdout: &stdout}
+			r := runner{factory: factory, stdout: &stdout, stderr: &stderr}
 			args := []string{"state", "release"}
 			if tc.provided != "" {
 				args = append(args, "-work-id", tc.provided)
@@ -766,6 +791,9 @@ func TestStateRelease(t *testing.T) {
 			err := r.run(t.Context(), args)
 			if (tc.wantError && exitCode(err) != exitStateError) || (!tc.wantError && err != nil) || stdout.String() != tc.want {
 				t.Fatalf("release = %v, %q", err, stdout.String())
+			}
+			if stderr.String() != tc.wantStderr {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), tc.wantStderr)
 			}
 			if tc.want == "{\"released\":true}\n" {
 				record = nil

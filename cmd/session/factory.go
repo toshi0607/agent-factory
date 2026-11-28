@@ -241,6 +241,9 @@ func (r runner) stateCommand(ctx context.Context, args []string) error {
 		}{released}); err != nil {
 			return &exitError{exitStateError, err}
 		}
+		if !released {
+			fmt.Fprintln(r.stderr, "no record with this work id")
+		}
 		return nil
 	default:
 		return &exitError{exitStateError, fmt.Errorf("unknown state subcommand %q", command)}

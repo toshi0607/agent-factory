@@ -52,7 +52,7 @@ func (r runner) cleanupResources(ctx context.Context, s state, status string, in
 		}
 	}
 
-	safeToEnd := s.SessionID == "" || settled(status)
+	safeToEnd := true
 	if s.SessionID != "" {
 		sessionExists := true
 		if status == "" {
@@ -61,19 +61,19 @@ func (r runner) cleanupResources(ctx context.Context, s state, status string, in
 			if err == nil {
 				status = session.Status
 			}
-			safeToEnd = !sessionExists || settled(status)
 		}
 		if sessionExists {
 			if !settled(status) && !interrupted {
 				if err := r.api.Interrupt(ctx, s.SessionID); err == nil {
-					session, err := r.awaitIdle(ctx, s.SessionID)
-					safeToEnd = safeToEnd || claude.IsNotFound(err) || (err == nil && settled(session.Status))
-				} else {
-					safeToEnd = safeToEnd || claude.IsNotFound(err)
+					_, _ = r.awaitIdle(ctx, s.SessionID)
 				}
 			}
 			err := r.api.DeleteSession(ctx, s.SessionID)
-			safeToEnd = safeToEnd || err == nil || claude.IsNotFound(err)
+			if r.factory != nil && err != nil && !claude.IsNotFound(err) {
+				// An idle session may still receive a start message that timed out.
+				session, readErr := r.api.GetSession(ctx, s.SessionID)
+				safeToEnd = claude.IsNotFound(readErr) || (readErr == nil && session.Status == "terminated")
+			}
 			report("session", s.SessionID, err)
 		}
 	}

@@ -22,17 +22,17 @@ func TestPush(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name, remoteRef, reason      string
-		change                       func(*commitResult, []string)
-		defaultBranch, optIn, noHook bool
-		unbornHead                   bool
+		name, remoteRef, reason       string
+		change                        func(*commitResult, []string)
+		defaultBranch, optOut, noHook bool
+		unbornHead                    bool
 	}{
 		{name: "absent ref"},
 		{name: "ref at base", remoteRef: f.base},
 		{name: "local path without test hook", noHook: true, reason: "remote is not allowed"},
-		{name: "default branch rejected", remoteRef: f.base, defaultBranch: true, reason: "target ref is the default branch"},
-		{name: "default branch opted in", remoteRef: f.base, defaultBranch: true, optIn: true},
-		{name: "no advertised default branch", unbornHead: true, reason: "cannot determine remote default branch"},
+		{name: "default branch rejected", remoteRef: f.base, defaultBranch: true, optOut: true, reason: "target ref is the default branch"},
+		{name: "default branch opted in", remoteRef: f.base, defaultBranch: true},
+		{name: "no advertised default branch", unbornHead: true, optOut: true, reason: "cannot determine remote default branch"},
 		{name: "moved ref", remoteRef: moved, reason: "target ref moved"},
 		{name: "SSH remote", reason: "remote is not allowed", change: setRemote("ssh://github.com/toshi0607/google-cloud-emulator.git")},
 		{name: "other host", reason: "remote is not allowed", change: setRemote("https://evil.example/x.git")},
@@ -85,13 +85,13 @@ func TestPush(t *testing.T) {
 			result := reflected
 			resultPath, out := filepath.Join(dir, "commit.json"), filepath.Join(dir, "push.json")
 			policyPath := f.policy
-			if tc.optIn {
+			if tc.optOut {
 				data, err := os.ReadFile(f.policy)
 				if err != nil {
 					t.Fatal(err)
 				}
 				policyPath = filepath.Join(dir, "policy.yaml")
-				put(t, policyPath, string(data)+"  default_branch_allowed: true\n")
+				put(t, policyPath, strings.Replace(string(data), "  default_branch_allowed: true\n", "", 1))
 			}
 			args := []string{"push", "-policy", policyPath, "-product", f.product, "-result", resultPath,
 				"-remote", remote, "-target-ref", testTargetRef, "-out", out}

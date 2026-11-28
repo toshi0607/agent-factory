@@ -46,6 +46,7 @@ func TestReflectPathPatterns(t *testing.T) {
 }
 
 func TestReflectPolicyValidation(t *testing.T) {
+	const targetRefs = "target_refs: [refs/heads/factory-f0, refs/heads/main]"
 	data, err := os.ReadFile("../../policy/google-cloud-emulator.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -67,13 +68,13 @@ func TestReflectPolicyValidation(t *testing.T) {
 		{"missing generated outputs", "  generated_outputs:\n    - docs/coverage/*.md\n    - internal/protos/protos.gen.go\n    - services/register.gen.go\n    - services/*/elements.gen.go\n    - services/*/register.gen.go\n    - services/*/snapshot.json\n    - services/*/unimplemented.json\n", "", "reflect.generated_outputs is required"},
 		{"bad dependency", "dependency_files: [go.mod,", "dependency_files: ['[',", "reflect.dependency_files"},
 		{"bad protected", "- Makefile", "- /Makefile", "reflect.protected"},
-		{"missing target", "target_refs: [refs/heads/factory-f0]", "target_refs: []", "reflect.target_refs is required"},
-		{"target pattern", "target_refs: [refs/heads/factory-f0]", "target_refs: ['refs/heads/*']", "invalid exact ref"},
-		{"target shorthand", "target_refs: [refs/heads/factory-f0]", "target_refs: [factory-f0]", "invalid exact ref"},
-		{"target tag", "target_refs: [refs/heads/factory-f0]", "target_refs: [refs/tags/factory-f0]", "invalid exact ref"},
-		{"target remote", "target_refs: [refs/heads/factory-f0]", "target_refs: [refs/remotes/origin/main]", "invalid exact ref"},
-		{"target empty branch", "target_refs: [refs/heads/factory-f0]", "target_refs: [refs/heads/]", "invalid exact ref"},
-		{"target traversal", "target_refs: [refs/heads/factory-f0]", "target_refs: [refs/heads/../factory-f0]", "invalid exact ref"},
+		{"missing target", targetRefs, "target_refs: []", "reflect.target_refs is required"},
+		{"target pattern", targetRefs, "target_refs: ['refs/heads/*']", "invalid exact ref"},
+		{"target shorthand", targetRefs, "target_refs: [factory-f0]", "invalid exact ref"},
+		{"target tag", targetRefs, "target_refs: [refs/tags/factory-f0]", "invalid exact ref"},
+		{"target remote", targetRefs, "target_refs: [refs/remotes/origin/main]", "invalid exact ref"},
+		{"target empty branch", targetRefs, "target_refs: [refs/heads/]", "invalid exact ref"},
+		{"target traversal", targetRefs, "target_refs: [refs/heads/../factory-f0]", "invalid exact ref"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Decode(strings.NewReader(strings.Replace(string(data), tc.field, tc.value, 1)))
@@ -98,6 +99,15 @@ func TestReflectPolicyPermissions(t *testing.T) {
 		!p.RoleMayWrite("fixer", "services/pubsub/state.go") || !p.TargetRefAllowed("refs/heads/factory-f0") ||
 		p.TargetRefAllowed("refs/heads/factory-f0/extra") || !p.Protected("Makefile") {
 		t.Fatal("unexpected checked-in permissions")
+	}
+	if !p.TargetRefAllowed("refs/heads/main") || !p.Reflect.DefaultBranchAllowed || len(p.Reflect.TargetRefs) != 2 {
+		t.Fatal("expected exactly factory-f0 and main with default-branch pushes enabled")
+	}
+	if _, ok := p.Roles["fixer-pinned"]; ok {
+		t.Error("PoC role fixer-pinned is still configured")
+	}
+	if _, ok := p.Egress["gomod-pinned"]; ok {
+		t.Error("PoC egress group gomod-pinned is still configured")
 	}
 
 	p.Reflect.Protected = nil

@@ -122,6 +122,20 @@ if workflow_file == reflect_file:
     if (first.get("id") != "verify-gate" or first.get("shell") != "bash" or "if" in first or "continue-on-error" in first or
             first.get("env") != {"GATE_ATTEMPT": "${{ needs.gate.outputs.attempt }}", "RUN_ATTEMPT": "${{ github.run_attempt }}"}):
         fail(workflow_file, "verify the gate attempt and OIDC isolation in the first reflect step")
+    allowed_always = ["Upload reflect artifacts", "Summarize reflect"]
+    for name, job in jobs.items():
+        if "continue-on-error" in job:
+            fail(workflow_file, f"remove continue-on-error from job {name}")
+        for index, step in enumerate(job.get("steps", []), 1):
+            if "continue-on-error" in step:
+                fail(workflow_file, f"remove continue-on-error from step {index} of job {name}")
+            if "if" in step:
+                step_name = step.get("name")
+                # The exempt steps run last, so an exempt name cannot cover the commit or the push.
+                if (name != "reflect" or step["if"] != "always()" or step_name not in allowed_always or
+                        index <= len(job["steps"]) - 2 or step.get("id") is not None):
+                    fail(workflow_file, f"remove if from step {index} of job {name}")
+                allowed_always.remove(step_name)
     pushes = [step for step in steps if step.get("id") == "push"]
     auth = pushes[0].get("env", {}).get("GITHUB_TOKEN") if len(pushes) == 1 else None
     token = re.compile(r"""\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\s*(?:\.\s*github_token\b|\[\s*['"]github_token['"]\s*\]))""", re.I)
@@ -317,6 +331,18 @@ if workflow_file == reflect_file
          first["env"] == {"GATE_ATTEMPT" => "${{ needs.gate.outputs.attempt }}", "RUN_ATTEMPT" => "${{ github.run_attempt }}"}
     abort "#{workflow_file}: verify the gate attempt and OIDC isolation in the first reflect step"
   end
+  allowed_always = ["Upload reflect artifacts", "Summarize reflect"]
+  jobs.each do |name, job|
+    abort "#{workflow_file}: remove continue-on-error from job #{name}" if job.key?("continue-on-error")
+    job.fetch("steps", []).each.with_index(1) do |step, index|
+      abort "#{workflow_file}: remove continue-on-error from step #{index} of job #{name}" if step.key?("continue-on-error")
+      # The exempt steps run last, so an exempt name cannot cover the commit or the push.
+      if step.key?("if") && !(name == "reflect" && step["if"] == "always()" && index > job["steps"].length - 2 &&
+                              !step.key?("id") && allowed_always.delete(step["name"]))
+        abort "#{workflow_file}: remove if from step #{index} of job #{name}"
+      end
+    end
+  end
   pushes = steps.select { |step| step["id"] == "push" }
   auth = pushes.first.dig("env", "GITHUB_TOKEN") if pushes.size == 1
   token = /\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\s*(?:\.\s*github_token\b|\[\s*['"]github_token['"]\s*\]))/i
@@ -446,7 +472,7 @@ BASH
 )
 reflect_gate_guard=$(cat <<'BASH'
 if [[ -z "$GATE_ATTEMPT" || "$GATE_ATTEMPT" != "$RUN_ATTEMPT" ]]; then
-  printf 're-run all jobs so that the stop flag is checked again\n' >&2
+  printf 'the reflect job must run in the same attempt as its gate: re-run all jobs\n' >&2
   exit 1
 fi
 if [[ ${ACTIONS_ID_TOKEN_REQUEST_URL+x} ]]; then
