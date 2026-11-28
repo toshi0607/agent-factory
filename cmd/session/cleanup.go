@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/toshi0607/agent-factory/internal/cfsandbox"
 	"github.com/toshi0607/agent-factory/internal/claude"
 )
+
+var errInProgressKept = errors.New("in-progress record kept: the session may still be running")
 
 func (r runner) cleanupAfterRun(ctx context.Context, s state, status string, interrupted bool) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
@@ -15,22 +18,32 @@ func (r runner) cleanupAfterRun(ctx context.Context, s state, status string, int
 	return r.cleanup(ctx, s, status, interrupted)
 }
 
-// cleanup removes the unit's resources and then, as a best effort, its
-// in-progress record.
+// cleanup removes the unit's resources and ends its record once the session
+// is confirmed gone or settled.
 func (r runner) cleanup(ctx context.Context, s state, status string, interrupted bool) error {
-	return errors.Join(r.cleanupResources(ctx, s, status, interrupted), r.endUnit(ctx, s.WorkID))
+	safeToEnd, err := r.cleanupResources(ctx, s, status, interrupted)
+	if !safeToEnd && r.factory != nil {
+		return errors.Join(err, errInProgressKept)
+	}
+	return errors.Join(err, r.endUnit(ctx, s.WorkID))
 }
 
-func (r runner) cleanupResources(ctx context.Context, s state, status string, interrupted bool) error {
+func (r runner) cleanupResources(ctx context.Context, s state, status string, interrupted bool) (bool, error) {
 	if s.Candidate == workerCandidate {
 		client, err := r.workerClient()
 		if err != nil {
-			return err
+			return false, err
 		}
 		if err := client.Delete(ctx, s.WorkID); err != nil {
-			return fmt.Errorf("delete worker run: %w", err)
+			confirmed := workerRunSettled(status)
+			if r.factory != nil && !confirmed {
+				run, statusErr := client.Status(ctx, s.WorkID)
+				confirmed = cfsandbox.IsNotFound(statusErr) ||
+					(statusErr == nil && run.ID == s.WorkID && workerRunSettled(run.State))
+			}
+			return confirmed, fmt.Errorf("delete worker run: %w", err)
 		}
-		return nil
+		return true, nil
 	}
 	var errs []error
 	report := func(resource, id string, err error) {
@@ -39,20 +52,29 @@ func (r runner) cleanupResources(ctx context.Context, s state, status string, in
 		}
 	}
 
+	safeToEnd := s.SessionID == "" || settled(status)
 	if s.SessionID != "" {
 		sessionExists := true
 		if status == "" {
 			session, err := r.api.GetSession(ctx, s.SessionID)
-			status = session.Status
 			sessionExists = !claude.IsNotFound(err)
+			if err == nil {
+				status = session.Status
+			}
+			safeToEnd = !sessionExists || settled(status)
 		}
 		if sessionExists {
 			if !settled(status) && !interrupted {
 				if err := r.api.Interrupt(ctx, s.SessionID); err == nil {
-					_, _ = r.awaitIdle(ctx, s.SessionID)
+					session, err := r.awaitIdle(ctx, s.SessionID)
+					safeToEnd = safeToEnd || claude.IsNotFound(err) || (err == nil && settled(session.Status))
+				} else {
+					safeToEnd = safeToEnd || claude.IsNotFound(err)
 				}
 			}
-			report("session", s.SessionID, r.api.DeleteSession(ctx, s.SessionID))
+			err := r.api.DeleteSession(ctx, s.SessionID)
+			safeToEnd = safeToEnd || err == nil || claude.IsNotFound(err)
+			report("session", s.SessionID, err)
 		}
 	}
 	if s.AgentID != "" {
@@ -66,5 +88,9 @@ func (r runner) cleanupResources(ctx context.Context, s state, status string, in
 			report("file", id, r.api.DeleteFile(ctx, id))
 		}
 	}
-	return errors.Join(errs...)
+	return safeToEnd, errors.Join(errs...)
+}
+
+func workerRunSettled(status string) bool {
+	return status == "finished" || status == "lost" || status == "destroyed"
 }

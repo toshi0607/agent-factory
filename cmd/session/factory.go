@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"regexp"
 	"time"
 
 	"github.com/toshi0607/agent-factory/internal/factorystate"
@@ -25,11 +26,12 @@ const (
 // means state is not configured and no stage consults it.
 type factoryState interface {
 	Stopped(context.Context) (*factorystate.StopFlag, error)
+	StoppedOnce(context.Context) (*factorystate.StopFlag, error)
 	Stop(ctx context.Context, reason, setBy, workID string) (bool, error)
 	Begin(context.Context, factorystate.InProgress) (*factorystate.InProgress, error)
 	Update(context.Context, factorystate.InProgress, int64) error
 	Current(context.Context) (*factorystate.InProgress, int64, error)
-	End(context.Context, string) error
+	End(context.Context, string) (bool, error)
 }
 
 type exitError struct {
@@ -51,11 +53,15 @@ var errFactoryStopped = &exitError{exitStopped, errors.New("factory is stopped")
 
 // stopRequested reports whether the stop flag is set. A failed check is an
 // exit-code-2 error, which callers treat as "do not proceed".
-func (r runner) stopRequested(ctx context.Context) (bool, error) {
+func (r runner) stopRequested(ctx context.Context, once bool) (bool, error) {
 	if r.factory == nil {
 		return false, nil
 	}
-	flag, err := r.factory.Stopped(ctx)
+	check := r.factory.Stopped
+	if once {
+		check = r.factory.StoppedOnce
+	}
+	flag, err := check(ctx)
 	if err != nil {
 		return false, &exitError{exitStateError, fmt.Errorf("check the factory stop flag: %w", err)}
 	}
@@ -89,7 +95,7 @@ func (r runner) pollStop(ctx context.Context, w *stopWatch) (bool, error) {
 		return false, nil
 	}
 	w.checked, w.lastCheck = true, now
-	stopped, err := r.stopRequested(ctx)
+	stopped, err := r.stopRequested(ctx, true)
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -106,12 +112,14 @@ func (r runner) pollStop(ctx context.Context, w *stopWatch) (bool, error) {
 }
 
 func (r runner) checkNotStopped(ctx context.Context) error {
-	stopped, err := r.stopRequested(ctx)
+	stopped, err := r.stopRequested(ctx, false)
 	if err == nil && stopped {
 		return errFactoryStopped
 	}
 	return err
 }
+
+var runNumberPattern = regexp.MustCompile(`^[0-9]+$`)
 
 func (r runner) beginUnit(ctx context.Context, s state) error {
 	if r.factory == nil {
@@ -130,7 +138,14 @@ func (r runner) beginUnit(ctx context.Context, s state) error {
 		if !factorystate.ValidWorkID(id) {
 			id = "<invalid work ID>"
 		}
-		return &exitError{exitInProgress, fmt.Errorf("another unit is in progress: %s", id)}
+		runID, attempt := existing.RunID, existing.RunAttempt
+		if !runNumberPattern.MatchString(runID) {
+			runID = "<unavailable>"
+		}
+		if !runNumberPattern.MatchString(attempt) {
+			attempt = "<unavailable>"
+		}
+		return &exitError{exitInProgress, fmt.Errorf("another unit is in progress: work_id=%s run_id=%s run_attempt=%s", id, runID, attempt)}
 	}
 	return nil
 }
@@ -160,7 +175,7 @@ func (r runner) endUnit(ctx context.Context, workID string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
-	if err := r.factory.End(ctx, workID); err != nil {
+	if _, err := r.factory.End(ctx, workID); err != nil {
 		return fmt.Errorf("end the in-progress record: %w", err)
 	}
 	return nil
@@ -168,7 +183,7 @@ func (r runner) endUnit(ctx context.Context, workID string) error {
 
 func (r runner) stateCommand(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return &exitError{exitStateError, errors.New("usage: session state <check|stop>")}
+		return &exitError{exitStateError, errors.New("usage: session state <check|stop|release>")}
 	}
 	if r.factory == nil {
 		return &exitError{exitStateError, fmt.Errorf("factory state is not configured; set %s, %s, and %s",
@@ -209,6 +224,24 @@ func (r runner) stateCommand(ctx context.Context, args []string) error {
 			Stopped    bool `json:"stopped"`
 			AlreadySet bool `json:"already_set"`
 		}{true, already})
+	case "release":
+		workID := flags.String("work-id", "", "work ID to release")
+		if err := parseFlags(flags, args, workID); err != nil {
+			return &exitError{exitStateError, err}
+		}
+		if !factorystate.ValidWorkID(*workID) {
+			return &exitError{exitStateError, errors.New("invalid -work-id")}
+		}
+		released, err := r.factory.End(ctx, *workID)
+		if err != nil {
+			return &exitError{exitStateError, fmt.Errorf("release the in-progress record: %w", err)}
+		}
+		if err := json.NewEncoder(r.stdout).Encode(struct {
+			Released bool `json:"released"`
+		}{released}); err != nil {
+			return &exitError{exitStateError, err}
+		}
+		return nil
 	default:
 		return &exitError{exitStateError, fmt.Errorf("unknown state subcommand %q", command)}
 	}

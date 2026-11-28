@@ -2,8 +2,34 @@ package p0
 
 import (
 	"slices"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
+
+func TestFailureMessageLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, got, want string
+	}{
+		{"short", "no", "expected yes, got no"},
+		{"exactly 500", strings.Repeat("a", 482), "expected yes, got " + strings.Repeat("a", 482)},
+		{"ASCII", strings.Repeat("a", 500), "expected yes, got " + strings.Repeat("a", 479) + "…"},
+		{"multibyte", strings.Repeat("界", 200), "expected yes, got " + strings.Repeat("界", 159) + "…"},
+		{"invalid UTF-8", "\xff", "expected yes, got \uFFFD"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a assertions
+			a.expect("sample", false, "yes", tc.got)
+			if len(a.failures) != 1 {
+				t.Fatalf("got %d failures, want 1", len(a.failures))
+			}
+			got := a.failures[0].Message
+			if got != tc.want || len(got) > 500 || !utf8.ValidString(got) {
+				t.Fatalf("message = %q (%d bytes), want %q", got, len(got), tc.want)
+			}
+		})
+	}
+}
 
 func TestTasks(t *testing.T) {
 	want := map[string]string{

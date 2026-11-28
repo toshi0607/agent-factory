@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -19,8 +21,17 @@ type assertions struct {
 
 func (a *assertions) expect(name string, ok bool, want, got any) {
 	if !ok {
+		const limit, marker = 500, "…"
+		message := strings.ToValidUTF8(fmt.Sprintf("expected %v, got %v", want, got), "\uFFFD")
+		if len(message) > limit {
+			end := limit - len(marker)
+			for !utf8.RuneStart(message[end]) {
+				end--
+			}
+			message = message[:end] + marker
+		}
 		a.failures = append(a.failures, Failure{
-			Name: name, Message: fmt.Sprintf("expected %v, got %v", want, got),
+			Name: name, Message: message,
 		})
 	}
 }

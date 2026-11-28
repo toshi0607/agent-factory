@@ -112,9 +112,17 @@ if workflow_file == reflect_file:
     jobs = workflow.get("jobs")
     if not isinstance(jobs, dict) or set(jobs) != {"gate", "reflect"}:
         fail(workflow_file, "define exactly the jobs gate and reflect")
-    if jobs["reflect"].get("needs") not in ("gate", ["gate"]):
+    reflect = jobs["reflect"]
+    if "if" in reflect:
+        fail(workflow_file, "remove the reflect job's if key")
+    if reflect.get("needs") not in ("gate", ["gate"]):
         fail(workflow_file, "make the reflect job need the gate job")
-    pushes = [step for step in jobs["reflect"].get("steps", []) if step.get("id") == "push"]
+    steps = reflect.get("steps", [])
+    first = steps[0] if steps else {}
+    if (first.get("id") != "verify-gate" or first.get("shell") != "bash" or "if" in first or "continue-on-error" in first or
+            first.get("env") != {"GATE_ATTEMPT": "${{ needs.gate.outputs.attempt }}", "RUN_ATTEMPT": "${{ github.run_attempt }}"}):
+        fail(workflow_file, "verify the gate attempt and OIDC isolation in the first reflect step")
+    pushes = [step for step in steps if step.get("id") == "push"]
     auth = pushes[0].get("env", {}).get("GITHUB_TOKEN") if len(pushes) == 1 else None
     token = re.compile(r"""\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\s*(?:\.\s*github_token\b|\[\s*['"]github_token['"]\s*\]))""", re.I)
     if (auth not in ("${{ github.token }}", "${{ secrets.GITHUB_TOKEN }}") or
@@ -298,10 +306,18 @@ if workflow_file == reflect_file
   unless jobs.is_a?(Hash) && jobs.keys.sort == ["gate", "reflect"]
     abort "#{workflow_file}: define exactly the jobs gate and reflect"
   end
-  unless ["gate", ["gate"]].include?(jobs["reflect"]["needs"])
+  reflect = jobs["reflect"]
+  abort "#{workflow_file}: remove the reflect job's if key" if reflect.key?("if")
+  unless ["gate", ["gate"]].include?(reflect["needs"])
     abort "#{workflow_file}: make the reflect job need the gate job"
   end
-  pushes = jobs["reflect"].fetch("steps", []).select { |step| step["id"] == "push" }
+  steps = reflect.fetch("steps", [])
+  first = steps.first || {}
+  unless first["id"] == "verify-gate" && first["shell"] == "bash" && !first.key?("if") && !first.key?("continue-on-error") &&
+         first["env"] == {"GATE_ATTEMPT" => "${{ needs.gate.outputs.attempt }}", "RUN_ATTEMPT" => "${{ github.run_attempt }}"}
+    abort "#{workflow_file}: verify the gate attempt and OIDC isolation in the first reflect step"
+  end
+  pushes = steps.select { |step| step["id"] == "push" }
   auth = pushes.first.dig("env", "GITHUB_TOKEN") if pushes.size == 1
   token = /\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\s*(?:\.\s*github_token\b|\[\s*['"]github_token['"]\s*\]))/i
   unless ["${{ github.token }}", "${{ secrets.GITHUB_TOKEN }}"].include?(auth) &&
@@ -428,6 +444,17 @@ GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $credential"
 printf '::add-mask::%s\n' "$GIT_CONFIG_VALUE_0"
 BASH
 )
+reflect_gate_guard=$(cat <<'BASH'
+if [[ -z "$GATE_ATTEMPT" || "$GATE_ATTEMPT" != "$RUN_ATTEMPT" ]]; then
+  printf 're-run all jobs so that the stop flag is checked again\n' >&2
+  exit 1
+fi
+if [[ ${ACTIONS_ID_TOKEN_REQUEST_URL+x} ]]; then
+  printf 'the reflect job must not have OIDC access\n' >&2
+  exit 1
+fi
+BASH
+)
 
 workflow_path() {
   local value=$1 directory=$2 part result=
@@ -487,7 +514,7 @@ validate_session_invocations() {
 validate_workflow() {
   local record name= oidc empty contents_read actions recovery_permissions uses locked persist repository factory pinned_go
   local contents_write contents_write_only oidc_contents_read oidc_contents_write
-  local factory_ref ref_guard checked_ref step_number script run_line directory artifact_path
+  local factory_ref ref_guard checked_ref step_number script run_line directory artifact_path ref_step
   local downloads= outputs= commands output match
   local verify_job=0 verify_checkout=0 verify_runs=0
   while IFS= read -r -d '' record; do
@@ -568,7 +595,14 @@ validate_workflow() {
         if [[ $file == "$reflect_workflow" && $script == *'exec "$RUNNER_TEMP/bin/reflect" push '* ]]; then
           [[ $script == "$reflect_push_guard"$'\n'* ]] || fail 'mask the base64 credential and full header before using either in reflect push'
         fi
-        if [[ $step_number == 1 && $ref_guard == 1 ]]; then
+        ref_step=1
+        if [[ $file == "$reflect_workflow" && $name == reflect ]]; then
+          ref_step=2
+          if [[ $step_number == 1 && ${script%$'\n'} != "$reflect_gate_guard" ]]; then
+            fail 'verify the gate attempt and OIDC isolation in the first reflect step'
+          fi
+        fi
+        if [[ $step_number == "$ref_step" && $ref_guard == 1 ]]; then
           if [[ ${script%$'\n'} == "$factory_ref_guard" ]]; then
             checked_ref=1
           elif [[ $script == "$factory_ref_guard"$'\n'* ]]; then
@@ -605,7 +639,7 @@ validate_workflow() {
         fi
         if [[ $file == .github/workflows/* && $uses == actions/checkout@* && $factory == 1 ]]; then
           [[ $factory_ref == 1 ]] || fail "use inputs.factory_ref for the factory checkout in job $name"
-          [[ $checked_ref == 1 ]] || fail "make the unconditional bash factory_ref validation the first step in job $name"
+          [[ $checked_ref == 1 ]] || fail "make step $ref_step in job $name unconditionally validate factory_ref in bash"
         fi
         if [[ $uses == actions/setup-go@* && $pinned_go != 1 ]]; then
           fail "set go-version to '1.26.11' and check-latest to false in job $name"

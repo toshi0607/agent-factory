@@ -40,10 +40,10 @@ func validMinutes(minutes int) bool {
 const recoveryHint = `run the "factory-p0-recover" workflow with this run's id to collect again or clean up`
 
 func (r runner) collect(ctx context.Context, s state, out string) (resultErr error) {
-	stopping, stopCheckErr := r.stopRequested(ctx)
+	stopping, stopCheckErr := r.stopRequested(ctx, false)
 	if s.Candidate == workerCandidate {
 		if stopCheckErr != nil {
-			return stopCheckErr
+			return errors.Join(stopCheckErr, r.cancelWorker(ctx, s.WorkID))
 		}
 		return r.collectWorker(ctx, s, out, stopping)
 	}
@@ -233,6 +233,9 @@ func (r runner) handleCollectFailure(ctx context.Context, s state, status string
 	deleteErr := r.api.DeleteSession(deleteCtx, s.SessionID)
 	cancel()
 	if deleteErr != nil && !claude.IsNotFound(deleteErr) {
+		if r.factory != nil {
+			err = errors.Join(err, errInProgressKept)
+		}
 		return fmt.Errorf("%w; session could not be stopped or deleted; %s", errors.Join(err, deleteErr), recoveryHint)
 	}
 	s.SessionID = ""
@@ -285,7 +288,7 @@ func (r runner) waitForCompletion(ctx context.Context, id string, startedAt, dea
 		if stopped {
 			return session, stopStopped, nil
 		}
-		remaining := deadline.Sub(now)
+		remaining := deadline.Sub(r.clock.Now())
 		if remaining <= 0 {
 			return session, stopTimeLimit, nil
 		}

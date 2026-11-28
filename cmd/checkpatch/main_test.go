@@ -58,10 +58,10 @@ func TestDockerArgs(t *testing.T) {
 		t.Fatalf("product Docker arguments\ngot  %q\nwant %q", got, wantProduct)
 	}
 	wantJudge := slices.Concat([]string{"run", "--rm", "--name", "judge", "--network", "isolated"}, hardening, []string{
-		"-v", "/factory/bin/p0check:/p0check:ro", "-v", "/work/judge-out:/out", "--entrypoint", "/p0check",
+		"-v", "/factory/bin/p0check:/p0check:ro", "--entrypoint", "/p0check",
 		"image@sha256:fake", "-task", "sm-create-get", "-addr", "product:8080", "-wait", "30s",
 	})
-	if got := judgeDockerArgs(opt, "/work/judge-out", "isolated", "judge", 123, 456); !slices.Equal(got, wantJudge) {
+	if got := judgeDockerArgs(opt, "isolated", "judge", 123, 456); !slices.Equal(got, wantJudge) {
 		t.Fatalf("judge Docker arguments\ngot  %q\nwant %q", got, wantJudge)
 	}
 	for _, tc := range []struct {
@@ -70,7 +70,7 @@ func TestDockerArgs(t *testing.T) {
 		forbidden []string
 	}{
 		{"product", wantProduct, []string{"/work/tree", "/module cache", "/factory/bin/p0check", "/work/judge-out", "/work/product-out"}},
-		{"judge", wantJudge, []string{"/work/tree", "/module cache", "/work/build-out"}},
+		{"judge", wantJudge, []string{"/work/tree", "/module cache", "/work/build-out", "/work/judge-out"}},
 	} {
 		for i, arg := range tc.args {
 			if arg != "-v" || i+1 >= len(tc.args) {
@@ -311,6 +311,10 @@ case "$1" in
         exit 0
         ;;
     network)
+        if [[ $2 == inspect ]]; then
+            printf '%s\n' "$TEST_NETWORK_INTERNAL"
+            exit "$TEST_NETWORK_INSPECT_EXIT"
+        fi
         if [[ $2 == rm && $TEST_CLEANUP_FAIL == true ]]; then
             printf 'test network removal failure\n' >&2
             exit 1
@@ -368,6 +372,8 @@ if [[ $TEST_CANCEL == true ]]; then
     touch "$TEST_WORK/judge-started"
     exec sleep 30
 fi
+# The stub can plant host files to check that unsolicited metadata is ignored.
+out="$TEST_WORK/judge-out"
 case "$TEST_CHECK_METADATA" in
     fake)
         printf '%s\n' 'ffffffffffffffffffffffffffffffffffffffff' > "$out/judged-tree.txt"
@@ -391,16 +397,20 @@ exit "$TEST_CHECK_EXIT"
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	for _, tc := range []struct {
-		name, gen, metadata, wantError  string
-		genExit, buildExit, productExit int
-		checkExit, code                 int
-		snapshot, build, tamper         bool
-		cancel, cleanupFail, largeLogs  bool
+		name, gen, metadata, wantError             string
+		networkInternal                            string
+		genExit, buildExit, productExit            int
+		checkExit, inspectExit, code               int
+		snapshot, build, tamper                    bool
+		cancel, cleanupFail, largeLogs, badNetwork bool
 	}{
 		{name: "patch", gen: "change", metadata: "fake", snapshot: true, build: true},
 		{name: "no changes", snapshot: true, build: true},
 		{name: "build failure", gen: "change", buildExit: 11, code: 1, wantError: "build failed", snapshot: true},
 		{name: "build infrastructure failure", buildExit: 14, code: 2, wantError: "build container exited 14", snapshot: true},
+		{name: "network is not internal", networkInternal: "false", badNetwork: true, code: 2, wantError: "check network is not internal", snapshot: true, build: true},
+		{name: "network inspect returned no result", badNetwork: true, code: 2, wantError: "check network is not internal", snapshot: true, build: true},
+		{name: "network inspect failed", networkInternal: "true", inspectExit: 1, badNetwork: true, code: 2, wantError: "inspect check network: docker exited 1", snapshot: true, build: true},
 		{name: "check failure", gen: "change", checkExit: 1, code: 1, snapshot: true, build: true},
 		{name: "emulator startup failure", productExit: 126, code: 1, wantError: "product container could not run", snapshot: true, build: true},
 		{name: "Docker startup failure", productExit: 125, code: 2, wantError: "start product container: docker exited 125", snapshot: true, build: true},
@@ -434,6 +444,12 @@ exit "$TEST_CHECK_EXIT"
 			t.Setenv("TEST_BUILD_EXIT", fmt.Sprint(tc.buildExit))
 			t.Setenv("TEST_PRODUCT_EXIT", fmt.Sprint(tc.productExit))
 			t.Setenv("TEST_CHECK_EXIT", fmt.Sprint(tc.checkExit))
+			internal := "true"
+			if tc.badNetwork {
+				internal = tc.networkInternal
+			}
+			t.Setenv("TEST_NETWORK_INTERNAL", internal)
+			t.Setenv("TEST_NETWORK_INSPECT_EXIT", fmt.Sprint(tc.inspectExit))
 			t.Setenv("TEST_CHECK_METADATA", tc.metadata)
 			t.Setenv("TEST_CHECK_TAMPER", fmt.Sprint(tc.tamper))
 			t.Setenv("TEST_DOCKER_TRACE", trace)
@@ -482,7 +498,7 @@ exit "$TEST_CHECK_EXIT"
 			if strings.Contains(stderr.String(), "test network removal failure") != tc.cleanupFail {
 				t.Fatalf("cleanup stderr = %q", &stderr)
 			}
-			assertDockerCalls(t, opt, trace, tc.snapshot, tc.build, tc.productExit == 0, tc.cancel)
+			assertDockerCalls(t, opt, trace, tc.snapshot, tc.build, tc.badNetwork, tc.productExit == 0, tc.cancel)
 			if tc.largeLogs {
 				data, err := os.ReadFile(filepath.Join(work, "product-out", "emulator.log"))
 				if err != nil || len(data) != 2<<20 || bytes.Count(data, []byte("a")) != 1<<20 ||
@@ -511,7 +527,7 @@ exit "$TEST_CHECK_EXIT"
 	}
 }
 
-func assertDockerCalls(t *testing.T, opt options, trace string, hasBuild, hasNetwork, hasJudge, canceled bool) {
+func assertDockerCalls(t *testing.T, opt options, trace string, hasBuild, hasNetwork, badNetwork, hasJudge, canceled bool) {
 	t.Helper()
 	data, err := os.ReadFile(trace)
 	if err != nil {
@@ -543,13 +559,16 @@ func assertDockerCalls(t *testing.T, opt options, trace string, hasBuild, hasNet
 			network, product, judge := name+"-net", name+"-product", name+"-judge"
 			want = append(want,
 				[]string{"network", "create", "--internal", "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated", network},
-				productDockerArgs(opt, buildOut, network, product, uid, gid))
-			if hasJudge {
-				want = append(want, judgeDockerArgs(opt, filepath.Join(opt.work, "judge-out"), network, judge, uid, gid))
-			}
-			want = append(want, []string{"kill", product}, []string{"logs", product}, []string{"rm", "-f", product})
-			if canceled {
-				want = append(want, []string{"rm", "-f", judge})
+				[]string{"network", "inspect", network, "--format", "{{.Internal}}"})
+			if !badNetwork {
+				want = append(want, productDockerArgs(opt, buildOut, network, product, uid, gid))
+				if hasJudge {
+					want = append(want, judgeDockerArgs(opt, network, judge, uid, gid))
+				}
+				want = append(want, []string{"kill", product}, []string{"logs", product}, []string{"rm", "-f", product})
+				if canceled {
+					want = append(want, []string{"rm", "-f", judge})
+				}
 			}
 			want = append(want, []string{"network", "rm", network})
 		}

@@ -3,12 +3,14 @@ package factorystate
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -53,9 +55,9 @@ func (o *objects) send(ctx context.Context, method, target string, body []byte, 
 }
 
 // retry repeats an idempotent request on transport errors, 429, and 5xx.
-func (o *objects) retry(ctx context.Context, attempt func(context.Context) error) error {
+func (o *objects) retry(ctx context.Context, attempts int, attempt func(context.Context) error) error {
 	var err error
-	for i := range readAttempts {
+	for i := range attempts {
 		if i > 0 {
 			if sleepErr := o.google.sleep(ctx, time.Second<<(i-1)); sleepErr != nil {
 				return errors.Join(err, sleepErr)
@@ -73,11 +75,15 @@ func (o *objects) retry(ctx context.Context, attempt func(context.Context) error
 
 // Get reads an object and its generation; a missing object is not an error.
 func (o *objects) Get(ctx context.Context, name string) ([]byte, int64, bool, error) {
+	return o.get(ctx, name, readAttempts)
+}
+
+func (o *objects) get(ctx context.Context, name string, attempts int) ([]byte, int64, bool, error) {
 	operation := "read " + name
 	var data []byte
 	var generation int64
 	var found bool
-	err := o.retry(ctx, func(ctx context.Context) error {
+	err := o.retry(ctx, attempts, func(ctx context.Context) error {
 		data, generation, found = nil, 0, false
 		resp, err := o.send(ctx, http.MethodGet, o.objectURL(name)+"?alt=media", nil, operation)
 		if err != nil {
@@ -86,7 +92,7 @@ func (o *objects) Get(ctx context.Context, name string) ([]byte, int64, bool, er
 		defer resp.Body.Close()
 		switch {
 		case resp.StatusCode == http.StatusNotFound:
-			return nil
+			return o.readNotFound(resp, name, operation)
 		case resp.StatusCode != http.StatusOK:
 			return responseError(resp, operation)
 		}
@@ -108,6 +114,31 @@ func (o *objects) Get(ctx context.Context, name string) ([]byte, int64, bool, er
 		return nil, 0, false, err
 	}
 	return data, generation, found, nil
+}
+
+func (o *objects) readNotFound(resp *http.Response, name, operation string) error {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, errorBodyLimit))
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+			Errors  []struct {
+				Reason string `json:"reason"`
+			} `json:"errors"`
+		} `json:"error"`
+	}
+	// Cloud Storage answers a media read with a plain-text body and a
+	// metadata read with JSON; a missing bucket uses a different message.
+	absent := "No such object: " + o.bucket + "/" + name
+	if err == nil && len(data) < errorBodyLimit {
+		if strings.TrimSpace(string(data)) == absent {
+			return nil
+		}
+		if json.Unmarshal(data, &body) == nil && len(body.Error.Errors) > 0 &&
+			body.Error.Errors[0].Reason == "notFound" && body.Error.Message == absent {
+			return nil
+		}
+	}
+	return &HTTPError{Operation: operation, StatusCode: resp.StatusCode}
 }
 
 // upload writes an object once with ifGenerationMatch. It reports whether
@@ -155,6 +186,12 @@ func (o *objects) Create(ctx context.Context, name string, data []byte) (bool, e
 	switch {
 	case err == nil:
 		return !exists, nil
+	case statusOf(err) == http.StatusForbidden:
+		_, _, found, getErr := o.get(ctx, name, 1)
+		if getErr == nil && found {
+			return false, nil
+		}
+		return false, err
 	case !ambiguous:
 		return false, err
 	}
@@ -200,7 +237,7 @@ func (o *objects) Delete(ctx context.Context, name string, generation int64) err
 		return errors.New(operation + ": a positive generation is required")
 	}
 	target := o.objectURL(name) + "?ifGenerationMatch=" + strconv.FormatInt(generation, 10)
-	return o.retry(ctx, func(ctx context.Context) error {
+	return o.retry(ctx, readAttempts, func(ctx context.Context) error {
 		resp, err := o.send(ctx, http.MethodDelete, target, nil, operation)
 		if err != nil {
 			return err

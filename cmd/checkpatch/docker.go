@@ -75,6 +75,19 @@ func runDockerCheck(ctx context.Context, opt options, tree string, out *record.C
 		return 2, fmt.Errorf("create check network: docker exited %d: %s", code, strings.TrimSpace(networkLog.String()))
 	}
 
+	inspectCtx, cancelInspect := context.WithTimeout(ctx, dockerControlTimeout)
+	var internal bytes.Buffer
+	code, err = runCommand(inspectCtx, &internal, stderr, "docker", "network", "inspect", network, "--format", "{{.Internal}}")
+	cancelInspect()
+	switch {
+	case err != nil:
+		return 2, fmt.Errorf("inspect check network: %w", err)
+	case code != 0:
+		return 2, fmt.Errorf("inspect check network: docker exited %d", code)
+	case strings.TrimSpace(internal.String()) != "true":
+		return 2, fmt.Errorf("check network is not internal")
+	}
+
 	judgeInterrupted := false
 	defer func() {
 		cleanupProduct(stderr, productName, productOut)
@@ -99,7 +112,7 @@ func runDockerCheck(ctx context.Context, opt options, tree string, out *record.C
 	judgeLog := filepath.Join(judgeOut, "p0check.log")
 	judgeCtx, cancelJudge := context.WithTimeout(ctx, dockerJudgeTimeout)
 	code, err = runToLogs(judgeCtx, filepath.Join(judgeOut, "p0check.json"), judgeLog, 0, "docker",
-		judgeDockerArgs(opt, judgeOut, network, judgeName, uid, gid)...)
+		judgeDockerArgs(opt, network, judgeName, uid, gid)...)
 	judgeInterrupted = judgeCtx.Err() != nil
 	cancelJudge()
 	switch {
@@ -180,8 +193,8 @@ func productDockerArgs(opt options, buildOut, network, name string, uid, gid int
 		opt.image, "-addr", "0.0.0.0:"+productPort)
 }
 
-func judgeDockerArgs(opt options, output, network, name string, uid, gid int) []string {
+func judgeDockerArgs(opt options, network, name string, uid, gid int) []string {
 	return append(dockerArgs(uid, gid, "--rm", "--name", name, "--network", network),
-		"-v", opt.p0check+":/p0check:ro", "-v", output+":/out", "--entrypoint", "/p0check",
+		"-v", opt.p0check+":/p0check:ro", "--entrypoint", "/p0check",
 		opt.image, "-task", opt.taskID, "-addr", productAlias+":"+productPort, "-wait", "30s")
 }

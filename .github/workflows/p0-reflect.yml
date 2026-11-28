@@ -36,6 +36,8 @@ jobs:
   gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      attempt: ${{ steps.gate-attempt.outputs.attempt }}
     permissions:
       id-token: write
       contents: read
@@ -98,6 +100,12 @@ jobs:
             exit 1
           fi
           exec "$RUNNER_TEMP/bin/session" state check
+      - name: Record gate attempt
+        id: gate-attempt
+        shell: bash
+        env:
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: printf 'attempt=%s\n' "$RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   reflect:
     needs: gate
@@ -106,6 +114,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Verify gate attempt and OIDC isolation
+        id: verify-gate
+        shell: bash
+        env:
+          GATE_ATTEMPT: ${{ needs.gate.outputs.attempt }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [[ -z "$GATE_ATTEMPT" || "$GATE_ATTEMPT" != "$RUN_ATTEMPT" ]]; then
+            printf 're-run all jobs so that the stop flag is checked again\n' >&2
+            exit 1
+          fi
+          if [[ ${ACTIONS_ID_TOKEN_REQUEST_URL+x} ]]; then
+            printf 'the reflect job must not have OIDC access\n' >&2
+            exit 1
+          fi
       - name: Validate reflect inputs
         shell: bash
         env:

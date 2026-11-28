@@ -5,7 +5,10 @@ on:
     inputs:
       run_id:
         type: string
-        required: true
+        default: ''
+      work_id:
+        type: string
+        default: ''
       mode:
         type: string
         required: true
@@ -75,14 +78,20 @@ jobs:
         shell: bash
         env:
           RUN_ID: ${{ inputs.run_id }}
+          WORK_ID: ${{ inputs.work_id }}
           MODE: ${{ inputs.mode }}
         run: |
-          if [[ ! "$RUN_ID" =~ ^[0-9]+$ ]]; then
-            printf 'run_id must contain only digits\n' >&2
+          if [[ "$MODE" != collect && "$MODE" != cleanup && "$MODE" != release ]]; then
+            printf 'mode must be collect, cleanup, or release\n' >&2
             exit 1
           fi
-          if [[ "$MODE" != collect && "$MODE" != cleanup ]]; then
-            printf 'mode must be collect or cleanup\n' >&2
+          if [[ "$MODE" == release ]]; then
+            if [[ ! "$WORK_ID" =~ ^[A-Za-z0-9._-]{1,100}$ ]]; then
+              printf 'release requires a valid work_id\n' >&2
+              exit 1
+            fi
+          elif [[ ! "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            printf 'run_id must contain only digits\n' >&2
             exit 1
           fi
       - uses: actions/checkout@v7.0.1
@@ -106,16 +115,19 @@ jobs:
           factory_commit="$(git -C factory rev-parse HEAD)"
           printf 'FACTORY_COMMIT=%s\n' "$factory_commit" >> "$GITHUB_ENV"
       - name: Create state artifact directory
+        if: inputs.mode != 'release'
         run: |
           mkdir -p "$RUNNER_TEMP/artifacts"
           mkdir "$RUNNER_TEMP/artifacts/p0-state"
       - uses: actions/download-artifact@v8.0.2
+        if: inputs.mode != 'release'
         with:
           name: p0-state
           path: ${{ runner.temp }}/artifacts/p0-state
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
       - name: Validate state artifact
+        if: inputs.mode != 'release'
         run: |
           shopt -s dotglob nullglob
           entries=("$RUNNER_TEMP/artifacts/p0-state"/*)
@@ -147,3 +159,11 @@ jobs:
           FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_work_service_account }}
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
         run: 'exec "$RUNNER_TEMP/bin/session" cleanup -state "$P0_STATE_PATH"'
+      - name: Release the in-progress record
+        if: inputs.mode == 'release'
+        env:
+          WORK_ID: ${{ inputs.work_id }}
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_work_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+        run: 'exec "$RUNNER_TEMP/bin/session" state release -work-id "$WORK_ID"'

@@ -10,15 +10,18 @@ on:
           - managed-agents
           - cloudflare-sandbox
       run_id:
-        description: Earlier P0 workflow run ID
+        description: Earlier P0 workflow run ID for collect or cleanup
         type: string
-        required: true
+      work_id:
+        description: Blocking work ID for release
+        type: string
       mode:
         type: choice
         required: true
         options:
           - collect
           - cleanup
+          - release
 
 permissions: {}
 
@@ -32,6 +35,7 @@ jobs:
     uses: toshi0607/agent-factory/.github/workflows/p0-recover.yml@FACTORY_SHA
     with:
       run_id: ${{ inputs.run_id }}
+      work_id: ${{ inputs.work_id }}
       mode: ${{ inputs.mode }}
       factory_ref: FACTORY_SHA
       candidate: ${{ inputs.candidate }}

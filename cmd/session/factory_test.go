@@ -27,9 +27,18 @@ type fakeFactory struct {
 	// later calls fall back to stoppedErr.
 	stoppedErrs  []error
 	stoppedCalls int
+	onCheckOnce  func()
 	record       *factorystate.InProgress
 	generation   int64
+	endErr       error
 	calls        []string
+}
+
+func (f *fakeFactory) StoppedOnce(ctx context.Context) (*factorystate.StopFlag, error) {
+	if f.onCheckOnce != nil {
+		f.onCheckOnce()
+	}
+	return f.Stopped(ctx)
 }
 
 func (f *fakeFactory) Stopped(context.Context) (*factorystate.StopFlag, error) {
@@ -79,12 +88,16 @@ func (f *fakeFactory) Current(context.Context) (*factorystate.InProgress, int64,
 	return &current, f.generation, nil
 }
 
-func (f *fakeFactory) End(_ context.Context, workID string) error {
+func (f *fakeFactory) End(_ context.Context, workID string) (bool, error) {
 	f.calls = append(f.calls, "End")
+	if f.endErr != nil {
+		return false, f.endErr
+	}
 	if f.record != nil && f.record.WorkID == workID {
 		f.record = nil
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 func noAPI(t *testing.T) func(*http.Request) (int, string) {
@@ -109,8 +122,8 @@ func TestStartRefusesWhenStoppedOrInProgress(t *testing.T) {
 			"factory is stopped", []string{"Stopped"}},
 		{"stop check fails", &fakeFactory{stoppedErr: errors.New("storage unavailable")}, "managed-agents", exitStateError,
 			"storage unavailable", []string{"Stopped"}},
-		{"in progress", &fakeFactory{record: &factorystate.InProgress{WorkID: "p0-20261119T000000Z-00000001", Task: "secret task"}},
-			"managed-agents", exitInProgress, "another unit is in progress: p0-20261119T000000Z-00000001", []string{"Stopped", "Begin"}},
+		{"in progress", &fakeFactory{record: &factorystate.InProgress{WorkID: "p0-20261119T000000Z-00000001", RunID: "42", RunAttempt: "3", Task: "secret task"}},
+			"managed-agents", exitInProgress, "work_id=p0-20261119T000000Z-00000001 run_id=42 run_attempt=3", []string{"Stopped", "Begin"}},
 		{"worker in progress", &fakeFactory{record: &factorystate.InProgress{WorkID: "p0-20261119T000000Z-00000001"}},
 			workerCandidate, exitInProgress, "another unit is in progress", []string{"Stopped", "Begin"}},
 	} {
@@ -128,13 +141,29 @@ func TestStartRefusesWhenStoppedOrInProgress(t *testing.T) {
 				t.Fatalf("start = %v (exit %d), want exit %d with %q", err, exitCode(err), tc.code, tc.want)
 			}
 			if strings.Contains(err.Error(), "secret task") {
-				t.Fatal("refusal printed more than the work ID")
+				t.Fatal("refusal printed a field other than the IDs")
 			}
 			if !slices.Equal(tc.factory.calls, tc.calls) {
 				t.Fatalf("state calls = %v, want %v", tc.factory.calls, tc.calls)
 			}
 			if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("start left a state file: %v", err)
+			}
+		})
+	}
+}
+
+func TestProbeRole(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"probe", true}, {"probe-isolated", true}, {"fixer", false},
+		{"fixer-pinned", false}, {"probeX", false}, {"", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := probeRole(tc.name); got != tc.want {
+				t.Fatalf("probeRole(%q) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
 	}
@@ -432,6 +461,21 @@ func TestCollectWithoutStateSkipsStopChecks(t *testing.T) {
 	}
 }
 
+func TestWaitAccountsForStopCheckTime(t *testing.T) {
+	clock := testClock()
+	start := clock.Now()
+	var gets int
+	r := testRunner(func(req *http.Request) (int, string) {
+		gets++
+		return 200, `{"status":"running"}`
+	}, clock)
+	r.factory = &fakeFactory{onCheckOnce: func() { clock.now = clock.now.Add(5 * time.Second) }}
+	_, reason, err := r.waitForCompletion(t.Context(), "session-1", start, start.Add(4*time.Second), &stopWatch{})
+	if err != nil || reason != stopTimeLimit || gets != 1 || len(clock.sleeps) != 0 {
+		t.Fatalf("wait = %q, %v, %d polls, sleeps %v", reason, err, gets, clock.sleeps)
+	}
+}
+
 func TestWorkerRechecksStopFlagWhileWaiting(t *testing.T) {
 	storageErr := errors.New("storage unavailable")
 	for _, tc := range []struct {
@@ -441,6 +485,7 @@ func TestWorkerRechecksStopFlagWhileWaiting(t *testing.T) {
 		calls []string
 	}{
 		{"stopped while waiting", nil, exitStopped, []string{"Stopped", "Stopped", "Stopped", "End"}},
+		{"first check error", []error{storageErr}, exitStateError, []string{"Stopped"}},
 		{"three check errors", []error{nil, storageErr, storageErr, storageErr}, exitStateError,
 			[]string{"Stopped", "Stopped", "Stopped", "Stopped"}},
 	} {
@@ -488,9 +533,9 @@ func TestWorkerRechecksStopFlagWhileWaiting(t *testing.T) {
 					err, exitCode(err), factory.calls, tc.code, tc.calls)
 			}
 			if tc.code == exitStateError {
-				if !strings.Contains(err.Error(), "storage unavailable") || slices.Contains(routes, "POST /stop") ||
+				if !strings.Contains(err.Error(), "storage unavailable") || len(routes) == 0 || routes[len(routes)-1] != "POST /stop" ||
 					slices.Contains(routes, "DELETE ") || factory.record == nil {
-					t.Fatalf("err = %v, routes = %v, record = %+v; want the start-of-collect failure behaviour",
+					t.Fatalf("err = %v, routes = %v, record = %+v; want the run cancelled and the record kept",
 						err, routes, factory.record)
 				}
 				return
@@ -502,6 +547,91 @@ func TestWorkerRechecksStopFlagWhileWaiting(t *testing.T) {
 			}
 			if !stoppedAt.Equal(s.StartedAt.Add(30*time.Second)) || routes[len(routes)-1] != "DELETE " || factory.record != nil {
 				t.Fatalf("stopped at %s, routes = %v, record = %+v", stoppedAt, routes, factory.record)
+			}
+		})
+	}
+}
+
+func TestCleanupKeepsRecordUntilSessionSettles(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, afterInterrupt, failingResource string
+		wantKept                                      bool
+	}{
+		{"running session delete fails", "running", "", "session", true},
+		{"settled session delete fails", "terminated", "", "session", false},
+		{"session settles after interrupt", "running", "idle", "session", false},
+		{"environment delete fails", "idle", "", "environment", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := testClock()
+			s := sessionState(clock.Now())
+			factory := &fakeFactory{record: &factorystate.InProgress{WorkID: s.WorkID}}
+			status := tc.status
+			r := testRunner(func(req *http.Request) (int, string) {
+				switch {
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/sessions/"+s.SessionID:
+					return 200, fmt.Sprintf(`{"status":%q}`, status)
+				case req.Method == http.MethodPost && req.URL.Path == "/v1/sessions/"+s.SessionID+"/events":
+					if tc.afterInterrupt == "" {
+						return 400, "{}"
+					}
+					status = tc.afterInterrupt
+				case tc.failingResource == "session" && req.Method == http.MethodDelete && req.URL.Path == "/v1/sessions/"+s.SessionID:
+					return 400, "{}"
+				case tc.failingResource == "environment" && strings.HasPrefix(req.URL.Path, "/v1/environments/"+s.EnvironmentID):
+					return 400, "{}"
+				}
+				return 200, "{}"
+			}, clock)
+			r.factory = factory
+			err := r.cleanup(t.Context(), s, "", false)
+			if err == nil || !strings.Contains(err.Error(), "could not remove "+tc.failingResource) ||
+				errors.Is(err, errInProgressKept) != tc.wantKept ||
+				(factory.record != nil) != tc.wantKept {
+				t.Fatalf("cleanup = %v, record = %+v, want record kept: %v", err, factory.record, tc.wantKept)
+			}
+			if tc.wantKept && !strings.Contains(err.Error(), "in-progress record kept: the session may still be running") {
+				t.Fatalf("cleanup error = %v", err)
+			}
+		})
+	}
+}
+
+func TestWorkerCleanupKeepsRecordUntilRunSettles(t *testing.T) {
+	for _, tc := range []struct {
+		name, status            string
+		deleteStatus, getStatus int
+		wantKept                bool
+	}{
+		{"running", "running", 400, 200, true},
+		{"finished", "finished", 400, 200, false},
+		{"destroyed", "destroyed", 400, 200, false},
+		{"gone after failed delete", "", 400, 404, false},
+		{"deleted", "", 204, 0, false},
+		{"already absent", "", 404, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := testClock()
+			s := sessionState(clock.Now())
+			s.Candidate = workerCandidate
+			factory := &fakeFactory{record: &factorystate.InProgress{WorkID: s.WorkID}}
+			r := workerTestRunner(t, clock, func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case req.Method == http.MethodDelete:
+					w.WriteHeader(tc.deleteStatus)
+				case req.Method == http.MethodGet && tc.getStatus != 0:
+					w.WriteHeader(tc.getStatus)
+					fmt.Fprintf(w, `{"id":%q,"state":%q}`, s.WorkID, tc.status)
+				default:
+					t.Errorf("unexpected worker call %s %s", req.Method, req.URL.Path)
+					w.WriteHeader(400)
+				}
+			})
+			r.factory = factory
+			err := r.cleanup(t.Context(), s, "", false)
+			if (err != nil) != (tc.deleteStatus == 400) || errors.Is(err, errInProgressKept) != tc.wantKept ||
+				(factory.record != nil) != tc.wantKept {
+				t.Fatalf("cleanup = %v, record = %+v, want record kept: %v", err, factory.record, tc.wantKept)
 			}
 		})
 	}
@@ -604,6 +734,47 @@ func TestStateCommand(t *testing.T) {
 	}
 	if slices.Contains(factory.calls, "End") || slices.Contains(factory.calls, "Begin") {
 		t.Fatal("state commands touched the in-progress record")
+	}
+}
+
+func TestStateRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name, provided, stored, want string
+		endErr                       error
+		wantError                    bool
+	}{
+		{name: "matching work ID", provided: "work-1", stored: "work-1", want: "{\"released\":true}\n"},
+		{name: "different work ID", provided: "work-1", stored: "work-2", want: "{\"released\":false}\n"},
+		{name: "no record", provided: "work-1", want: "{\"released\":false}\n"},
+		{name: "invalid work ID", provided: "bad ID", stored: "work-1", wantError: true},
+		{name: "missing work ID", stored: "work-1", wantError: true},
+		{name: "storage error", provided: "work-1", stored: "work-1", endErr: errors.New("storage unavailable"), wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout bytes.Buffer
+			stop := &factorystate.StopFlag{Reason: "paused"}
+			factory := &fakeFactory{stop: stop, endErr: tc.endErr}
+			if tc.stored != "" {
+				factory.record = &factorystate.InProgress{WorkID: tc.stored}
+			}
+			record := factory.record
+			r := runner{factory: factory, stdout: &stdout}
+			args := []string{"state", "release"}
+			if tc.provided != "" {
+				args = append(args, "-work-id", tc.provided)
+			}
+			err := r.run(t.Context(), args)
+			if (tc.wantError && exitCode(err) != exitStateError) || (!tc.wantError && err != nil) || stdout.String() != tc.want {
+				t.Fatalf("release = %v, %q", err, stdout.String())
+			}
+			if tc.want == "{\"released\":true}\n" {
+				record = nil
+			}
+			if factory.record != record || factory.stop != stop || stop.Reason != "paused" ||
+				slices.ContainsFunc(factory.calls, func(call string) bool { return call != "End" }) {
+				t.Fatalf("unexpected state after release: record = %+v, calls = %v", factory.record, factory.calls)
+			}
+		})
 	}
 }
 

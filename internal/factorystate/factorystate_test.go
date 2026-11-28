@@ -158,7 +158,8 @@ func (f *fakeGoogle) storage(req *http.Request, body []byte) *http.Response {
 				f.t.Fatal("object read without alt=media")
 			}
 			if !exists {
-				return response(404, nil, `{"error":{"code":404,"message":"No such object","status":"NOT_FOUND"}}`)
+				return response(404, nil, fmt.Sprintf(`{"error":{"code":404,"message":%q,"errors":[{"reason":"notFound"}]}}`,
+					"No such object: "+testBucket+"/"+name))
 			}
 			header := make(http.Header)
 			header.Set("x-goog-generation", strconv.FormatInt(current.generation, 10))
@@ -427,6 +428,121 @@ func TestStoppedFailsClosed(t *testing.T) {
 	}
 }
 
+func TestStateReadNotFound(t *testing.T) {
+	objectMissing := func(name string) string {
+		return fmt.Sprintf(`{"error":{"message":%q,"errors":[{"reason":"notFound"}]}}`, "No such object: "+testBucket+"/"+name)
+	}
+	for _, tc := range []struct {
+		name      string
+		body      func(string) string
+		wantError bool
+	}{
+		{"object missing", objectMissing, false},
+		{"object missing, media read (plain text, as Cloud Storage answers)", func(name string) string {
+			return "No such object: " + testBucket + "/" + name
+		}, false},
+		{"bucket missing, media read", func(string) string { return "The specified bucket does not exist." }, true},
+		{"different object, media read", func(string) string { return "No such object: " + testBucket + "/other" }, true},
+		{"bucket missing", func(string) string {
+			return `{"error":{"message":"The specified bucket does not exist.","errors":[{"reason":"notFound"}]}}`
+		}, true},
+		{"empty", func(string) string { return "" }, true},
+		{"HTML", func(string) string { return "<html>404</html>" }, true},
+		{"different object", func(string) string { return objectMissing("other") }, true},
+		{"wrong first reason", func(name string) string {
+			return strings.Replace(objectMissing(name), `{"reason":"notFound"}`, `{"reason":"other"},{"reason":"notFound"}`, 1)
+		}, true},
+		{"oversized", func(name string) string {
+			return objectMissing(name) + strings.Repeat(" ", errorBodyLimit)
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t)
+			f.override = func(req *http.Request) *http.Response {
+				if req.URL.Host != "storage.googleapis.com" {
+					return nil
+				}
+				path := strings.TrimPrefix(req.URL.Path, "/storage/v1/b/"+testBucket+"/o/")
+				if req.Method != http.MethodGet || (path != stopObject && path != inProgressObject) {
+					t.Fatal("expected an object read")
+				}
+				return response(404, nil, tc.body(path))
+			}
+			s := f.store(t)
+			flag, stopErr := s.Stopped(t.Context())
+			rec, generation, currentErr := s.Current(t.Context())
+			if flag != nil || rec != nil || generation != 0 {
+				t.Fatalf("expected no objects, got %+v and %+v (generation %d)", flag, rec, generation)
+			}
+			for _, err := range []error{stopErr, currentErr} {
+				if tc.wantError && (statusOf(err) != 404 || strings.Contains(err.Error(), testBucket)) ||
+					!tc.wantError && err != nil {
+					t.Fatalf("read error = %v, wanted error: %v", err, tc.wantError)
+				}
+			}
+		})
+	}
+}
+
+func TestStoppedOnce(t *testing.T) {
+	f := newFake(t)
+	s := f.store(t)
+	var attempts int
+	f.override = func(req *http.Request) *http.Response {
+		if req.URL.Host != "storage.googleapis.com" {
+			return nil
+		}
+		attempts++
+		deadline, ok := req.Context().Deadline()
+		if !ok || time.Until(deadline) > 10*time.Second {
+			t.Fatal("periodic stop check exceeded its 10-second budget")
+		}
+		return response(503, nil, "")
+	}
+	if _, err := s.StoppedOnce(t.Context()); statusOf(err) != 503 || attempts != 1 || len(f.sleeps) != 0 {
+		t.Fatalf("StoppedOnce = %v after %d attempts with sleeps %v", err, attempts, f.sleeps)
+	}
+}
+
+func TestCreateChecksForbiddenOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		exists, getFails bool
+	}{
+		{name: "existing object", exists: true},
+		{name: "missing object"},
+		{name: "failed read", getFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t)
+			s := f.store(t)
+			if tc.exists {
+				f.objects[stopObject] = fakeObject{data: []byte(`{}`), generation: 1}
+			}
+			var posts, gets int
+			f.override = func(req *http.Request) *http.Response {
+				if req.URL.Host != "storage.googleapis.com" {
+					return nil
+				}
+				if req.Method == http.MethodPost {
+					posts++
+					return response(403, nil, "")
+				}
+				gets++
+				if tc.getFails {
+					return response(503, nil, "")
+				}
+				return nil
+			}
+			already, err := s.Stop(t.Context(), "test", "collect", "")
+			if already != tc.exists || (tc.exists && err != nil) ||
+				(!tc.exists && statusOf(err) != 403) || posts != 1 || gets != 1 {
+				t.Fatalf("Stop = %v, %v; %d POSTs, %d GETs", already, err, posts, gets)
+			}
+		})
+	}
+}
+
 func TestInProgressRecord(t *testing.T) {
 	f := newFake(t)
 	s := f.store(t)
@@ -456,13 +572,13 @@ func TestInProgressRecord(t *testing.T) {
 	if current, _, _ := s.Current(t.Context()); current == nil || current.SessionID != "session-1" {
 		t.Fatalf("record after Update = %+v", current)
 	}
-	if err := s.End(t.Context(), other.WorkID); err != nil || len(f.objects) != 1 {
+	if ended, err := s.End(t.Context(), other.WorkID); err != nil || ended || len(f.objects) != 1 {
 		t.Fatalf("End for another unit = %v; want the record kept", err)
 	}
-	if err := s.End(t.Context(), rec.WorkID); err != nil || len(f.objects) != 0 {
+	if ended, err := s.End(t.Context(), rec.WorkID); err != nil || !ended || len(f.objects) != 0 {
 		t.Fatalf("End = %v, objects = %v", err, f.objects)
 	}
-	if err := s.End(t.Context(), rec.WorkID); err != nil {
+	if ended, err := s.End(t.Context(), rec.WorkID); err != nil || ended {
 		t.Fatalf("End on an absent record = %v", err)
 	}
 	if !strings.Contains(strings.Join(f.requests, "\n"), "DELETE storage.googleapis.com/storage/v1/b/"+testBucket+"/o/in-progress%2Fcurrent.json?ifGenerationMatch=") {
@@ -475,7 +591,7 @@ func TestInProgressRecord(t *testing.T) {
 	if _, err := s.Begin(t.Context(), rec); err == nil {
 		t.Fatal("Begin accepted a malformed existing record")
 	}
-	if err := s.End(t.Context(), rec.WorkID); err == nil || len(f.objects) != 1 {
+	if ended, err := s.End(t.Context(), rec.WorkID); err == nil || ended || len(f.objects) != 1 {
 		t.Fatal("End removed a malformed record")
 	}
 }
@@ -490,7 +606,7 @@ func TestEndDeleteChangedSinceRead(t *testing.T) {
 		}
 		return nil
 	}
-	if err := s.End(t.Context(), "work-1"); err == nil || !strings.Contains(err.Error(), "changed since it was read") {
+	if ended, err := s.End(t.Context(), "work-1"); err == nil || ended || !strings.Contains(err.Error(), "changed since it was read") {
 		t.Fatalf("End = %v; want a precondition error", err)
 	}
 }
@@ -543,7 +659,7 @@ func TestReadRetries(t *testing.T) {
 		}
 		return nil
 	}
-	if err := s.End(t.Context(), "work-1"); err != nil || deletes != 2 {
+	if ended, err := s.End(t.Context(), "work-1"); err != nil || !ended || deletes != 2 {
 		t.Fatalf("End = %v after %d deletes; want a retried delete that finds the object gone", err, deletes)
 	}
 }

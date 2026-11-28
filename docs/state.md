@@ -1,0 +1,27 @@
+# Factory state
+
+When shared state is configured, Cloud Storage holds two objects.
+
+- `stop/flag.json` pauses the factory. A stage with create permission can set
+  the flag. Only a human removes it.
+- `in-progress/current.json` records the single unit allowed to run.
+  The work service account creates it in `start` before creating a session.
+  If a record already exists, `start` reports its work ID, run ID, and run attempt.
+
+`start` checks the stop flag before starting work. `collect` checks it before
+collecting and while waiting, and asks an active session to stop when the flag
+is set. On successful collection or explicit `cleanup`, the work service
+account can remove the matching record once the session is gone or settled.
+The reflect gate checks the stop flag on each workflow attempt before reflect
+can run.
+
+## Recover a stale record
+
+1. Run the recovery workflow in `cleanup` mode with the original run ID. It
+   downloads that run's state artifact and cleans up the session and its record.
+2. If the artifact is unavailable and you have confirmed the session has
+   stopped, use `release` mode with the blocking work ID. This removes the
+   record only if it still belongs to that work ID.
+
+As a last resort, a human who has confirmed the session has stopped can delete
+`in-progress/current.json` directly.

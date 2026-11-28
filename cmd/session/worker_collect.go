@@ -174,12 +174,25 @@ func (r runner) collectWorker(ctx context.Context, s state, out string, stopping
 		return err
 	}
 	if stopping {
-		return errors.Join(errFactoryStopped, r.cleanup(ctx, s, "", false))
+		return errors.Join(errFactoryStopped, r.cleanup(ctx, s, status.State, false))
 	}
 	if requiredErr != nil {
 		return requiredErr
 	}
-	return r.cleanup(ctx, s, "", false)
+	return r.cleanup(ctx, s, status.State, false)
+}
+
+func (r runner) cancelWorker(ctx context.Context, id string) error {
+	client, err := r.workerClient()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workerStopGrace)
+	defer cancel()
+	if err := client.Stop(ctx, id, workerCancel); err != nil && !cfsandbox.IsNotFound(err) {
+		return fmt.Errorf("stop worker run: %w", err)
+	}
+	return nil
 }
 
 func (r runner) waitWorker(ctx context.Context, s state) (cfsandbox.Status, record.Interruptions, error) {
@@ -223,7 +236,7 @@ func (r runner) waitWorkerOrStop(ctx context.Context, s state, stopping *bool) (
 				interruptions.Notes = append(interruptions.Notes, stopCheckFailedNote)
 			}
 			if err != nil {
-				return status, interruptions, err
+				return status, interruptions, errors.Join(err, r.cancelWorker(ctx, s.WorkID))
 			}
 			*stopping = found
 		}

@@ -74,7 +74,18 @@ func New(cfg Config, oidcHTTP *http.Client, oidc claudeauth.Config) (*Store, err
 // Stopped returns the stop flag, or nil when the factory is not stopped.
 // A flag that cannot be read or decoded is an error; callers must not proceed.
 func (s *Store) Stopped(ctx context.Context) (*StopFlag, error) {
-	data, _, found, err := s.objects.Get(ctx, stopObject)
+	return s.stopped(ctx, readAttempts)
+}
+
+// StoppedOnce checks the stop flag with a single attempt, bounded to 10 seconds.
+func (s *Store) StoppedOnce(ctx context.Context) (*StopFlag, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return s.stopped(ctx, 1)
+}
+
+func (s *Store) stopped(ctx context.Context, attempts int) (*StopFlag, error) {
+	data, _, found, err := s.objects.get(ctx, stopObject, attempts)
 	if err != nil || !found {
 		return nil, err
 	}
@@ -149,13 +160,14 @@ func (s *Store) Current(ctx context.Context) (*InProgress, int64, error) {
 }
 
 // End deletes the record only if it belongs to workID. A missing record or
-// one for another unit is left alone.
-func (s *Store) End(ctx context.Context, workID string) error {
+// one for another unit is left alone and returns false.
+func (s *Store) End(ctx context.Context, workID string) (bool, error) {
 	rec, generation, err := s.Current(ctx)
 	if err != nil || rec == nil || rec.WorkID != workID {
-		return err
+		return false, err
 	}
-	return s.objects.Delete(ctx, inProgressObject, generation)
+	err = s.objects.Delete(ctx, inProgressObject, generation)
+	return err == nil, err
 }
 
 func encodeRecord(rec InProgress) ([]byte, error) {
