@@ -138,7 +138,7 @@ func (r runner) start(ctx context.Context, policyPath, roleName, candidate, file
 		}
 		return apiErr
 	}
-	s.EnvironmentID, s.EnvironmentRequestSHA256, err = r.api.CreateEnvironment(ctx, workID, allowedHosts(cfg, role))
+	s.EnvironmentID, s.EnvironmentRequestSHA256, err = r.api.CreateEnvironment(ctx, workID, cfg.ManagedAllowedHosts(role))
 	if err := saveState(s.EnvironmentID, err); err != nil {
 		return fmt.Errorf("create environment: %w", err)
 	}
@@ -190,20 +190,6 @@ func (r runner) start(ctx context.Context, policyPath, roleName, candidate, file
 // probeRole reports whether a role runs the conditions probe instead of a task.
 func probeRole(name string) bool {
 	return name == "probe" || strings.HasPrefix(name, "probe-")
-}
-
-func allowedHosts(p policy.Policy, role policy.Role) []string {
-	hosts := []string{}
-	seen := make(map[string]bool)
-	for _, rule := range role.Egress {
-		for _, host := range p.Egress[rule].AllowedHosts {
-			if !seen[host] {
-				hosts = append(hosts, host)
-				seen[host] = true
-			}
-		}
-	}
-	return hosts
 }
 
 func readDeliveryManifest(root *os.Root) ([]byte, error) {

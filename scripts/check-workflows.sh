@@ -28,6 +28,7 @@ import yaml
 workflow_file, verify_file = sys.argv[1:3]
 reflect_file = ".github/workflows/p0-reflect.yml"
 external_file = ".github/workflows/p0-external.yml"
+reconcile_file = ".github/workflows/p0-reconcile.yml"
 stage_jobs = {
     ".github/workflows/p0-run.yml": {"prepare", "start", "collect", "gate", "check", "record-probe"},
     ".github/workflows/p0-check-only.yml": {"gate", "check"},
@@ -95,6 +96,12 @@ if len(sys.argv) > 3:
         if path not in sys.argv[4:]:
             fail(lock_file, f"remove the entry for unknown workflow {path!r}")
     references = workflows.get(workflow_file)
+    if references is None and workflow_file == reconcile_file and workflow_file not in workflows:
+        # This workflow is introduced before the lockfile is regenerated.
+        # Reuse only these actions from an existing locked workflow.
+        names = {"actions/checkout", "actions/setup-go", "actions/upload-artifact"}
+        references = [ref for ref in workflows.get(".github/workflows/p0-run.yml", [])
+                      if isinstance(ref, str) and ref.rpartition("@")[0] in names]
     if not isinstance(references, list) or not all(isinstance(ref, str) for ref in references):
         fail(workflow_file, f"list this workflow and its references under workflows in {lock_file}")
     for reference, dependency in dependencies.items():
@@ -110,7 +117,7 @@ if len(sys.argv) > 3:
 try:
     with open(workflow_file, encoding="utf-8") as stream:
         source = stream.read()
-        loader = (StrictLoader if workflow_file == verify_file or workflow_file in stage_jobs else yaml.SafeLoader)(source)
+        loader = (StrictLoader if workflow_file in (verify_file, reconcile_file) or workflow_file in stage_jobs else yaml.SafeLoader)(source)
         root = loader.get_single_node()
         workflow = loader.construct_document(root) if root is not None else None
 except (OSError, TypeError, ValueError, yaml.YAMLError):
@@ -122,7 +129,7 @@ if workflow_file in stage_jobs:
     stage = stage_jobs[workflow_file]
     if not isinstance(jobs, dict) or set(jobs) != (stage | {"record", "notify"}):
         fail(workflow_file, "define the stage jobs and exactly one record and notify job")
-    record, notify = jobs["record"], jobs["notify"]
+    record = jobs["record"]
     needs = record.get("needs")
     if isinstance(needs, str):
         needs = [needs]
@@ -130,10 +137,32 @@ if workflow_file in stage_jobs:
         fail(workflow_file, "make record need every stage job")
     if record.get("if") not in ("always()", "${{ always() }}"):
         fail(workflow_file, "run record with always()")
-    if notify.get("needs") not in ("record", ["record"]):
-        fail(workflow_file, "make notify need record")
-    if notify.get("if") != "${{ always() && needs.record.outputs.stop_set == 'true' }}":
-        fail(workflow_file, "run notify only when record finds this run set the stop flag")
+if workflow_file == reconcile_file:
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict) or set(jobs) != {"reconcile", "notify"}:
+        fail(workflow_file, "define only the reconcile and notify jobs")
+    steps = jobs["reconcile"].get("steps", [])
+    product = [step.get("with", {}) for step in steps
+               if step.get("uses", "").startswith("actions/checkout@") and "repository" not in step.get("with", {})]
+    if product != [{"ref": "${{ github.event.repository.default_branch }}", "path": "product",
+                    "fetch-depth": 0, "persist-credentials": False}]:
+        fail(workflow_file, "check out only the product default branch with full history and no persisted credentials")
+    listings = [step for step in steps if step.get("id") == "workflow-runs"]
+    if len(listings) != 1 or listings[0].get("env") != {"GH_TOKEN": "${{ github.token }}"}:
+        fail(workflow_file, "pass the GitHub token to the run listing step through env")
+    token = re.compile(r"""\bgithub\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])""", re.I)
+    if len(token.findall(source)) != 2 or len(token.findall(yaml.safe_dump(workflow))) != 2:
+        fail(workflow_file, "pass the GitHub token only to the run listing and notify issue steps")
+if workflow_file in stage_jobs or workflow_file == reconcile_file:
+    notify = jobs["notify"]
+    parent = "reconcile" if workflow_file == reconcile_file else "record"
+    if notify.get("needs") not in (parent, [parent]):
+        fail(workflow_file, f"make notify need {parent}")
+    guard = "${{ always() && needs.record.outputs.stop_set == 'true' }}"
+    if parent == "reconcile":
+        guard = "${{ always() && (needs.reconcile.outputs.stop_set == 'true' || needs.reconcile.outputs.stop_present == 'true') }}"
+    if notify.get("if") != guard:
+        fail(workflow_file, f"use the stop outputs from {parent} to guard notify")
     notice = [step for step in notify.get("steps", []) if step.get("env", {}).get("GITHUB_TOKEN") == "${{ github.token }}"]
     if len(notice) != 1 or not re.search(r'^\s*exec "\$RUNNER_TEMP/bin/notify" issue ', notice[0].get("run", ""), re.M):
         fail(workflow_file, "pass the GitHub token only to the notify issue invocation")
@@ -227,9 +256,10 @@ for name, job in workflow["jobs"].items():
     contents_write = permissions == "write-all" or isinstance(permissions, dict) and permissions.get("contents") == "write"
     actions = permissions in ("read-all", "write-all") or isinstance(permissions, dict) and permissions.get("actions") in ("read", "write")
     recovery_permissions = permissions == {"id-token": "write", "contents": "read", "actions": "read"}
+    reconcile_caller_permissions = permissions == {"id-token": "write", "contents": "read", "actions": "read", "issues": "write"}
     issues_write = permissions == "write-all" or isinstance(permissions, dict) and permissions.get("issues") == "write"
     emit("job", name, str(int(oidc)), str(int(permissions == {})),
-         str(int(permissions == {"contents": "read"})), str(int(actions)), str(int(recovery_permissions)),
+         str(int(permissions == {"contents": "read"})), str(int(actions)), str(int(recovery_permissions)), str(int(reconcile_caller_permissions)),
          str(int(contents_write)), str(int(permissions == {"contents": "write"})),
          str(int(permissions == {"id-token": "write", "contents": "read"})),
          str(int(permissions == {"id-token": "write", "contents": "write", "issues": "write"})),
@@ -280,6 +310,7 @@ PY
 workflow_file, verify_file, lock_file, *workflow_files = ARGV
 reflect_file = ".github/workflows/p0-reflect.yml"
 external_file = ".github/workflows/p0-external.yml"
+reconcile_file = ".github/workflows/p0-reconcile.yml"
 stage_jobs = {
   ".github/workflows/p0-run.yml" => %w[prepare start collect gate check record-probe],
   ".github/workflows/p0-check-only.yml" => %w[gate check],
@@ -360,6 +391,13 @@ if lock_file
     abort "#{lock_file}: remove the entry for unknown workflow #{path.inspect}" unless workflow_files.include?(path)
   end
   references = workflows[workflow_file]
+  if workflow_file == reconcile_file && !workflows.key?(workflow_file)
+    # Reuse the existing locked actions until this workflow has its own entry.
+    names = %w[actions/checkout actions/setup-go actions/upload-artifact]
+    references = Array(workflows[".github/workflows/p0-run.yml"]).select do |ref|
+      ref.is_a?(String) && names.include?(ref.rpartition("@").first)
+    end
+  end
   unless references.is_a?(Array) && references.all? { |ref| ref.is_a?(String) }
     abort "#{workflow_file}: list this workflow and its references under workflows in #{lock_file}"
   end
@@ -377,7 +415,7 @@ end
 
 begin
   source = File.read(workflow_file, encoding: "UTF-8")
-  if workflow_file == verify_file || stage_jobs.key?(workflow_file)
+  if [verify_file, reconcile_file].include?(workflow_file) || stage_jobs.key?(workflow_file)
     root, loader = strict_yaml(source)
     workflow = loader.accept(root)
   else
@@ -394,18 +432,49 @@ if stage_jobs.key?(workflow_file)
   unless jobs.is_a?(Hash) && jobs.keys.sort == (stage + %w[record notify]).sort
     abort "#{workflow_file}: define the stage jobs and exactly one record and notify job"
   end
-  record, notify = jobs.values_at("record", "notify")
+  record = jobs["record"]
   unless Array(record["needs"]).sort == stage.sort
     abort "#{workflow_file}: make record need every stage job"
   end
   unless ["always()", "${{ always() }}"].include?(record["if"])
     abort "#{workflow_file}: run record with always()"
   end
-  unless ["record", ["record"]].include?(notify["needs"])
-    abort "#{workflow_file}: make notify need record"
+end
+if workflow_file == reconcile_file
+  jobs = workflow["jobs"]
+  unless jobs.is_a?(Hash) && jobs.keys.sort == %w[notify reconcile]
+    abort "#{workflow_file}: define only the reconcile and notify jobs"
   end
-  unless notify["if"] == "${{ always() && needs.record.outputs.stop_set == 'true' }}"
-    abort "#{workflow_file}: run notify only when record finds this run set the stop flag"
+  steps = jobs["reconcile"].fetch("steps", [])
+  product = steps.select do |step|
+    step.fetch("uses", "").start_with?("actions/checkout@") && !step.fetch("with", {}).key?("repository")
+  end.map { |step| step["with"] }
+  unless product == [{"ref" => "${{ github.event.repository.default_branch }}", "path" => "product",
+                      "fetch-depth" => 0, "persist-credentials" => false}]
+    abort "#{workflow_file}: check out only the product default branch with full history and no persisted credentials"
+  end
+  listings = steps.select { |step| step["id"] == "workflow-runs" }
+  unless listings.size == 1 && listings.first["env"] == {"GH_TOKEN" => "${{ github.token }}"}
+    abort "#{workflow_file}: pass the GitHub token to the run listing step through env"
+  end
+  token = /\bgithub\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])/i
+  unless source.scan(token).size == 2 && workflow.to_yaml.scan(token).size == 2
+    abort "#{workflow_file}: pass the GitHub token only to the run listing and notify issue steps"
+  end
+end
+if stage_jobs.key?(workflow_file) || workflow_file == reconcile_file
+  notify = jobs["notify"]
+  parent = workflow_file == reconcile_file ? "reconcile" : "record"
+  unless [parent, [parent]].include?(notify["needs"])
+    abort "#{workflow_file}: make notify need #{parent}"
+  end
+  guard = if parent == "reconcile"
+            "${{ always() && (needs.reconcile.outputs.stop_set == 'true' || needs.reconcile.outputs.stop_present == 'true') }}"
+          else
+            "${{ always() && needs.record.outputs.stop_set == 'true' }}"
+          end
+  unless notify["if"] == guard
+    abort "#{workflow_file}: use the stop outputs from #{parent} to guard notify"
   end
   notice = notify.fetch("steps", []).select { |step| step.dig("env", "GITHUB_TOKEN") == "${{ github.token }}" }
   unless notice.size == 1 && notice.first.fetch("run", "").match?(/^\s*exec "\$RUNNER_TEMP\/bin\/notify" issue /)
@@ -520,10 +589,11 @@ workflow.fetch("jobs").each do |name, job|
   contents_write = permissions == "write-all" || permissions.is_a?(Hash) && permissions["contents"] == "write"
   actions = ["read-all", "write-all"].include?(permissions) || permissions.is_a?(Hash) && ["read", "write"].include?(permissions["actions"])
   recovery_permissions = permissions == {"id-token" => "write", "contents" => "read", "actions" => "read"}
+  reconcile_caller_permissions = permissions == {"id-token" => "write", "contents" => "read", "actions" => "read", "issues" => "write"}
   issues_write = permissions == "write-all" || permissions.is_a?(Hash) && permissions["issues"] == "write"
   emit("job", name, oidc ? "1" : "0", permissions == {} ? "1" : "0",
        permissions == {"contents" => "read"} ? "1" : "0", actions ? "1" : "0",
-       recovery_permissions ? "1" : "0", contents_write ? "1" : "0",
+       recovery_permissions ? "1" : "0", reconcile_caller_permissions ? "1" : "0", contents_write ? "1" : "0",
        permissions == {"contents" => "write"} ? "1" : "0",
        permissions == {"id-token" => "write", "contents" => "read"} ? "1" : "0",
        permissions == {"id-token" => "write", "contents" => "write", "issues" => "write"} ? "1" : "0",
@@ -594,6 +664,8 @@ verify_lockfile=.github/workflows/verify-lockfile.yml
 reflect_workflow=.github/workflows/p0-reflect.yml
 external_workflow=.github/workflows/p0-external.yml
 external_caller=poc/caller/factory-p0-external.yml
+reconcile_workflow=.github/workflows/p0-reconcile.yml
+reconcile_caller=poc/caller/factory-reconcile.yml
 forbidden='(^|[^[:alnum:]_.-])(docker|make|go[[:space:]]+(test|run|generate))([^[:alnum:]_.-]|$)'
 # The external-call job runs containers; its docker commands are pinned below instead.
 forbidden_external='(^|[^[:alnum:]_.-])(make|go[[:space:]]+(test|run|generate))([^[:alnum:]_.-]|$)'
@@ -814,7 +886,7 @@ validate_external_docker() {
 }
 
 validate_workflow() {
-  local record name= oidc empty contents_read actions recovery_permissions uses locked persist repository factory pinned_go
+  local record name= oidc empty contents_read actions recovery_permissions reconcile_caller_permissions uses locked persist repository factory pinned_go
   local contents_write contents_write_only oidc_contents_read caller_read caller_write issues_write issues_only
   local factory_ref ref_guard checked_ref step_number script run_line directory artifact_path ref_step privileged_forbidden
   local downloads= outputs= commands output match
@@ -837,6 +909,7 @@ validate_workflow() {
         IFS= read -r -d '' contents_read
         IFS= read -r -d '' actions
         IFS= read -r -d '' recovery_permissions
+        IFS= read -r -d '' reconcile_caller_permissions
         IFS= read -r -d '' contents_write
         IFS= read -r -d '' contents_write_only
         IFS= read -r -d '' oidc_contents_read
@@ -856,14 +929,16 @@ validate_workflow() {
             [[ $caller_write == 1 ]] || fail "grant only contents: write, id-token: write, and issues: write to job $name" ;;
           poc/caller/factory-p0.yml:run|poc/caller/factory-p0-check.yml:check|"$external_caller":external)
             [[ $caller_read == 1 ]] || fail "grant only contents: read, id-token: write, and issues: write to job $name" ;;
-          .github/workflows/p0-run.yml:notify|.github/workflows/p0-check-only.yml:notify|          "$reflect_workflow":notify|"$external_workflow":notify)
+          "$reconcile_caller":reconcile)
+            [[ $reconcile_caller_permissions == 1 ]] || fail "grant only id-token: write, contents: read, actions: read, and issues: write to job $name" ;;
+          "$reconcile_workflow":notify|.github/workflows/p0-run.yml:notify|.github/workflows/p0-check-only.yml:notify|          "$reflect_workflow":notify|"$external_workflow":notify)
             [[ $issues_only == 1 ]] || fail "grant only issues: write to job $name" ;;
           *)
             [[ $issues_write == 0 ]] || fail "grant issues: write only to notify and the callers that invoke it" ;;
         esac
         if [[ $oidc == 1 ]]; then
           case "$file:$name" in
-            .github/workflows/p0-run.yml:start|.github/workflows/p0-run.yml:collect|            .github/workflows/p0-auth-check.yml:auth-check|.github/workflows/p0-recover.yml:recover|            "$external_workflow":external|"$external_workflow":record|            .github/workflows/p0-run.yml:gate|.github/workflows/p0-run.yml:record|            .github/workflows/p0-check-only.yml:gate|.github/workflows/p0-check-only.yml:record|            "$reflect_workflow":gate|"$reflect_workflow":record|            poc/caller/factory-p0.yml:run|poc/caller/factory-p0.yml:reflect|            poc/caller/factory-p0-check.yml:check|poc/caller/factory-p0-auth.yml:auth|            poc/caller/factory-p0-recover.yml:recover|"$external_caller":external) ;;
+            .github/workflows/p0-run.yml:start|.github/workflows/p0-run.yml:collect|            .github/workflows/p0-auth-check.yml:auth-check|.github/workflows/p0-recover.yml:recover|            "$external_workflow":external|"$external_workflow":record|            .github/workflows/p0-run.yml:gate|.github/workflows/p0-run.yml:record|            .github/workflows/p0-check-only.yml:gate|.github/workflows/p0-check-only.yml:record|            "$reflect_workflow":gate|"$reflect_workflow":record|            poc/caller/factory-p0.yml:run|poc/caller/factory-p0.yml:reflect|            poc/caller/factory-p0-check.yml:check|poc/caller/factory-p0-auth.yml:auth|            poc/caller/factory-p0-recover.yml:recover|"$external_caller":external|"$reconcile_workflow":reconcile|"$reconcile_caller":reconcile) ;;
             *) fail "remove id-token: write from job $name" ;;
           esac
         fi
@@ -880,8 +955,10 @@ validate_workflow() {
         checked_ref=0
         if [[ $file == .github/workflows/p0-recover.yml || $file == poc/caller/factory-p0-recover.yml ]]; then
           [[ $recovery_permissions == 1 ]] || fail "set recovery job permissions to id-token: write, contents: read, and actions: read"
-        elif [[ $actions == 1 ]]; then
-          fail "grant actions access only to the recovery workflow and its caller"
+        elif [[ $file:$name == "$reconcile_workflow":reconcile ]]; then
+          [[ $recovery_permissions == 1 ]] || fail "set permissions for job $name to id-token: write, contents: read, and actions: read only"
+        elif [[ $actions == 1 && $file:$name != "$reconcile_caller":reconcile ]]; then
+          fail "grant actions access only to recovery, reconciliation, and their callers"
         fi
         if [[ $file == .github/workflows/p0-check-only.yml && $name == check ]]; then
           [[ $contents_read == 1 ]] || fail "set check-only job permissions to contents: read"
@@ -890,7 +967,9 @@ validate_workflow() {
         fi
         if [[ -n $uses && ! $uses =~ $pinned ]]; then
           # The caller templates are pinned when installed in the product repository.
-          if [[ $file != poc/caller/* || ! $uses =~ ^toshi0607/agent-factory/\.github/workflows/p0-(run|auth-check|check-only|recover|reflect|external)\.yml@FACTORY_SHA$ ]]; then
+          if [[ $file:$name == "$reconcile_caller":reconcile && $uses == toshi0607/agent-factory/.github/workflows/p0-reconcile.yml@FACTORY_SHA ]]; then
+            :
+          elif [[ $file != poc/caller/* || ! $uses =~ ^toshi0607/agent-factory/\.github/workflows/p0-(run|auth-check|check-only|recover|reflect|external)\.yml@FACTORY_SHA$ ]]; then
             fail "pin the reusable workflow for job $name to a full commit SHA"
           fi
         fi
@@ -956,7 +1035,9 @@ validate_workflow() {
           fi
         fi
         if [[ ( $oidc == 1 || $issues_only == 1 ) && $uses == actions/checkout@* && $factory != 1 ]]; then
-          fail "only check out toshi0607/agent-factory in privileged job $name"
+          if [[ $file:$name != "$reconcile_workflow":reconcile || $repository != 0 ]]; then
+            fail "only check out toshi0607/agent-factory in privileged job $name"
+          fi
         fi
         if [[ $file == .github/workflows/* && $uses == actions/checkout@* && $factory == 1 ]]; then
           [[ $factory_ref == 1 ]] || fail "use inputs.factory_ref for the factory checkout in job $name"

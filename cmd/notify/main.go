@@ -30,6 +30,7 @@ var (
 
 type notification struct {
 	repo, stage, reason, runURL, workID string
+	ifMissing                           bool
 }
 
 type github struct {
@@ -56,6 +57,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, transpo
 	var n notification
 	flags := flag.NewFlagSet("issue", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
+	flags.BoolVar(&n.ifMissing, "if-missing", false, "create an issue only if none is open")
 	kind := flags.String("kind", "", "notification kind")
 	flags.StringVar(&n.repo, "repo", "", "owner/name")
 	flags.StringVar(&n.stage, "stage", "", "stage that set the stop flag")
@@ -128,6 +130,9 @@ func (g github) notify(ctx context.Context, n notification) (number int, created
 			}
 			if existing.Number < 1 {
 				return 0, false, errors.New("GitHub returned an invalid issue number")
+			}
+			if n.ifMissing {
+				return existing.Number, false, nil
 			}
 			_, err := g.request(ctx, http.MethodPost, fmt.Sprintf("%s/issues/%d/comments", path, existing.Number),
 				map[string]string{"body": body}, http.StatusCreated, nil)

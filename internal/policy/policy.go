@@ -23,6 +23,7 @@ type Policy struct {
 	Pricing   map[string]Prices `yaml:"pricing,omitempty"`
 	Reflect   Reflect           `yaml:"reflect"`
 	External  *External         `yaml:"external,omitempty"`
+	Reconcile *Reconcile        `yaml:"reconcile,omitempty"`
 }
 
 type Product struct {
@@ -201,7 +202,7 @@ func (p Policy) validate() error {
 	if err := p.validateReflect(); err != nil {
 		return err
 	}
-	return p.External.Validate()
+	return errors.Join(p.External.Validate(), p.Reconcile.validate())
 }
 
 func validHost(host string) bool {

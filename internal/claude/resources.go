@@ -21,48 +21,66 @@ type resourceID struct {
 	ID string `json:"id"`
 }
 
+type Networking struct {
+	Type         string   `json:"type"`
+	AllowedHosts []string `json:"allowed_hosts"`
+}
+
+type EnvironmentConfig struct {
+	Type       string     `json:"type"`
+	Networking Networking `json:"networking"`
+}
+
+func ManagedEnvironment(allowedHosts []string) EnvironmentConfig {
+	return EnvironmentConfig{"cloud", Networking{"limited", allowedHosts}}
+}
+
 func (c *Client) CreateEnvironment(ctx context.Context, name string, allowedHosts []string) (id, requestSHA256 string, err error) {
-	type networking struct {
-		Type         string   `json:"type"`
-		AllowedHosts []string `json:"allowed_hosts"`
-	}
-	type config struct {
-		Type       string     `json:"type"`
-		Networking networking `json:"networking"`
-	}
 	body := struct {
-		Name   string `json:"name"`
-		Config config `json:"config"`
-	}{name, config{"cloud", networking{"limited", allowedHosts}}}
+		Name   string            `json:"name"`
+		Config EnvironmentConfig `json:"config"`
+	}{name, ManagedEnvironment(allowedHosts)}
 	var resource resourceID
 	hash, err := c.create(ctx, "/v1/environments", body, &resource)
 	return resource.ID, hash, resource.checkID(err)
 }
 
-func (c *Client) CreateAgent(ctx context.Context, name, model, system string) (id, requestSHA256 string, err error) {
-	const toolsetType = "agent_toolset_20260401"
-	type defaults struct {
-		Enabled *bool `json:"enabled"`
-	}
-	type config struct {
-		Name    string `json:"name"`
-		Enabled bool   `json:"enabled"`
-	}
-	type toolset struct {
-		Type          string   `json:"type"`
-		DefaultConfig defaults `json:"default_config"`
-		Configs       []config `json:"configs"`
-	}
-	configs := make([]config, 0, 6)
+const toolsetType = "agent_toolset_20260401"
+
+type ToolDefaults struct {
+	Enabled *bool `json:"enabled"`
+}
+
+type ToolConfig struct {
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+}
+
+type Toolset struct {
+	Type          string       `json:"type"`
+	DefaultConfig ToolDefaults `json:"default_config"`
+	Configs       []ToolConfig `json:"configs"`
+}
+
+type AgentDefinition struct {
+	Model  string    `json:"model"`
+	System *string   `json:"system"`
+	Tools  []Toolset `json:"tools"`
+}
+
+func ManagedAgent(model, system string) AgentDefinition {
+	configs := make([]ToolConfig, 0, 6)
 	for _, name := range []string{"bash", "read", "write", "edit", "glob", "grep"} {
-		configs = append(configs, config{name, true})
+		configs = append(configs, ToolConfig{name, true})
 	}
+	return AgentDefinition{model, new(system), []Toolset{{toolsetType, ToolDefaults{new(false)}, configs}}}
+}
+
+func (c *Client) CreateAgent(ctx context.Context, name, model, system string) (id, requestSHA256 string, err error) {
 	body := struct {
-		Name   string    `json:"name"`
-		Model  string    `json:"model"`
-		System string    `json:"system"`
-		Tools  []toolset `json:"tools"`
-	}{name, model, system, []toolset{{toolsetType, defaults{new(false)}, configs}}}
+		Name string `json:"name"`
+		AgentDefinition
+	}{name, ManagedAgent(model, system)}
 	var resource struct {
 		resourceID
 		Tools json.RawMessage `json:"tools"`
@@ -72,7 +90,7 @@ func (c *Client) CreateAgent(ctx context.Context, name, model, system string) (i
 		return resource.ID, hash, err
 	}
 	unconfirmed := errors.New("agent response does not confirm that web tools are disabled")
-	var toolsets []toolset
+	var toolsets []Toolset
 	if err := json.Unmarshal(resource.Tools, &toolsets); err != nil {
 		return resource.ID, hash, unconfirmed
 	}
@@ -82,7 +100,7 @@ func (c *Client) CreateAgent(ctx context.Context, name, model, system string) (i
 			continue
 		}
 		if tools.DefaultConfig.Enabled == nil || *tools.DefaultConfig.Enabled ||
-			slices.ContainsFunc(tools.Configs, func(cfg config) bool {
+			slices.ContainsFunc(tools.Configs, func(cfg ToolConfig) bool {
 				return cfg.Enabled && (cfg.Name == "web_fetch" || cfg.Name == "web_search")
 			}) {
 			return resource.ID, hash, unconfirmed

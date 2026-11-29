@@ -21,6 +21,15 @@ const (
 	readAttempts   = 4
 )
 
+type objectTooLarge struct {
+	operation string
+	limit     int
+}
+
+func (e *objectTooLarge) Error() string {
+	return fmt.Sprintf("%s: object exceeds %d bytes", e.operation, e.limit)
+}
+
 func objectSizeLimit(name string) int {
 	if auditlog.ValidObjectName(name) {
 		return auditlog.MaxBytes
@@ -120,7 +129,7 @@ func (o *objects) get(ctx context.Context, name string, attempts int) ([]byte, i
 			return fmt.Errorf("%s: %w", operation, errTransport)
 		}
 		if len(data) > limit {
-			return fmt.Errorf("%s: object exceeds %d bytes", operation, limit)
+			return &objectTooLarge{operation, limit}
 		}
 		found = true
 		return nil
@@ -163,15 +172,10 @@ func (o *objects) upload(ctx context.Context, name string, data []byte, ifGenera
 	if limit := objectSizeLimit(name); len(data) > limit {
 		return false, false, fmt.Errorf("%s: object exceeds %d bytes", operation, limit)
 	}
-	query := url.Values{
-		"uploadType":        {"media"},
-		"name":              {name},
-		"ifGenerationMatch": {strconv.FormatInt(ifGeneration, 10)},
-	}
-	target := storageBase + "/upload/storage/v1/b/" + url.PathEscape(o.bucket) + "/o?" + query.Encode()
+	query := url.Values{"ifGenerationMatch": {strconv.FormatInt(ifGeneration, 10)}}
 	ctx, cancel := context.WithTimeout(ctx, o.google.timeout)
 	defer cancel()
-	resp, err := o.send(ctx, http.MethodPost, target, data, operation)
+	resp, err := o.send(ctx, http.MethodPost, o.uploadURL(name, query), data, operation)
 	if err != nil {
 		return false, errors.Is(err, errTransport), err
 	}
@@ -184,6 +188,12 @@ func (o *objects) upload(ctx context.Context, name string, data []byte, ifGenera
 	default:
 		return false, resp.StatusCode >= 500, responseError(resp, operation)
 	}
+}
+
+func (o *objects) uploadURL(name string, query url.Values) string {
+	query.Set("uploadType", "media")
+	query.Set("name", name)
+	return storageBase + "/upload/storage/v1/b/" + url.PathEscape(o.bucket) + "/o?" + query.Encode()
 }
 
 // resolve learns the outcome of an ambiguous upload with one read.

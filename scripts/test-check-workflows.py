@@ -1,4 +1,4 @@
-"""Offline regression tests for the external-call workflow and its checker."""
+"""Offline regression tests for the external-call and reconciliation workflows."""
 
 import json
 import os
@@ -12,6 +12,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = Path(".github/workflows/p0-external.yml")
+RECONCILE_WORKFLOW = Path(".github/workflows/p0-reconcile.yml")
 GUARD = "always() && steps.reserve.outputs.reserved == 'true'"
 SETTLE = "Settle the reservation"
 RECONCILE = "Reconcile with Cloud Audit Logs"
@@ -113,6 +114,26 @@ def check_parsers(source, temp):
             assert run.returncode == expected, (name, parser, run.returncode, run.stderr)
             if expected:
                 assert run.stderr.startswith(f"{WORKFLOW}:"), (name, parser, run.stderr)
+        print(name, *codes, sep="\t")
+
+
+    (temp / WORKFLOW).write_text(source)
+    reconcile = (ROOT / RECONCILE_WORKFLOW).read_text()
+    for name, edited, expected in (
+        ("reconciliation workflow", reconcile, 0),
+        ("reconciliation notify needs wrong job", replace(reconcile, "    needs: reconcile", "    needs: record"), 1),
+        ("reconciliation writes Actions", replace(reconcile, "      actions: read", "      actions: write"), 1),
+        ("reconciliation shallow checkout", replace(reconcile, "          fetch-depth: 0", "          fetch-depth: 1"), 1),
+        ("reconciliation action outside existing lock", replace(reconcile, "actions/upload-artifact@v7.0.2", "actions/upload-artifact@v9.0.0"), 1),
+    ):
+        (temp / RECONCILE_WORKFLOW).write_text(edited)
+        codes = []
+        for parser, env in zip(("Python", "Ruby"), envs):
+            run = subprocess.run(["bash", "scripts/check-workflows.sh"], cwd=temp, env=env, capture_output=True, text=True)
+            codes.append(run.returncode)
+            assert run.returncode == expected, (name, parser, run.returncode, run.stderr)
+            if expected:
+                assert run.stderr.startswith(f"{RECONCILE_WORKFLOW}:"), (name, parser, run.stderr)
         print(name, *codes, sep="\t")
 
 
@@ -221,9 +242,44 @@ docker() {
     print("workflow run blocks: passed (stubbed Docker and timeout)")
 
 
+def check_reconcile_steps(temp):
+    source = (ROOT / RECONCILE_WORKFLOW).read_text()
+    jobs = yaml.safe_load(source)["jobs"]
+    for job in jobs.values():
+        for step in job["steps"]:
+            if "run" in step:
+                subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
+
+    if shutil.which("jq") is None:
+        print("reconciliation run blocks: syntax checked (jq unavailable for listing fixture)")
+        return
+
+    listing = next(step["run"] for step in jobs["reconcile"]["steps"] if step.get("id") == "workflow-runs")
+    env = dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_REPOSITORY="example/repo")
+    stub = r'''
+gh() {
+  [[ "$*" == 'api --paginate repos/example/repo/actions/runs?created=>='*'&per_page=100' ]] || return 2
+  printf '%s\n' '{"total_count":2,"workflow_runs":[{"id":1,"run_attempt":1,"path":".github/workflows/factory-p0.yml","event":"schedule","status":"completed","conclusion":"failure","created_at":"2026-12-01T00:00:00Z","body":"hidden"}]}'
+  if [[ "$LIST_COMPLETE" == true ]]; then
+    printf '%s\n' '{"total_count":2,"workflow_runs":[{"id":2,"run_attempt":2,"path":".github/workflows/factory-p0.yml","event":"push","status":"completed","conclusion":null,"created_at":"2026-12-01T01:00:00Z","body":"hidden"}]}'
+  fi
+}
+'''
+    for complete in (True, False):
+        run = subprocess.run(["bash", "-o", "pipefail", "-c", stub + listing],
+                             env=dict(env, LIST_COMPLETE=str(complete).lower()), capture_output=True, text=True)
+        assert (run.returncode == 0) == complete, run.stderr
+        if complete:
+            runs = json.loads((temp / "runs.json").read_text())
+            assert [run["id"] for run in runs] == [1, 2]
+            assert runs[1]["conclusion"] is None and "body" not in runs[1]
+    print("reconciliation run blocks: passed (stubbed GitHub listing)")
+
+
 if __name__ == "__main__":
     workflow = (ROOT / WORKFLOW).read_text()
     with tempfile.TemporaryDirectory(prefix="agent-factory-workflows-") as directory:
         temp = Path(directory)
         check_parsers(workflow, temp)
         check_run_steps(workflow, temp)
+        check_reconcile_steps(temp)

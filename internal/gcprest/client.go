@@ -1,5 +1,5 @@
 // Package gcprest reads Cloud Logging entries and Secret Manager secret names
-// over REST for the external-call reconciliation. It reaches only the two
+// and writes Cloud Monitoring metrics over REST. It reaches only the
 // Google hosts it needs, follows no redirects, caps response sizes, and keeps
 // request URLs and Google error messages out of its errors.
 package gcprest
@@ -30,6 +30,7 @@ const (
 
 var allowedHosts = map[string]bool{
 	"logging.googleapis.com":       true,
+	"monitoring.googleapis.com":    true,
 	"secretmanager.googleapis.com": true,
 }
 
@@ -196,6 +197,9 @@ func (c *Client) call(ctx context.Context, method, target string, body []byte, o
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return responseError(resp, operation)
+	}
+	if out == nil {
+		return nil
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, pageBodyLimit+1))
 	if err != nil {

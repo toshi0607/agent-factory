@@ -20,9 +20,21 @@ const (
 var (
 	runNumber     = regexp.MustCompile(`^[0-9]+$`)
 	objectPattern = regexp.MustCompile(`^audit/[0-9]{4}-(0[1-9]|1[0-2])/[0-9]+-[0-9]+-(work|check|reflect|external|recover|reconcile)\.jsonl$`)
+	unsafeOutput  = regexp.MustCompile(`[^A-Za-z0-9 _.:/-]`)
 )
 
 func ValidObjectName(name string) bool { return objectPattern.MatchString(name) }
+
+func ValidStage(stage string) bool {
+	_, err := ObjectName("2000-01", "1", "1", stage)
+	return err == nil
+}
+
+// SafeOutput makes a stop reason safe for a single GitHub output line.
+func SafeOutput(value string) string {
+	clean := unsafeOutput.ReplaceAllString(value, "")
+	return clean[:min(len(clean), 200)]
+}
 
 func ObjectName(month, runID, runAttempt, stage string) (string, error) {
 	name := fmt.Sprintf("audit/%s/%s-%s-%s.jsonl", month, runID, runAttempt, stage)

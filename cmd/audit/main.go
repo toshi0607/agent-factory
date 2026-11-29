@@ -21,13 +21,13 @@ import (
 )
 
 var (
-	auditString  = regexp.MustCompile(`^[A-Za-z0-9._:/@+=-]{0,200}$`)
-	unsafeOutput = regexp.MustCompile(`[^A-Za-z0-9 _.:/-]`)
+	auditString = regexp.MustCompile(`^[A-Za-z0-9._:/@+=-]{0,200}$`)
 )
 
 type auditStore interface {
 	Stopped(context.Context) (*factorystate.StopFlag, error)
 	PutAudit(context.Context, string, []byte) (bool, error)
+	ProbeAuditOverwrite(context.Context, string, []byte) (bool, error)
 }
 
 type command struct {
@@ -38,12 +38,13 @@ type command struct {
 }
 
 type receipt struct {
-	Object     string `json:"object"`
-	SHA256     string `json:"sha256"`
-	Uploaded   bool   `json:"uploaded"`
-	StopSet    bool   `json:"stop_set_by_this_run"`
-	StopSetBy  string `json:"stop_set_by"`
-	StopReason string `json:"stop_reason"`
+	ImmutableCheck string `json:"immutable_check"`
+	Object         string `json:"object"`
+	SHA256         string `json:"sha256"`
+	Uploaded       bool   `json:"uploaded"`
+	StopSet        bool   `json:"stop_set_by_this_run"`
+	StopSetBy      string `json:"stop_set_by"`
+	StopReason     string `json:"stop_reason"`
 }
 
 func main() {
@@ -134,7 +135,7 @@ func (c command) run(ctx context.Context, args []string) error {
 		return errors.New("could not write audit.jsonl")
 	}
 
-	rec := receipt{Object: name, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
+	rec := receipt{ImmutableCheck: "not_checked", Object: name, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
 	stateErr := c.publish(ctx, &rec, runID, data)
 	recordErr := delivery.WriteAtomic(filepath.Join(*out, "record.json"), func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(rec)
@@ -157,11 +158,23 @@ func (c command) publish(ctx context.Context, rec *receipt, runID string, data [
 	stop, stopErr := store.Stopped(ctx)
 	if stop != nil {
 		rec.StopSet = stop.RunID == runID
-		rec.StopSetBy, rec.StopReason = safeOutput(stop.SetBy), safeOutput(stop.Reason)
+		rec.StopSetBy, rec.StopReason = auditlog.SafeOutput(stop.SetBy), auditlog.SafeOutput(stop.Reason)
 	}
 	rec.Uploaded, err = store.PutAudit(ctx, rec.Object, data)
 	if err == nil && !rec.Uploaded {
 		err = errors.New("audit object already exists for this run attempt")
+	}
+	if err == nil {
+		denied, probeErr := store.ProbeAuditOverwrite(ctx, rec.Object, data)
+		switch {
+		case probeErr != nil:
+			err = errors.New("could not check audit immutability")
+		case denied:
+			rec.ImmutableCheck = "denied"
+		default:
+			rec.ImmutableCheck = "allowed"
+			err = errors.New("audit objects are replaceable by this stage")
+		}
 	}
 	return errors.Join(stopErr, err)
 }
@@ -186,9 +199,4 @@ func safeString(value string) string {
 		return "invalid"
 	}
 	return value
-}
-
-func safeOutput(value string) string {
-	clean := unsafeOutput.ReplaceAllString(value, "")
-	return clean[:min(len(clean), 200)]
 }

@@ -77,6 +77,17 @@ reflect:
   dependency_files: [go.mod, go.sum, go.work, go.work.sum, "**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum"]
   protected:
     - Makefile
+reconcile:
+  anchor_commit: 09c52b0d5562e50b6bb3d7d407672d3122e53201
+  runs_since: 2026-11-29T13:30:00Z
+  factory_paths: ["services/*/*.go"]
+  workflows:
+    factory-p0.yml: work
+    factory-p0-check.yml: check
+    factory-p0-external.yml: external
+    factory-reconcile.yml: reconcile
+  session_grace_minutes: 10
+  consecutive_failures: 3
 external:
   stop_after_denials: 40
   resource_patterns:

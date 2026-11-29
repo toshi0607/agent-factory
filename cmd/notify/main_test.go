@@ -47,6 +47,8 @@ func TestNotifyIssue(t *testing.T) {
 		wantError bool
 	}{
 		{"create", []reply{list, create}, true, false},
+		{"if missing without existing issue", []reply{list, create}, true, false},
+		{"if missing with existing issue", []reply{{http.MethodGet, issuesPath, 200, `[{"number":7}]`}}, false, false},
 		{"create missing label", []reply{list, create422, label, create}, true, false},
 		{"label creation race", []reply{list, create422, label422, create}, true, false},
 		{"comment", []reply{
@@ -111,7 +113,11 @@ func TestNotifyIssue(t *testing.T) {
 					Header: http.Header{"Location": {"https://example.invalid/" + testToken}},
 					Body:   io.NopCloser(strings.NewReader(r.body))}, nil
 			})
-			err := run(t.Context(), issueArgs(), tokenEnv, transport, &out)
+			args := issueArgs()
+			if tc.name == "if missing with existing issue" || tc.name == "if missing without existing issue" {
+				args = append(args, "-if-missing")
+			}
+			err := run(t.Context(), args, tokenEnv, transport, &out)
 			if calls != len(tc.replies) || (err != nil) != tc.wantError {
 				t.Fatalf("calls = %d, error = %v", calls, err)
 			}

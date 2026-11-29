@@ -21,11 +21,14 @@ import (
 )
 
 type fakeStore struct {
-	flag    *factorystate.StopFlag
-	created bool
-	object  string
-	data    []byte
-	stopErr error
+	flag         *factorystate.StopFlag
+	created      bool
+	object       string
+	data         []byte
+	stopErr      error
+	probeErr     error
+	probeAllowed bool
+	probed       bool
 }
 
 func (f *fakeStore) Stopped(context.Context) (*factorystate.StopFlag, error) {
@@ -35,6 +38,14 @@ func (f *fakeStore) Stopped(context.Context) (*factorystate.StopFlag, error) {
 func (f *fakeStore) PutAudit(_ context.Context, name string, data []byte) (bool, error) {
 	f.object, f.data = name, data
 	return f.created, nil
+}
+
+func (f *fakeStore) ProbeAuditOverwrite(_ context.Context, name string, data []byte) (bool, error) {
+	f.probed = true
+	if name != f.object || !bytes.Equal(data, f.data) {
+		return false, errors.New("probe changed object name or contents")
+	}
+	return !f.probeAllowed, f.probeErr
 }
 
 func writeFixture(t *testing.T, dir, file, value string) {
@@ -150,7 +161,7 @@ func TestStageArtifacts(t *testing.T) {
 			if bytes.Contains(log, []byte("PRIVATE")) || bytes.Contains(log, []byte("bad task")) {
 				t.Fatalf("audit copied a disallowed value: %s", log)
 			}
-			if rec != (receipt{Object: "audit/2026-11/123-2-" + tc.stage + ".jsonl", SHA256: hash(string(log))}) {
+			if rec != (receipt{ImmutableCheck: "not_checked", Object: "audit/2026-11/123-2-" + tc.stage + ".jsonl", SHA256: hash(string(log))}) {
 				t.Fatalf("record.json = %+v", rec)
 			}
 			var events []string
@@ -207,7 +218,7 @@ func TestUploadAndStopOutputs(t *testing.T) {
 			}
 			reason := ("authprecheck failed" + strings.Repeat("X", 210))[:200]
 			if rec.Uploaded != tc.created || rec.StopSet != tc.stopSet || rec.StopSetBy != "work-start" || rec.StopReason != reason ||
-				store.object != rec.Object || !bytes.Equal(store.data, log) {
+				store.object != rec.Object || !bytes.Equal(store.data, log) || store.probed != tc.created {
 				t.Fatalf("unexpected upload or receipt: %+v", rec)
 			}
 			want := fmt.Sprintf("earlier=value\nstop_set=%t\nstop_set_by=work-start\nstop_reason=%s\n", tc.stopSet, reason)
@@ -234,5 +245,34 @@ func TestInvalidJobResult(t *testing.T) {
 		if err := cmd.run(t.Context(), []string{"record", "-stage", "work", "-in", t.TempDir(), "-out", t.TempDir(), "-result", value}); err == nil {
 			t.Errorf("accepted invalid job result %q", value)
 		}
+	}
+}
+
+func TestAuditImmutability(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		allow bool
+		err   error
+		want  string
+	}{
+		{"denied", false, nil, "denied"},
+		{"allowed", true, nil, "allowed"},
+		{"error", false, errors.New("private API response"), "not_checked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := testCommand()
+			store := &fakeStore{created: true, probeAllowed: tc.allow, probeErr: tc.err}
+			cmd.openStore = func() (auditStore, error) { return store, nil }
+			_, rec, _, err := runRecord(t, cmd, "work", nil)
+			if rec.ImmutableCheck != tc.want || !store.probed || (err != nil) != (tc.allow || tc.err != nil) {
+				t.Fatalf("receipt = %+v, error = %v", rec, err)
+			}
+			if tc.allow && !strings.Contains(err.Error(), "audit objects are replaceable by this stage") {
+				t.Fatalf("missing immutability error: %v", err)
+			}
+			if tc.err != nil && strings.Contains(err.Error(), "private") {
+				t.Fatal("probe error leaked API details")
+			}
+		})
 	}
 }
