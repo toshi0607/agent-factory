@@ -556,3 +556,15 @@ func TestWorkID(t *testing.T) {
 		t.Fatalf("extra argument accepted")
 	}
 }
+
+func TestReconcileUncleanGatewayStillFindsUnexpectedEntry(t *testing.T) {
+	google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any {
+		return [][]map[string]any{append(matchingEntries(), entry("9", "GetSecret", secretName("a"), 0))}
+	}}
+	summary := reconcileFixture(t, "summary.json", `{"clean_shutdown":false,"work_id":"test-work"}`)
+	run := runReconcile(t, google, "-summary", summary)
+	if run.code != 1 || run.err != nil || run.result.Matched || run.result.Outcome != "mismatch" ||
+		!run.result.GatewayUnclean || len(run.result.UnexpectedInCloudLogs) != 1 {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}

@@ -31,7 +31,8 @@ It reads the repository variables `FACTORY_GCP_WIF_PROVIDER`,
    with the run prefix remains.
    A mismatch exits 1 and triggers the stop flag. An unclean gateway summary
    without an unfinished intent or an unexpected Cloud Audit Logs entry is
-   incomplete (exit 4), because the comparison could not run.
+   incomplete (exit 4); its Cloud Audit Logs are still read when the gateway
+   record has a time window.
    When no mismatch is known,
    a tool error such as a duplicate final record or out-of-order sequence exits 2,
    and missing Cloud Audit Logs entries after the full wait or leftover secrets

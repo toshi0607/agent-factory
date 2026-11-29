@@ -171,12 +171,17 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 		return 2, err
 	}
 	result.Expected = total(expected)
-	if result.GatewayUnclean || len(result.UnreconciledForwarded) > 0 || len(result.UnfinishedIntents) > 0 {
+	if len(result.UnreconciledForwarded) > 0 || len(result.UnfinishedIntents) > 0 {
 		return writeReconcileResult(opts.out, result)
 	}
 	if since.IsZero() {
+		if result.GatewayUnclean {
+			return writeReconcileResult(opts.out, result)
+		}
 		return 2, errors.New("-audit has no records")
 	}
+	// An unclean gateway still has its Cloud Audit Logs read: an operation
+	// that Google recorded and the gateway did not is a mismatch either way.
 	api, principal, err := c.openRecord()
 	if err != nil {
 		return 2, err
@@ -238,6 +243,9 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 
 func writeReconcileResult(path string, result reconcileResult) (int, error) {
 	exit := 0
+	if result.GatewayUnclean {
+		result.Matched = false
+	}
 	switch {
 	case len(result.UnreconciledForwarded) > 0, len(result.UnfinishedIntents) > 0, len(result.UnexpectedInCloudLogs) > 0:
 		result.Outcome, exit = "mismatch", 1
