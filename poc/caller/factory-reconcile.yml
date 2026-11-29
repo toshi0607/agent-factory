@@ -31,4 +31,4 @@ jobs:
       gcp_reconcile_service_account: ${{ vars.FACTORY_GCP_RECONCILE_SERVICE_ACCOUNT }}
       state_bucket: ${{ vars.FACTORY_STATE_BUCKET }}
       monitoring_project: ${{ vars.FACTORY_GCP_PROJECT }}
-      check_sessions: ${{ github.event_name == 'workflow_dispatch' && inputs.check_sessions }}
+      check_sessions: ${{ github.event_name == 'schedule' || inputs.check_sessions }}
