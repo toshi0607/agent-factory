@@ -19,4 +19,5 @@ jobs:
       gcp_ext_record_service_account: ${{ vars.FACTORY_GCP_EXT_RECORD_SERVICE_ACCOUNT }}
       state_bucket: ${{ vars.FACTORY_STATE_BUCKET }}
       record_project: ${{ vars.FACTORY_RECORD_PROJECT }}
+      record_project_number: ${{ vars.FACTORY_RECORD_PROJECT_NUMBER }}
       test_member: ${{ vars.FACTORY_RECORD_TEST_MEMBER }}

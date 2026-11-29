@@ -21,6 +21,9 @@ on:
       record_project:
         type: string
         required: true
+      record_project_number:
+        type: string
+        required: true
       test_member:
         type: string
         required: true
@@ -53,6 +56,7 @@ jobs:
           GCP_EXT_RECORD_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_record_service_account }}
           STATE_BUCKET: ${{ inputs.state_bucket }}
           RECORD_PROJECT: ${{ inputs.record_project }}
+          RECORD_PROJECT_NUMBER: ${{ inputs.record_project_number }}
           TEST_MEMBER: ${{ inputs.test_member }}
         run: |
           if [[ ! "$FACTORY_REF" =~ ^[0-9a-f]{40}$ ]]; then
@@ -72,6 +76,7 @@ jobs:
           [[ "$GCP_EXT_RECORD_SERVICE_ACCOUNT" =~ $account ]] || invalid gcp_ext_record_service_account
           [[ "$STATE_BUCKET" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]] || invalid state_bucket
           [[ "$RECORD_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || invalid record_project
+          [[ "$RECORD_PROJECT_NUMBER" =~ ^[1-9][0-9]{5,19}$ ]] || invalid record_project_number
           [[ ${#TEST_MEMBER} -le 254 && "$TEST_MEMBER" =~ ^[A-Za-z0-9._%+-]{1,64}@($label\.)+$label$ ]] ||
             invalid test_member
           run_prefix="r$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n' | cut -c1-11)"
@@ -235,6 +240,7 @@ jobs:
           FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
           FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_record_service_account }}
           RECORD_PROJECT: ${{ inputs.record_project }}
+          RECORD_PROJECT_NUMBER: ${{ inputs.record_project_number }}
         run: |
           set -euo pipefail
           if [[ ! -f "$RUNNER_TEMP/external/client.json" ]]; then
@@ -242,7 +248,8 @@ jobs:
             exit 0
           fi
           exec "$RUNNER_TEMP/bin/gateway" reconcile -audit "$RUNNER_TEMP/external/audit.jsonl" \
-            -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -out "$RUNNER_TEMP/external/reconcile.json"
+            -project "$RECORD_PROJECT" -project-number "$RECORD_PROJECT_NUMBER" -run "$RUN_PREFIX" \
+            -out "$RUNNER_TEMP/external/reconcile.json"
       - name: Summarize the external calls
         if: always() && steps.reserve.outputs.reserved == 'true'
         run: |
