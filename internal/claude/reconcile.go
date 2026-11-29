@@ -2,6 +2,7 @@ package claude
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -13,6 +14,29 @@ type ListedSession struct {
 	CreatedAt     time.Time       `json:"created_at"`
 	EnvironmentID string          `json:"environment_id"`
 	Agent         AgentDefinition `json:"agent"`
+}
+
+// UnmarshalJSON keeps a session whose agent snapshot has an unexpected shape:
+// the listing must still account for every session. The snapshot is then
+// empty, and the definition comparison reports its fields as not checked.
+func (s *ListedSession) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ID            string          `json:"id"`
+		CreatedAt     time.Time       `json:"created_at"`
+		EnvironmentID string          `json:"environment_id"`
+		Agent         json.RawMessage `json:"agent"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*s = ListedSession{ID: raw.ID, CreatedAt: raw.CreatedAt, EnvironmentID: raw.EnvironmentID}
+	if len(raw.Agent) > 0 {
+		var agent AgentDefinition
+		if json.Unmarshal(raw.Agent, &agent) == nil {
+			s.Agent = agent
+		}
+	}
+	return nil
 }
 
 type Environment struct {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"regexp"
@@ -25,7 +26,11 @@ func (r *report) checkSessions(ctx context.Context, store stateStore, api sessio
 	since := now.AddDate(0, 0, -7)
 	sessions, err := api.ListSessions(ctx, since)
 	if err != nil {
-		return errors.New("could not list Claude sessions")
+		var httpErr *claude.HTTPError
+		if errors.As(err, &httpErr) {
+			return fmt.Errorf("could not list Claude sessions: HTTP %d", httpErr.StatusCode)
+		}
+		return errors.New("could not list Claude sessions: no usable response")
 	}
 	grace := time.Duration(p.Reconcile.SessionGraceMinutes) * time.Minute
 	if current != nil && (current.StartedAt.IsZero() || current.StartedAt.After(now)) && current.SessionID == "" {

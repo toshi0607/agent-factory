@@ -285,7 +285,7 @@ func TestRunPublication(t *testing.T) {
 		{"state required", func(f *fixture) {
 			f.cmd.openStore = func() (stateStore, error) { return nil, nil }
 		}, "skip", false, "not_checked", "not_checked", "factory state is required", nil},
-		{"list error", func(f *fixture) { f.claude.listErr = errors.New(privateText) }, "check", false, "denied", "checked", "could not list Claude sessions", nil},
+		{"list error", func(f *fixture) { f.claude.listErr = errors.New(privateText) }, "check", false, "denied", "checked", "could not list Claude sessions: no usable response", nil},
 		{"audit list error", func(f *fixture) { f.store.listErr = errors.New(privateText) }, "check", false, "denied", "not_checked", "could not list audit objects", nil},
 		{"invalid workflow runs", func(f *fixture) {
 			write(f.t, filepath.Join(f.dir, "runs.json"), `[{"body":"`+privateText+`"}]`)
