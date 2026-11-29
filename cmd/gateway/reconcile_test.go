@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -41,8 +42,8 @@ func auditFixture(t *testing.T) string {
 	lines := []map[string]any{
 		{"decision": "refused", "service": secretManagerService, "method": "UpdateSecret", "rule_id": "method"},
 		{"decision": "intent", "service": secretManagerService, "method": "CreateSecret", "resources": []string{"projects/" + recProject, secret}},
-		{"decision": "forwarded", "service": secretManagerService, "method": "CreateSecret", "resources": []string{"projects/" + recProject, secret}, "upstream_code": "OK"},
 		{"decision": "forwarded", "service": secretManagerService, "method": "AddSecretVersion", "resources": []string{secret}, "upstream_code": "OK"},
+		{"seq": 2, "decision": "forwarded", "service": secretManagerService, "method": "CreateSecret", "resources": []string{"projects/" + recProject, secret}, "upstream_code": "OK"},
 		{"decision": "forwarded", "service": secretManagerService, "method": "AccessSecretVersion", "resources": []string{secret + "/versions/1"}, "upstream_code": "OK"},
 		{"decision": "forwarded", "service": secretManagerService, "method": "GetSecret", "resources": []string{secret}, "upstream_code": "OK"},
 		{"decision": "forwarded", "service": secretManagerService, "method": "GetSecret", "resources": []string{secretName("missing")}, "upstream_code": "NOT_FOUND"},
@@ -53,7 +54,9 @@ func auditFixture(t *testing.T) string {
 	}
 	var b strings.Builder
 	for i, line := range lines {
-		line["seq"] = i + 1
+		if line["seq"] == nil {
+			line["seq"] = i + 1
+		}
 		line["time"] = recStart.Add(time.Duration(i) * time.Second)
 		if line["resources"] == nil {
 			line["resources"] = []string{}
@@ -64,11 +67,21 @@ func auditFixture(t *testing.T) string {
 		}
 		b.Write(append(data, '\n'))
 	}
-	path := filepath.Join(t.TempDir(), "audit.jsonl")
-	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+	return reconcileFixture(t, "audit.jsonl", b.String())
+}
+
+func reconcileFixture(t *testing.T, name, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func cleanSummaryFixture(t *testing.T) string {
+	t.Helper()
+	return reconcileFixture(t, "summary.json", `{"clean_shutdown":true,"work_id":"test-work"}`)
 }
 
 func entry(id, method, resource string, code int) map[string]any {
@@ -203,8 +216,9 @@ func runReconcile(t *testing.T, google *fakeGoogle, extra ...string) reconcileRu
 		},
 	}
 	out := filepath.Join(t.TempDir(), "reconcile.json")
-	args := append([]string{"-audit", auditFixture(t), "-project", recProject, "-run", recRun, "-out", out, "-wait", "60s"}, extra...)
-	run.code, run.err = c.reconcile(context.Background(), args)
+	args := append([]string{"-audit", auditFixture(t), "-summary", cleanSummaryFixture(t),
+		"-project", recProject, "-run", recRun, "-out", out, "-wait", "60s"}, extra...)
+	run.code, run.err = c.reconcile(t.Context(), args)
 	if data, err := os.ReadFile(out); err == nil {
 		if err := json.Unmarshal(data, &run.result); err != nil {
 			t.Fatal(err)
@@ -220,12 +234,12 @@ func TestReconcileExactMatch(t *testing.T) {
 		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 	}
 	r := run.result
-	if !r.Matched || r.Expected != 8 || r.Actual != 8 || r.Polls != 1 || len(r.LeftoverResources) != 0 || run.sleeps != 0 {
+	if !r.Matched || r.Expected != 8 || r.Actual != 8 || r.Polls != 2 || len(r.LeftoverResources) != 0 || run.sleeps != 1 {
 		t.Fatalf("result = %+v", r)
 	}
 	want := `protoPayload.serviceName="secretmanager.googleapis.com" AND protoPayload.authenticationInfo.principalEmail="` +
 		recPrincipal + `" AND timestamp>="2026-11-29T02:59:00Z"`
-	if len(google.filters) != 1 || google.filters[0] != want {
+	if !slices.Equal(google.filters, []string{want, want}) {
 		t.Fatalf("filters = %q", google.filters)
 	}
 }
@@ -239,7 +253,37 @@ func TestReconcileWaitsForLateEntries(t *testing.T) {
 		return [][]map[string]any{entries}
 	}}
 	run := runReconcile(t, google)
-	if run.code != 0 || !run.result.Matched || run.result.Polls != 3 || run.sleeps != 2 {
+	if run.code != 0 || !run.result.Matched || run.result.Polls != 4 || run.sleeps != 3 {
+		t.Fatalf("exit %d, err %v, sleeps %d, result %+v", run.code, run.err, run.sleeps, run.result)
+	}
+}
+
+func TestReconcileConfirmationFindsLateUnexpectedEntry(t *testing.T) {
+	google := &fakeGoogle{t: t, logPages: func(poll int) [][]map[string]any {
+		entries := matchingEntries()
+		if poll > 1 {
+			entries = append(entries, entry("9", "GetSecret", secretName("a"), 0))
+		}
+		return [][]map[string]any{entries}
+	}}
+	run := runReconcile(t, google, "-wait", "0s")
+	want := []callCount{{callKey{"GetSecret", secretName("a"), "OK"}, 1}}
+	if run.code != 1 || run.err != nil || run.result.Matched || run.result.Polls != 2 || run.sleeps != 1 ||
+		!slices.Equal(run.result.UnexpectedInCloudLogs, want) {
+		t.Fatalf("exit %d, err %v, sleeps %d, result %+v", run.code, run.err, run.sleeps, run.result)
+	}
+}
+
+func TestReconcileRequiresConsecutiveMatches(t *testing.T) {
+	google := &fakeGoogle{t: t, logPages: func(poll int) [][]map[string]any {
+		entries := matchingEntries()
+		if poll == 2 {
+			entries = entries[:len(entries)-1]
+		}
+		return [][]map[string]any{entries}
+	}}
+	run := runReconcile(t, google)
+	if run.code != 0 || run.err != nil || !run.result.Matched || run.result.Polls != 4 || run.sleeps != 3 {
 		t.Fatalf("exit %d, err %v, sleeps %d, result %+v", run.code, run.err, run.sleeps, run.result)
 	}
 }
@@ -361,26 +405,111 @@ func TestReconcileMalformedResponses(t *testing.T) {
 	})
 }
 
-func TestReconcileRejectsUnmappedMethodAndBadFlags(t *testing.T) {
-	dir := t.TempDir()
-	audit := filepath.Join(dir, "audit.jsonl")
-	line := `{"seq":1,"time":"2026-11-29T03:00:00Z","service":"` + secretManagerService +
-		`","method":"DisableSecretVersion","resources":["x"],"decision":"forwarded","upstream_code":"OK"}` + "\n"
-	if err := os.WriteFile(audit, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
+func TestReconcileUnmappedForwardedCalls(t *testing.T) {
+	const tasksService = "google.cloud.tasks.v2.CloudTasks"
+	audit := reconcileFixture(t, "audit.jsonl", fmt.Sprintf(
+		`{"seq":1,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"CreateQueue","resources":["location","queue"],"upstream_code":"OK"}
+{"seq":2,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"DisableSecretVersion","resources":["version"],"upstream_code":"OK"}
+{"seq":3,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"CreateQueue","resources":["location","queue"],"upstream_code":"ALREADY_EXISTS"}
+{"seq":4,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"GetSecret","upstream_code":"OK"}
+{"seq":5,"time":"2026-11-29T03:00:00Z","decision":"refused","service":%q,"method":"DeleteQueue"}
+`, tasksService, secretManagerService, tasksService, tasksService, tasksService))
+	run := runReconcile(t, &fakeGoogle{t: t}, "-audit", audit)
+	want := []unmappedCount{
+		{unmappedCall{secretManagerService, "DisableSecretVersion", "version"}, 1},
+		{unmappedCall{tasksService, "CreateQueue", "location"}, 2},
+		{unmappedCall{tasksService, "GetSecret", ""}, 1},
 	}
+	if run.code != 1 || run.err != nil || run.result.Matched || !slices.Equal(run.result.UnreconciledForwarded, want) {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}
+
+func TestReconcileUncleanGateway(t *testing.T) {
+	for _, tc := range []struct {
+		name, summary string
+	}{
+		{"missing summary", ""},
+		{"missing shutdown flag", `{"work_id":"test-work"}`},
+		{"unclean shutdown", `{"clean_shutdown":false,"work_id":"test-work"}`},
+		{"audit error", `{"clean_shutdown":true,"audit_error":true,"work_id":"test-work"}`},
+		{"empty work ID", `{"clean_shutdown":true,"work_id":""}`},
+		{"malformed summary", `{"clean_shutdown":"true","work_id":"test-work"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "missing.json")
+			if tc.summary != "" {
+				path = reconcileFixture(t, "summary.json", tc.summary)
+			}
+			run := runReconcile(t, &fakeGoogle{t: t}, "-summary", path)
+			if run.code != 1 || run.err != nil || run.result.Matched || !run.result.GatewayUnclean {
+				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+			}
+		})
+	}
+	t.Run("no audit or summary produced", func(t *testing.T) {
+		dir := t.TempDir()
+		run := runReconcile(t, &fakeGoogle{t: t}, "-summary", filepath.Join(dir, "summary.json"),
+			"-audit", filepath.Join(dir, "audit.jsonl"))
+		if run.code != 1 || run.err != nil || run.result.Matched || !run.result.GatewayUnclean {
+			t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+		}
+	})
+}
+
+func TestReconcileAuditSequence(t *testing.T) {
+	const intent = `{"seq":1,"time":"2026-11-29T03:00:00Z","decision":"intent","method":"GetSecret","resources":["target"]}` + "\n"
+	const final = `{"seq":1,"time":"2026-11-29T03:00:00Z","decision":"refused"}` + "\n"
+	const newer = `{"seq":2,"time":"2026-11-29T03:00:00Z","decision":"refused"}` + "\n"
+	t.Run("unfinished intent", func(t *testing.T) {
+		run := runReconcile(t, &fakeGoogle{t: t}, "-audit", reconcileFixture(t, "audit.jsonl", intent+newer))
+		want := []unfinishedIntent{{1, "GetSecret", "target"}}
+		if run.code != 1 || run.err != nil || run.result.Matched || !slices.Equal(run.result.UnfinishedIntents, want) {
+			t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+		}
+	})
+	t.Run("audit write failure leaves a partial record", func(t *testing.T) {
+		audit := reconcileFixture(t, "audit.jsonl", intent+`{"seq":1,`)
+		summary := reconcileFixture(t, "summary.json", `{"work_id":"test-work","audit_error":true}`)
+		run := runReconcile(t, &fakeGoogle{t: t}, "-audit", audit, "-summary", summary)
+		want := []unfinishedIntent{{1, "GetSecret", "target"}}
+		if run.code != 1 || run.err != nil || run.result.Matched || !run.result.GatewayUnclean ||
+			!slices.Equal(run.result.UnfinishedIntents, want) {
+			t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+		}
+	})
+	for _, tc := range []struct {
+		name, audit string
+	}{
+		{"duplicate final", intent + final + final},
+		{"non-increasing sequence", newer + final},
+		{"duplicate intent", intent + intent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := runReconcile(t, &fakeGoogle{t: t}, "-audit", reconcileFixture(t, "audit.jsonl", tc.audit))
+			if run.code != 2 || run.err == nil {
+				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+			}
+		})
+	}
+}
+
+func TestReconcileRejectsBadFlags(t *testing.T) {
+	dir := t.TempDir()
+	audit := auditFixture(t)
+	summary := cleanSummaryFixture(t)
 	c := commands{now: time.Now, openRecord: func() (recordAPI, string, error) {
 		t.Fatal("opened the recording project")
 		return nil, "", nil
 	}}
 	for _, args := range [][]string{
 		{"-audit", audit, "-project", recProject, "-run", recRun, "-out", filepath.Join(dir, "a.json")},
-		{"-audit", audit, "-project", "Bad", "-run", recRun, "-out", filepath.Join(dir, "b.json")},
-		{"-audit", audit, "-project", recProject, "-run", "short", "-out", filepath.Join(dir, "c.json")},
-		{"-audit", audit, "-project", recProject, "-run", recRun, "-out", audit},
-		{"-audit", audit, "-project", recProject, "-run", recRun, "-project-number", "p1", "-out", filepath.Join(dir, "d.json")},
+		{"-audit", audit, "-summary", summary, "-project", "Bad", "-run", recRun, "-out", filepath.Join(dir, "b.json")},
+		{"-audit", audit, "-summary", summary, "-project", recProject, "-run", "short", "-out", filepath.Join(dir, "c.json")},
+		{"-audit", audit, "-summary", summary, "-project", recProject, "-run", recRun, "-out", audit},
+		{"-audit", audit, "-summary", summary, "-project", recProject, "-run", recRun, "-project-number", "p1", "-out", filepath.Join(dir, "d.json")},
 	} {
-		if code, err := c.reconcile(context.Background(), args); code != 2 || err == nil {
+		if code, err := c.reconcile(t.Context(), args); code != 2 || err == nil {
 			t.Fatalf("%v: exit %d, err %v", args, code, err)
 		}
 	}

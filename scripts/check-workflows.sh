@@ -11,6 +11,8 @@ else
   exit 3
 fi
 
+# The external-call checks guard against accidental edits. The workflow is
+# trusted input pinned by commit SHA. These checks are not a sandbox.
 # Emit NUL-delimited fields to preserve multiline run blocks.
 parse_workflow() {
   local -a args=("$1" "$verify_lockfile")
@@ -160,6 +162,9 @@ if workflow_file == external_file:
     if len(reserve) != 1 or "if" in steps[reserve[0]]:
         fail(workflow_file, f"define exactly one unconditional step with id reserve in job {name}")
     guarded = ("steps.reserve.outputs.reserved == 'true'", "always() && steps.reserve.outputs.reserved == 'true'")
+    required = ("Settle the reservation", "Reconcile with Cloud Audit Logs", "Check the gateway exit status")
+    if tuple(step.get("name") for step in steps if step.get("name") in required) != required:
+        fail(workflow_file, "define the settle, reconcile, and gateway exit steps in that order")
     for index, step in enumerate(steps, 1):
         if "continue-on-error" in step:
             fail(workflow_file, f"remove continue-on-error from step {index} of job {name}")
@@ -167,6 +172,10 @@ if workflow_file == external_file:
             fail(workflow_file, f"remove if from step {index} of job {name}")
         if index > reserve[0] + 1 and step.get("if") not in guarded:
             fail(workflow_file, f"guard step {index} of job {name} with the reservation output only")
+        if step.get("name") in required and (step.get("if") != guarded[1] or not step.get("run")):
+            fail(workflow_file, f"run step {index} of job {name} with the always() reservation guard")
+        if step.get("shell", "bash") != "bash":
+            fail(workflow_file, f"use only bash for step {index} of job {name}")
     token = re.compile(r"""\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\b)""", re.I)
     if token.search(source) or token.search(yaml.safe_dump(workflow)):
         fail(workflow_file, "remove secrets and GitHub token references")
@@ -399,6 +408,10 @@ if workflow_file == external_file
     abort "#{workflow_file}: define exactly one unconditional step with id reserve in job #{name}"
   end
   guarded = ["steps.reserve.outputs.reserved == 'true'", "always() && steps.reserve.outputs.reserved == 'true'"]
+  required = ["Settle the reservation", "Reconcile with Cloud Audit Logs", "Check the gateway exit status"]
+  unless steps.map { |step| step["name"] }.select { |step_name| required.include?(step_name) } == required
+    abort "#{workflow_file}: define the settle, reconcile, and gateway exit steps in that order"
+  end
   steps.each.with_index(1) do |step, index|
     abort "#{workflow_file}: remove continue-on-error from step #{index} of job #{name}" if step.key?("continue-on-error")
     if index <= reserve.first + 1 && step.key?("if")
@@ -406,6 +419,12 @@ if workflow_file == external_file
     end
     if index > reserve.first + 1 && !guarded.include?(step["if"])
       abort "#{workflow_file}: guard step #{index} of job #{name} with the reservation output only"
+    end
+    if required.include?(step["name"]) && (step["if"] != guarded[1] || step["run"].nil? || step["run"] == "")
+      abort "#{workflow_file}: run step #{index} of job #{name} with the always() reservation guard"
+    end
+    unless step.fetch("shell", "bash") == "bash"
+      abort "#{workflow_file}: use only bash for step #{index} of job #{name}"
     end
   end
   token = /\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\b)/i
@@ -536,17 +555,47 @@ GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $credential"
 printf '::add-mask::%s\n' "$GIT_CONFIG_VALUE_0"
 BASH
 )
-# The untrusted client gets no runner environment, no writable mount, and only the internal network.
 external_client_run=$(cat <<'BASH'
 set -euo pipefail
-docker run --name p0-ext-client --network p0-ext-net \
+timeout --signal=TERM --kill-after=10 300 docker run --name p0-ext-client --network p0-ext-net \
   --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
   --pids-limit 64 --memory 256m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
   --mount type=bind,source="$RUNNER_TEMP/bin/extclient",target=/opt/factory/extclient,readonly \
   "$CHECK_IMAGE" /opt/factory/extclient -addr gateway:8443 \
   -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -test-member "$TEST_MEMBER" \
   -reserved-read "$RESERVED_READ" -reserved-write "$RESERVED_WRITE" \
-  > "$RUNNER_TEMP/external/client.json"
+  | head -c 1048576 > "$RUNNER_TEMP/external/client.json"
+BASH
+)
+external_gateway_create=$(cat <<'BASH'
+docker create --name p0-ext-gateway --network bridge \
+  --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+  --pids-limit 256 --memory 512m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+  --mount type=bind,source="$RUNNER_TEMP/bin/gateway",target=/opt/factory/gateway,readonly \
+  --mount type=bind,source="$GITHUB_WORKSPACE/factory/policy/google-cloud-emulator.yaml",target=/etc/factory/policy.yaml,readonly \
+  --mount type=bind,source="$RUNNER_TEMP/gateway-out",target=/out \
+  -e FACTORY_GCP_WIF_PROVIDER -e FACTORY_GCP_SERVICE_ACCOUNT -e FACTORY_STATE_BUCKET \
+  -e FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT -e FACTORY_COMMIT \
+  -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+  "$CHECK_IMAGE" /opt/factory/gateway serve -listen 0.0.0.0:8443 -listen-any \
+  -policy /etc/factory/policy.yaml -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -test-member "$TEST_MEMBER" \
+  -audit /out/audit.jsonl -summary /out/summary.json \
+  -reservation /out/reservation.json -work-id "$WORK_ID" >/dev/null
+BASH
+)
+external_network=$(cat <<'BASH'
+docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated p0-ext-net >/dev/null
+if [[ "$(docker network inspect --format '{{.Internal}}' p0-ext-net)" != true ]]; then
+  printf 'The client network is not internal\n' >&2
+  exit 1
+fi
+BASH
+)
+external_docker_substitutions=$(cat <<'BASH'
+if [[ "$(docker network inspect --format '{{.Internal}}' p0-ext-net)" != true ]]; then
+logs="$(docker logs p0-ext-gateway 2>&1 || true)"
+if [[ "$(docker inspect --format '{{.State.Running}}' p0-ext-gateway)" != true ]]; then
+gateway_exit="$(docker inspect --format '{{.State.ExitCode}}' p0-ext-gateway 2>/dev/null || true)"
 BASH
 )
 external_connect='docker network connect --alias gateway p0-ext-net p0-ext-gateway'
@@ -617,39 +666,85 @@ validate_session_invocations() {
   done <<< "$script"
 }
 
-# Allow only the docker commands of the external-call stage, and count those
-# that start or connect containers.
+# Check the literal Docker commands and reject the common forms of indirection.
 validate_external_docker() {
-  local script=${1//$'\\\n'/} match subcommand action line creates=0
-  local script_joined=$script
-  while [[ $script =~ $docker_command ]]; do
-    match=${BASH_REMATCH[0]}
-    subcommand=${BASH_REMATCH[2]}
-    action=${BASH_REMATCH[4]}
-    case "$subcommand:$action" in
-      run:*) ((++external_runs)) ;;
-      create:*) ((++creates)) ;;
-      network:connect) ((++external_connects)) ;;
-      network:create|network:inspect|network:rm|pull:*|start:*|logs:*|stop:*|rm:*|inspect:*) ;;
-      *) fail "use only the pinned docker commands in job $name" ;;
-    esac
-    script=${script#*"$match"}
-  done
+  local script=${1//$'\\\n'/} match line commands subcommand action creates=0
+  local remaining= replacement
+  local indirect="(^|[^[:alnum:]_])(eval|xargs)([^[:alnum:]_]|$)|\"docker\"|'docker'|\\\\docker|=[\"']?docker"
+  local docker_assignment="(^|[^[:alnum:]_])[[:alpha:]_][[:alnum:]_]*=([^[:space:]\"';|&<>]*docker|\"[^\"]*docker|'[^']*docker)"
+  local substitution='\$\([^()]*\)|`[^`]*`|\([^()]*\)'
+  local docker_word='(^|[^[:alnum:]_])docker([^[:alnum:]_]|$)'
+  [[ $1 != *$'\t'* ]] || fail "remove tabs from run steps of job $name"
+  [[ ! $script =~ $indirect ]] || fail "remove Docker indirection from job $name"
+
   # Compare without line continuations: bash 3.2 drops them inside $(cat <<'BASH').
-  local pinned=${external_client_run//$'\\\n'/}
-  if [[ $script_joined =~ (^|[^[:alnum:]_.-])docker[[:blank:]]+run([^[:alnum:]_.-]|$) && ${script_joined%$'\n'} != "$pinned" ]]; then
-    fail "run the client container only with the pinned docker run command in job $name"
-  fi
+  local pinned_client=${external_client_run//$'\\\n'/}
+  local pinned_create=${external_gateway_create//$'\\\n'/}
+  while IFS= read -r line; do
+    line=${line#"${line%%[![:blank:]]*}"}
+    if [[ $'\n'$external_docker_substitutions$'\n' != *$'\n'"$line"$'\n'* ]]; then
+      [[ ! $line =~ $docker_assignment ]] || fail "remove Docker assignments from job $name"
+      remaining+="$line"$'\n'
+    fi
+    commands=$line
+    while [[ $commands =~ $docker_command ]]; do
+      match=${BASH_REMATCH[0]}
+      subcommand=${BASH_REMATCH[2]}
+      action=${BASH_REMATCH[4]}
+      case "$subcommand:$action" in
+        run:*)
+          ((++external_runs))
+          [[ ${script%$'\n'} == "$pinned_client" ]] ||
+            fail "run the client container only with the pinned docker run command in job $name"
+          ;;
+        create:*)
+          ((++creates))
+          [[ $line == "$pinned_create" ]] ||
+            fail "create the gateway container only with the pinned docker create command in job $name"
+          ;;
+        network:connect)
+          ((++external_connects))
+          [[ $line == "$external_connect" ]] ||
+            fail "connect only the gateway to the internal network in job $name"
+          ;;
+        network:create|network:inspect)
+          [[ $'\n'$script$'\n' == *$'\n'"$external_network"$'\n'* ]] ||
+            fail "create and inspect the internal network with the pinned commands in job $name"
+          if [[ $action == create ]]; then
+            [[ $line == "${external_network%%$'\n'*}" ]] ||
+              fail "use the pinned network creation line in job $name"
+            ((++external_network_creates))
+          else
+            [[ $line == "${external_docker_substitutions%%$'\n'*}" ]] ||
+              fail "use the pinned network inspection line in job $name"
+            ((++external_network_inspects))
+          fi
+          ;;
+        kill:*)
+          [[ $line == 'docker kill p0-ext-gateway >/dev/null 2>&1 || true' ]] ||
+            fail "kill only the gateway with the pinned docker kill command in job $name"
+          ;;
+        network:rm|pull:*|start:*|logs:*|stop:*|rm:*|inspect:*) ;;
+        *) fail "use only the pinned docker commands in job $name" ;;
+      esac
+      commands=${commands#*"$match"}
+    done
+  done <<< "$script"
+
+  # Peel off innermost groups first, retaining any Docker word for the outer group.
+  while [[ $remaining =~ $substitution ]]; do
+    match=${BASH_REMATCH[0]}
+    replacement=' '
+    if [[ $match =~ $docker_word ]]; then
+      case $match in
+        '$('*|'`'*) fail "use Docker in command substitutions only on the pinned lines in job $name" ;;
+      esac
+      replacement=' docker '
+    fi
+    remaining=${remaining/"$match"/"$replacement"}
+  done
   if [[ $1 == *ACTIONS_ID_TOKEN_REQUEST* ]] && ((creates != 1)); then
     fail "pass ACTIONS_ID_TOKEN_REQUEST_* only to the gateway container in job $name"
-  fi
-  if [[ $1 == *'docker network connect'* ]]; then
-    while IFS= read -r line; do
-      line=${line#"${line%%[![:blank:]]*}"}
-      if [[ $line == *'docker network connect'* && $line != "$external_connect" ]]; then
-        fail "connect only the gateway to the internal network in job $name"
-      fi
-    done <<< "$1"
   fi
   ((external_creates += creates)) || true
 }
@@ -661,6 +756,7 @@ validate_workflow() {
   local downloads= outputs= commands output match
   local verify_job=0 verify_checkout=0 verify_runs=0
   local external_runs=0 external_creates=0 external_connects=0
+  local external_network_creates=0 external_network_inspects=0
   while IFS= read -r -d '' record; do
     case $record in
       workflow)
@@ -840,6 +936,8 @@ validate_workflow() {
     [[ $external_runs == 1 ]] || fail "start exactly one container with docker run (the client) in job $name"
     [[ $external_creates == 1 ]] || fail "create exactly one container with docker create (the gateway) in job $name"
     [[ $external_connects == 1 ]] || fail "connect exactly one container to the internal network in job $name"
+    [[ $external_network_creates == 1 && $external_network_inspects == 1 ]] ||
+      fail "create and inspect exactly one internal network in job $name"
   fi
   if [[ $file == "$verify_lockfile" ]]; then
     [[ $verify_job == 1 ]] || fail 'define exactly one job'

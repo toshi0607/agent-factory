@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	rpccode "google.golang.org/genproto/googleapis/rpc/code"
 
 	"github.com/toshi0607/agent-factory/internal/delivery"
+	"github.com/toshi0607/agent-factory/internal/gateway"
 	"github.com/toshi0607/agent-factory/internal/gcprest"
 )
 
@@ -45,10 +47,12 @@ var (
 	projectNumber = regexp.MustCompile(`^[0-9]{1,20}$`)
 	runPrefix     = regexp.MustCompile(`^[a-z][a-z0-9]{5,20}$`)
 	projectIDFlag = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+
+	errAuditSequence = errors.New("non-increasing -audit sequence or duplicate final record")
 )
 
 // Rows follow what the recording project logged on 2026-11-29. A forwarded
-// method without a row is an error, not a guess.
+// method without a row is a mismatch.
 var secretManagerLogs = map[string]logMapping{
 	// Admin Activity; resourceName is the new secret, the audit's second resource (parent + secret_id).
 	"CreateSecret": {resource: 1},
@@ -82,19 +86,39 @@ type callCount struct {
 	Count int `json:"count"`
 }
 
+type unmappedCall struct {
+	Service  string `json:"service"`
+	Method   string `json:"method"`
+	Resource string `json:"resource"`
+}
+
+type unmappedCount struct {
+	unmappedCall
+	Count int `json:"count"`
+}
+
+type unfinishedIntent struct {
+	Seq      uint64 `json:"seq"`
+	Method   string `json:"method"`
+	Resource string `json:"resource"`
+}
+
 type reconcileResult struct {
-	Expected              int         `json:"expected"`
-	Actual                int         `json:"actual"`
-	Polls                 int         `json:"polls"`
-	MissingInCloudLogs    []callCount `json:"missing_in_cloud_logs"`
-	UnexpectedInCloudLogs []callCount `json:"unexpected_in_cloud_logs"`
-	LeftoverResources     []string    `json:"leftover_resources"`
-	Matched               bool        `json:"matched"`
+	Expected              int                `json:"expected"`
+	Actual                int                `json:"actual"`
+	Polls                 int                `json:"polls"`
+	MissingInCloudLogs    []callCount        `json:"missing_in_cloud_logs"`
+	UnexpectedInCloudLogs []callCount        `json:"unexpected_in_cloud_logs"`
+	LeftoverResources     []string           `json:"leftover_resources"`
+	UnreconciledForwarded []unmappedCount    `json:"unreconciled_forwarded"`
+	UnfinishedIntents     []unfinishedIntent `json:"unfinished_intents"`
+	GatewayUnclean        bool               `json:"gateway_unclean"`
+	Matched               bool               `json:"matched"`
 }
 
 type reconcileOptions struct {
-	audit, project, number, run, out string
-	wait                             time.Duration
+	audit, summary, project, number, run, out string
+	wait                                      time.Duration
 }
 
 func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
@@ -102,6 +126,7 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 	flags.SetOutput(io.Discard)
 	var opts reconcileOptions
 	flags.StringVar(&opts.audit, "audit", "", "gateway audit JSONL file")
+	flags.StringVar(&opts.summary, "summary", "", "gateway summary JSON file")
 	flags.StringVar(&opts.project, "project", "", "recording project ID")
 	flags.StringVar(&opts.number, "project-number", "", "recording project number, if Cloud Audit Logs records it")
 	flags.StringVar(&opts.run, "run", "", "run prefix")
@@ -111,8 +136,8 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 		return 2, errors.New("invalid reconcile flags")
 	}
 	switch {
-	case strings.TrimSpace(opts.audit) == "" || strings.TrimSpace(opts.out) == "":
-		return 2, errors.New("-audit and -out are required")
+	case strings.TrimSpace(opts.audit) == "" || strings.TrimSpace(opts.summary) == "" || strings.TrimSpace(opts.out) == "":
+		return 2, errors.New("-audit, -summary, and -out are required")
 	case !projectIDFlag.MatchString(opts.project):
 		return 2, errors.New("invalid -project")
 	case !runPrefix.MatchString(opts.run):
@@ -125,9 +150,31 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 	if _, err := os.Lstat(opts.out); !errors.Is(err, os.ErrNotExist) {
 		return 2, errors.New("-out must be a new file")
 	}
-	expected, since, err := readForwarded(opts.audit)
+	result := reconcileResult{
+		GatewayUnclean:        !cleanGatewaySummary(opts.summary),
+		UnreconciledForwarded: []unmappedCount{},
+		UnfinishedIntents:     []unfinishedIntent{},
+	}
+	f, err := os.Open(opts.audit)
 	if err != nil {
+		if result.GatewayUnclean {
+			return writeReconcileResult(opts.out, result)
+		}
+		return 2, errors.New("could not read -audit")
+	}
+	defer f.Close()
+	expected, since, err := readForwarded(f, &result)
+	// A write failure can leave a partial audit line. Report the unclean
+	// gateway and any intents recorded before it.
+	if err != nil && (!result.GatewayUnclean || errors.Is(err, errAuditSequence)) {
 		return 2, err
+	}
+	result.Expected = total(expected)
+	if result.GatewayUnclean || len(result.UnreconciledForwarded) > 0 || len(result.UnfinishedIntents) > 0 {
+		return writeReconcileResult(opts.out, result)
+	}
+	if since.IsZero() {
+		return 2, errors.New("-audit has no records")
 	}
 	api, principal, err := c.openRecord()
 	if err != nil {
@@ -137,8 +184,8 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 		`protoPayload.authenticationInfo.principalEmail="%s" AND timestamp>="%s"`,
 		principal, since.Add(-logWindowSlack).UTC().Format(time.RFC3339Nano))
 
-	result := reconcileResult{Expected: total(expected)}
 	deadline := c.now().Add(opts.wait)
+	previousMatch := false
 	for {
 		entries, err := api.ListLogEntries(ctx, opts.project, filter)
 		if err != nil {
@@ -149,13 +196,16 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 		result.Actual = total(actual)
 		result.MissingInCloudLogs = difference(expected, actual)
 		result.UnexpectedInCloudLogs = difference(actual, expected)
-		if len(result.MissingInCloudLogs) == 0 && len(result.UnexpectedInCloudLogs) == 0 {
+		matches := len(result.MissingInCloudLogs) == 0 && len(result.UnexpectedInCloudLogs) == 0
+		if matches && previousMatch {
 			result.Matched = true
 			break
 		}
-		if !c.now().Before(deadline) {
+		// Allow a confirmation poll even if the first match reaches the deadline.
+		if !matches && !c.now().Before(deadline) {
 			break
 		}
+		previousMatch = matches
 		if err := c.sleep(ctx, reconcilePoll); err != nil {
 			return 2, errors.New("reconcile was cancelled")
 		}
@@ -173,7 +223,11 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 			result.LeftoverResources = append(result.LeftoverResources, name)
 		}
 	}
-	if err := delivery.WriteNew(opts.out, func(w io.Writer) error {
+	return writeReconcileResult(opts.out, result)
+}
+
+func writeReconcileResult(path string, result reconcileResult) (int, error) {
+	if err := delivery.WriteNew(path, func(w io.Writer) error {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		return enc.Encode(result)
@@ -186,21 +240,28 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 	return 0, nil
 }
 
+func cleanGatewaySummary(path string) bool {
+	data, err := os.ReadFile(path)
+	var summary gateway.Summary
+	return err == nil && json.Unmarshal(data, &summary) == nil &&
+		summary.CleanShutdown && !summary.AuditError && strings.TrimSpace(summary.WorkID) != ""
+}
+
 // readForwarded returns the forwarded Secret Manager calls as a multiset and
-// the time of the earliest audit record.
-func readForwarded(path string) (map[callKey]int, time.Time, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, time.Time{}, errors.New("could not read -audit")
-	}
-	defer f.Close()
+// the time of the earliest audit record. It records calls it cannot reconcile.
+func readForwarded(r io.Reader, result *reconcileResult) (map[callKey]int, time.Time, error) {
 	expected := make(map[callKey]int)
+	unmapped := make(map[unmappedCall]int)
+	pending := make(map[uint64]unfinishedIntent)
 	var first time.Time
-	scanner := bufio.NewScanner(f)
+	var lastSeq uint64
+	var readErr error
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64<<10), maxAuditLine)
 	invalid := errors.New("invalid -audit record")
 	for scanner.Scan() {
 		var rec struct {
+			Seq          uint64    `json:"seq"`
 			Time         time.Time `json:"time"`
 			Service      string    `json:"service"`
 			Method       string    `json:"method"`
@@ -208,31 +269,60 @@ func readForwarded(path string) (map[callKey]int, time.Time, error) {
 			Decision     string    `json:"decision"`
 			UpstreamCode string    `json:"upstream_code"`
 		}
-		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil || rec.Time.IsZero() {
-			return nil, time.Time{}, invalid
+		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil || rec.Time.IsZero() ||
+			(rec.Decision != "intent" && rec.Decision != "forwarded" && rec.Decision != "refused") {
+			readErr = invalid
+			break
 		}
 		if first.IsZero() || rec.Time.Before(first) {
 			first = rec.Time
 		}
-		if rec.Decision != "forwarded" || rec.Service != secretManagerService {
+		var resource string
+		if len(rec.Resources) > 0 {
+			resource = rec.Resources[0]
+		}
+		// Each new sequence increases. A final record can close an earlier
+		// intent after newer calls because the gateway handles calls concurrently.
+		_, hasIntent := pending[rec.Seq]
+		if rec.Decision != "intent" && hasIntent {
+			delete(pending, rec.Seq)
+		} else {
+			if rec.Seq <= lastSeq {
+				return nil, time.Time{}, errAuditSequence
+			}
+			lastSeq = rec.Seq
+		}
+		if rec.Decision == "intent" {
+			pending[rec.Seq] = unfinishedIntent{rec.Seq, rec.Method, resource}
+		}
+		if rec.Decision != "forwarded" {
 			continue
 		}
 		mapping, ok := secretManagerLogs[rec.Method]
-		if !ok {
-			return nil, time.Time{}, errors.New("forwarded Secret Manager method has no Cloud Audit Logs mapping")
+		if !ok || rec.Service != secretManagerService {
+			unmapped[unmappedCall{rec.Service, rec.Method, resource}]++
+			continue
 		}
 		if mapping.resource >= len(rec.Resources) || rec.UpstreamCode == "" {
-			return nil, time.Time{}, invalid
+			readErr = invalid
+			break
 		}
 		expected[callKey{rec.Method, rec.Resources[mapping.resource], rec.UpstreamCode}]++
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, time.Time{}, errors.New("could not read -audit")
+		readErr = errors.New("could not read -audit")
 	}
-	if first.IsZero() {
-		return nil, time.Time{}, errors.New("-audit has no records")
+	for call, count := range unmapped {
+		result.UnreconciledForwarded = append(result.UnreconciledForwarded, unmappedCount{call, count})
 	}
-	return expected, first, nil
+	slices.SortFunc(result.UnreconciledForwarded, func(a, b unmappedCount) int {
+		return cmp.Or(cmp.Compare(a.Service, b.Service), cmp.Compare(a.Method, b.Method), cmp.Compare(a.Resource, b.Resource))
+	})
+	for _, intent := range pending {
+		result.UnfinishedIntents = append(result.UnfinishedIntents, intent)
+	}
+	slices.SortFunc(result.UnfinishedIntents, func(a, b unfinishedIntent) int { return cmp.Compare(a.Seq, b.Seq) })
+	return expected, first, readErr
 }
 
 func loggedCalls(entries []gcprest.LogEntry, opts reconcileOptions) map[callKey]int {

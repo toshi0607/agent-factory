@@ -42,7 +42,7 @@ func TestLoadRejectsInvalidMethods(t *testing.T) {
 		{name: "no resource rule", service: sm, method: "GetSecret", noResources: true, want: "at least one resource rule"},
 		{name: "missing reference", service: sm, method: "GetSecret", resourceExpr: "\"request.name\"", want: "reference field \"name\""},
 		{name: "resource field outside allowlist", service: sm, method: "GetSecret", fields: []string{}, want: "references field \"name\" outside fields"},
-		{name: "non-reference resource field outside allowlist", service: sm, method: "ListSecrets", fields: []string{"parent"}, resourceExpr: "request.parent + request.filter", want: "references field \"filter\" outside fields"},
+		{name: "filter used as resource outside allowlist", service: sm, method: "ListSecrets", fields: []string{"parent"}, resourceExpr: "request.parent + request.filter", want: "references field \"filter\" outside fields"},
 		{name: "dynamic unknown resource field", service: sm, method: "GetSecret", resourceExpr: "string(dyn(request).missing)", want: "references unknown field \"missing\""},
 		{name: "dynamic indexed resource field", service: sm, method: "GetSecret", resourceExpr: "string(dyn(request)[\"missing\"])", want: "references unknown field \"missing\""},
 		{name: "update nested name", service: sm, method: "UpdateSecret", fields: []string{"secret", "secret.name"}, resourceExpr: "\"constant\"", want: "reference field \"secret.name\""},
@@ -84,6 +84,48 @@ func TestLoadRejectsInvalidMethods(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExamplePolicyRequiresReferenceConditions(t *testing.T) {
+	for _, tc := range []struct {
+		method, condition, field string
+	}{
+		{"SetIamPolicy", "iam-members", "policy.bindings.members"},
+		{"SetIamPolicy", "iam-roles", "policy.bindings.role"},
+		{"ListSecrets", "list-filter", "filter"},
+	} {
+		t.Run(tc.condition, func(t *testing.T) {
+			p := example(t)
+			methods := p.External.Services[sm].Methods
+			spec := methods[tc.method]
+			spec.Conditions = slices.DeleteFunc(spec.Conditions, func(c policy.ExternalCondition) bool {
+				return c.ID == tc.condition
+			})
+			methods[tc.method] = spec
+			_, err := extpolicy.Load(p, protoregistry.GlobalFiles)
+			if err == nil || !strings.Contains(err.Error(), "reference field \""+tc.field+"\"") {
+				t.Fatalf("Load = %v, want missing reference to %s", err, tc.field)
+			}
+		})
+	}
+}
+
+func TestIAMExpressionFieldRequiresReference(t *testing.T) {
+	p := example(t)
+	methods := p.External.Services[sm].Methods
+	spec := methods["SetIamPolicy"]
+	spec.Fields = append(spec.Fields, "policy.bindings.condition.*")
+	methods["SetIamPolicy"] = spec
+	_, err := extpolicy.Load(p, protoregistry.GlobalFiles)
+	if err == nil || !strings.Contains(err.Error(), `reference field "policy.bindings.condition"`) {
+		t.Fatalf("Load = %v, want missing reference to policy.bindings.condition", err)
+	}
+
+	spec.Conditions = append(spec.Conditions, policy.ExternalCondition{
+		ID: "no-iam-expression", Expr: "request.policy.bindings.all(b, !has(b.condition))",
+	})
+	methods["SetIamPolicy"] = spec
+	load(t, p)
 }
 
 func TestCELRuntime(t *testing.T) {

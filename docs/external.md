@@ -16,21 +16,32 @@ It reads the repository variables `FACTORY_GCP_WIF_PROVIDER`,
 3. `extclient` runs in a second container attached only to the internal
    network, with no runner environment and only its own binary mounted
    read-only. It checks its isolation and then sends a fixed list of allowed
-   and refused calls (`cmd/extclient`). It prints one JSON report.
+   and refused calls (`cmd/extclient`). It prints one JSON report. The job
+   gives the client five minutes and captures at most 1 MiB of stdout.
 4. The gateway is stopped with SIGTERM so it writes its summary.
    `gateway settle` then records the calls that were forwarded.
-5. `gateway reconcile` compares the forwarded Secret Manager calls in the
-   audit file with Cloud Audit Logs entries by the recording service account.
-   Each side must have every entry of the other. It then checks that no
-   secret with the run prefix remains. Exit 1 means a mismatch or a leftover,
-   and exit 2 means an error.
+5. `gateway reconcile -summary <file>` requires a clean shutdown, no audit
+   error, a work ID, and a final record for each intent.
+   It reports forwarded calls without a Cloud Audit Logs mapping,
+   including Cloud Tasks calls, as mismatches. For unmapped calls and unfinished
+   intents, it reports the first audit resource when one is available.
+   When these local checks pass, it compares the forwarded calls with Cloud
+   Audit Logs entries by the recording service account. The counts must match
+   in both directions on two consecutive polls. It then checks that no secret
+   with the run prefix remains.
+   Exit 1 means a mismatch or a leftover. Exit 2 means an error, including a
+   duplicate final record or an out-of-order first occurrence of a sequence.
+6. After settlement and reconciliation, the job fails if the gateway exited
+   with a nonzero status or had to be killed.
 
 The artifact `p0-external` holds the audit file, summary, client report,
-reconcile result, and both container logs. The job summary shows counts only.
+reconcile result, gateway exit status, and both container logs. The job summary
+shows fixed status labels and numeric counts.
 No step prints the project, service accounts, provider, or bucket.
 
 The recording service account needs read access to the project's Admin
 Activity and Data Access logs. Data Access logs for Secret Manager must be
 enabled. The account also needs permission to list secrets.
-Run one job at a time: entries from a concurrent run by the same account
-appear as unexpected entries.
+The `factory-external` concurrency group permits one running job per caller
+repository. Concurrent runs from other repositories using the same account can
+produce unexpected entries.

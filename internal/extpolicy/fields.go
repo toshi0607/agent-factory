@@ -77,11 +77,14 @@ func isReferenceField(field protoreflect.FieldDescriptor) bool {
 	if field.IsMap() {
 		return strings.HasSuffix(name, "tags")
 	}
+	if message := field.Message(); message != nil && message.FullName() == "google.type.Expr" {
+		return true
+	}
 	if field.Kind() != protoreflect.StringKind {
 		return false
 	}
 	switch name {
-	case "name", "parent", "resource":
+	case "name", "parent", "resource", "members", "member", "role", "principal", "filter":
 		return true
 	}
 	for _, suffix := range []string{"_name", "_id", "topic", "url", "uri", "endpoint", "email", "key"} {

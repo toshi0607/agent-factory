@@ -41,6 +41,9 @@ jobs:
   external:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    concurrency:
+      group: factory-external
+      cancel-in-progress: false
     permissions:
       id-token: write
       contents: read
@@ -197,19 +200,29 @@ jobs:
           TEST_MEMBER: ${{ inputs.test_member }}
         run: |
           set -euo pipefail
-          docker run --name p0-ext-client --network p0-ext-net \
+          timeout --signal=TERM --kill-after=10 300 docker run --name p0-ext-client --network p0-ext-net \
             --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
             --pids-limit 64 --memory 256m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
             --mount type=bind,source="$RUNNER_TEMP/bin/extclient",target=/opt/factory/extclient,readonly \
             "$CHECK_IMAGE" /opt/factory/extclient -addr gateway:8443 \
             -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -test-member "$TEST_MEMBER" \
             -reserved-read "$RESERVED_READ" -reserved-write "$RESERVED_WRITE" \
-            > "$RUNNER_TEMP/external/client.json"
+            | head -c 1048576 > "$RUNNER_TEMP/external/client.json"
       - name: Stop and remove the containers
         if: always() && steps.reserve.outputs.reserved == 'true'
         run: |
           set -euo pipefail
-          docker stop --time 15 p0-ext-gateway >/dev/null 2>&1 || true
+          killed=false
+          if ! docker stop --time 15 p0-ext-gateway >/dev/null 2>&1; then
+            killed=true
+            docker kill p0-ext-gateway >/dev/null 2>&1 || true
+          fi
+          gateway_exit="$(docker inspect --format '{{.State.ExitCode}}' p0-ext-gateway 2>/dev/null || true)"
+          # Docker stop sends SIGKILL if the gateway does not exit in time.
+          if [[ "$gateway_exit" == 137 ]]; then
+            killed=true
+          fi
+          printf '%s %s\n' "$gateway_exit" "$killed" > "$RUNNER_TEMP/external/gateway-exit"
           for name in gateway client; do
             { docker logs "p0-ext-$name" 2>&1 || true; } | head -c 1048576 > "$RUNNER_TEMP/external/$name.log" || true
           done
@@ -243,35 +256,55 @@ jobs:
           RECORD_PROJECT_NUMBER: ${{ inputs.record_project_number }}
         run: |
           set -euo pipefail
-          if [[ ! -f "$RUNNER_TEMP/external/client.json" ]]; then
-            printf 'The client did not run; nothing to reconcile.\n'
-            exit 0
-          fi
           exec "$RUNNER_TEMP/bin/gateway" reconcile -audit "$RUNNER_TEMP/external/audit.jsonl" \
+            -summary "$RUNNER_TEMP/external/summary.json" \
             -project "$RECORD_PROJECT" -project-number "$RECORD_PROJECT_NUMBER" -run "$RUN_PREFIX" \
             -out "$RUNNER_TEMP/external/reconcile.json"
+      - name: Check the gateway exit status
+        if: always() && steps.reserve.outputs.reserved == 'true'
+        run: |
+          set -euo pipefail
+          status="$RUNNER_TEMP/external/gateway-exit"
+          if [[ ! -f "$status" || $(<"$status") != '0 false' ]]; then
+            printf 'The gateway did not exit cleanly\n' >&2
+            exit 1
+          fi
       - name: Summarize the external calls
         if: always() && steps.reserve.outputs.reserved == 'true'
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/external"
           count() {
-            if [[ -f "$dir/$1" && ! -L "$dir/$1" ]]; then
-              jq -r "$2" "$dir/$1" 2>/dev/null || printf 'invalid\n'
-            else
-              printf 'unavailable\n'
+            local value
+            if [[ -f "$dir/$2" && ! -L "$dir/$2" ]] &&
+               value="$(jq -er "($3) | numbers" "$dir/$2" 2>/dev/null)" &&
+               [[ "$value" =~ ^[0-9]+$ ]]; then
+              printf -- '- %s: %s\n' "$1" "$value"
             fi
           }
           {
             printf '### P0 external calls\n\n'
-            printf -- '- client cases passed: %s\n' "$(count client.json '"\([.cases[] | select(.ok)] | length) of \(.cases | length)"')"
-            printf -- '- client ok: %s\n' "$(count client.json '.ok')"
-            printf -- '- gateway forwarded calls: %s\n' "$(count summary.json '[.categories[].forwarded] | add // 0')"
-            printf -- '- gateway refused calls: %s\n' "$(count summary.json '[.categories[].refused] | add // 0')"
-            printf -- '- audit log entries expected / found: %s\n' "$(count reconcile.json '"\(.expected) / \(.actual)"')"
-            printf -- '- missing / unexpected / leftover: %s\n' \
-              "$(count reconcile.json '"\(.missing_in_cloud_logs | length) / \(.unexpected_in_cloud_logs | length) / \(.leftover_resources | length)"')"
-            printf -- '- reconciled: %s\n' "$(count reconcile.json '.matched')"
+            if [[ -f "$dir/client.json" && ! -L "$dir/client.json" ]] &&
+               jq -es 'length == 1 and .[0].ok == true' "$dir/client.json" >/dev/null 2>&1; then
+              printf -- '- client: passed\n'
+            else
+              printf -- '- client: failed\n'
+            fi
+            if [[ -f "$dir/reconcile.json" && ! -L "$dir/reconcile.json" ]] &&
+               jq -es 'length == 1 and .[0].matched == true' "$dir/reconcile.json" >/dev/null 2>&1; then
+              printf -- '- reconcile: matched\n'
+            else
+              printf -- '- reconcile: mismatch\n'
+            fi
+            count 'client cases passed' client.json '[.cases[] | select(.ok == true)] | length'
+            count 'client cases total' client.json '.cases | length'
+            count 'gateway forwarded calls' summary.json '[.categories[].forwarded] | add // 0'
+            count 'gateway refused calls' summary.json '[.categories[].refused] | add // 0'
+            count 'audit log entries expected' reconcile.json '.expected'
+            count 'audit log entries found' reconcile.json '.actual'
+            count 'missing audit log entries' reconcile.json '.missing_in_cloud_logs | length'
+            count 'unexpected audit log entries' reconcile.json '.unexpected_in_cloud_logs | length'
+            count 'leftover resources' reconcile.json '.leftover_resources | length'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7.0.2
         if: always() && steps.reserve.outputs.reserved == 'true'
@@ -282,6 +315,7 @@ jobs:
             ${{ runner.temp }}/external/summary.json
             ${{ runner.temp }}/external/client.json
             ${{ runner.temp }}/external/reconcile.json
+            ${{ runner.temp }}/external/gateway-exit
             ${{ runner.temp }}/external/gateway.log
             ${{ runner.temp }}/external/client.log
           if-no-files-found: warn

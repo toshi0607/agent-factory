@@ -1,0 +1,198 @@
+"""Offline regression tests for the external-call workflow and its checker."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = Path(".github/workflows/p0-external.yml")
+GUARD = "always() && steps.reserve.outputs.reserved == 'true'"
+SETTLE = "Settle the reservation"
+RECONCILE = "Reconcile with Cloud Audit Logs"
+EXIT_CHECK = "Check the gateway exit status"
+
+
+def replace(source, before, after):
+    assert source.count(before) == 1, before
+    return source.replace(before, after)
+
+
+def delete_step(source, name):
+    start = source.index(f"      - name: {name}\n")
+    end = source.index("\n      - ", start) + 1
+    return source[:start] + source[end:]
+
+
+def weaken_guard(source, name):
+    before = f"      - name: {name}\n        if: {GUARD}"
+    return replace(source, before, before.replace("always() && ", ""))
+
+
+def mutations(source):
+    yield "delete settle", delete_step(source, SETTLE)
+    yield "delete reconcile", delete_step(source, RECONCILE)
+    yield "delete gateway exit check", delete_step(source, EXIT_CHECK)
+    for step in (SETTLE, RECONCILE, EXIT_CHECK):
+        yield f"remove always() from {step}", weaken_guard(source, step)
+    start = source.index(f"      - name: {SETTLE}\n")
+    middle = source.index(f"      - name: {RECONCILE}\n")
+    end = source.index(f"      - name: {EXIT_CHECK}\n")
+    yield "swap settle and reconcile", source[:start] + source[middle:end] + source[start:middle] + source[end:]
+    yield "remove --internal", replace(source, "docker network create --internal ", "docker network create ")
+    start = source.index('          if [[ "$(docker network inspect')
+    end = source.index("          fi\n", start) + len("          fi\n")
+    yield "remove network inspection", source[:start] + source[end:]
+    create = "docker create --name p0-ext-gateway"
+    for flag in ("-v /var/run/docker.sock:/example.sock", "--network host", "--privileged"):
+        yield f"add docker create flag {flag}", replace(source, create, f"{create} {flag}")
+    yield "tab in network connect", replace(source, "docker network connect", "docker network\tconnect")
+    yield "step shell override", replace(source, "shell: bash", "shell: bash -x {0}")
+    pull = '        run: docker pull --quiet "$CHECK_IMAGE" >/dev/null'
+    for name, command in (
+        ("eval", "eval ':'"),
+        ("xargs", "printf '' | xargs true"),
+        ("double-quoted docker", '"docker" logs p0-ext-gateway'),
+        ("single-quoted docker", "'docker' logs p0-ext-gateway"),
+        ("backslash docker", r"\docker logs p0-ext-gateway"),
+        ("unquoted docker assignment", "cmd=docker"),
+        ("quoted docker assignment", 'cmd="docker logs"'),
+        ("docker in assignment path", 'cmd="/usr/bin/docker"'),
+        ("docker in command substitution", 'printf "%s" "$(docker logs p0-ext-gateway)"'),
+        ("docker in nested substitution", 'printf "%s" "$(printf "%s" "$(true)"; docker logs p0-ext-gateway)"'),
+        ("docker in multiline substitution", 'printf "%s" "$(\n            docker logs p0-ext-gateway\n          )"'),
+        ("docker in backticks", 'printf "%s" "`docker logs p0-ext-gateway`"'),
+    ):
+        body = '        run: |\n          docker pull --quiet "$CHECK_IMAGE" >/dev/null\n          ' + command
+        yield name, replace(source, pull, body)
+    yield "remove timeout", replace(source, "timeout --signal=TERM --kill-after=10 300 docker run", "docker run")
+    yield "remove stdout limit", replace(source, "| head -c 1048576 > \"$RUNNER_TEMP/external/client.json\"", '> "$RUNNER_TEMP/external/client.json"')
+
+
+def check_parsers(source, temp):
+    for directory in (".github/workflows", "poc/caller"):
+        shutil.copytree(ROOT / directory, temp / directory)
+    (temp / "scripts").mkdir()
+    shutil.copyfile(ROOT / "scripts/check-workflows.sh", temp / "scripts/check-workflows.sh")
+    for shim in ("offline", "ruby"):
+        (temp / shim).mkdir()
+        names = ("gh", "python3") if shim == "ruby" else ("gh",)
+        for name in names:
+            path = temp / shim / name
+            path.write_text("#!/bin/sh\nexit 127\n")
+            path.chmod(0o755)
+    envs = [
+        dict(os.environ, PATH=f"{temp / shim}{os.pathsep}{os.environ['PATH']}")
+        for shim in ("offline", "ruby")
+    ]
+
+    print("case\tPython\tRuby")
+    for name, edited in [("repository", source), *mutations(source)]:
+        (temp / WORKFLOW).write_text(edited)
+        codes = []
+        expected = 0 if name == "repository" else 1
+        for parser, env in zip(("Python", "Ruby"), envs):
+            run = subprocess.run(["bash", "scripts/check-workflows.sh"], cwd=temp, env=env, capture_output=True, text=True)
+            codes.append(run.returncode)
+            assert run.returncode == expected, (name, parser, run.returncode, run.stderr)
+            if expected:
+                assert run.stderr.startswith(f"{WORKFLOW}:"), (name, parser, run.stderr)
+        print(name, *codes, sep="\t")
+
+
+def check_run_steps(source, temp):
+    job = yaml.safe_load(source)["jobs"]["external"]
+    assert job["concurrency"] == {"group": "factory-external", "cancel-in-progress": False}
+    steps = {step["name"]: step["run"] for step in job["steps"] if "run" in step}
+    for script in steps.values():
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+    external = temp / "external"
+    external.mkdir()
+    summary = temp / "job-summary"
+    docker_log = temp / "docker-log"
+    env = dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_STEP_SUMMARY=str(summary))
+
+    def step(name, expected=0, stub="", **values):
+        run = subprocess.run(["bash", "-c", stub + steps[name]], env=dict(env, **values), capture_output=True, text=True)
+        assert run.returncode == expected, (name, run.returncode, run.stderr)
+
+    stop_stub = r'''
+docker() {
+  printf '%s\n' "$1" >> "$RUNNER_TEMP/docker-log"
+  case "$1" in
+    stop) return "$STOP_STATUS" ;;
+    inspect)
+      [[ "$*" == "inspect --format {{.State.ExitCode}} p0-ext-gateway" ]] || return 1
+      if [[ -n "$EXIT_CODE" ]]; then printf '%s\n' "$EXIT_CODE"; else return 1; fi
+      ;;
+    logs|kill|rm|network) ;;
+    *) return 1 ;;
+  esac
+}
+'''
+    for stopped, exit_code, killed, verdict in (
+        ("0", "0", "false", 0),
+        ("0", "1", "false", 1),
+        ("0", "137", "true", 1),
+        ("1", "0", "true", 1),
+        ("1", "", "true", 1),
+    ):
+        docker_log.write_text("")
+        step("Stop and remove the containers", stub=stop_stub, STOP_STATUS=stopped, EXIT_CODE=exit_code)
+        assert (external / "gateway-exit").read_text() == f"{exit_code} {killed}\n"
+        calls = docker_log.read_text().splitlines()
+        assert calls.index("stop") < calls.index("inspect") < calls.index("rm")
+        assert ("kill" in calls) == (stopped == "1")
+        step(EXIT_CHECK, verdict)
+    (external / "gateway-exit").unlink()
+    step(EXIT_CHECK, 1)
+    assert '-summary "$RUNNER_TEMP/external/summary.json"' in steps[RECONCILE]
+
+    client_stub = r'''
+timeout() {
+  [[ "$1 $2 $3" == "--signal=TERM --kill-after=10 300" ]] || return 2
+  shift 3
+  "$@"
+}
+docker() {
+  [[ "$1" == run ]] || return 3
+  if [[ "$CLIENT_STATUS" != 0 ]]; then return "$CLIENT_STATUS"; fi
+  head -c 2097152 /dev/zero
+}
+'''
+    params = dict(RUN_PREFIX="r123456789ab", CHECK_IMAGE="test-image", RECORD_PROJECT="example-project",
+                  TEST_MEMBER="example-member", RESERVED_READ="1", RESERVED_WRITE="1")
+    step("Run the acceptance client", 141, stub=client_stub, CLIENT_STATUS="0", **params)
+    assert (external / "client.json").stat().st_size == 1048576
+    step("Run the acceptance client", 47, stub=client_stub, CLIENT_STATUS="47", **params)
+
+    (external / "client.json").write_text(json.dumps({"ok": True, "cases": [{"ok": True}, {"ok": False}]}))
+    (external / "reconcile.json").write_text(json.dumps({"matched": True, "expected": 2, "actual": 2}))
+    step("Summarize the external calls")
+    report = summary.read_text()
+    for line in ("client: passed", "reconcile: matched", "client cases passed: 1", "audit log entries expected: 2"):
+        assert f"- {line}\n" in report, report
+
+    injected = "payload\n# injected heading"
+    (external / "client.json").write_text(json.dumps({"ok": injected, "cases": []}))
+    (external / "reconcile.json").write_text(json.dumps({"matched": injected, "expected": "42", "actual": -1}))
+    summary.write_text("")
+    step("Summarize the external calls")
+    report = summary.read_text()
+    assert "- client: failed\n" in report and "- reconcile: mismatch\n" in report, report
+    assert "payload" not in report and "injected" not in report, report
+    assert "entries expected:" not in report and "entries found:" not in report, report
+    print("workflow run blocks: passed (stubbed Docker and timeout)")
+
+
+if __name__ == "__main__":
+    workflow = (ROOT / WORKFLOW).read_text()
+    with tempfile.TemporaryDirectory(prefix="agent-factory-workflows-") as directory:
+        temp = Path(directory)
+        check_parsers(workflow, temp)
+        check_run_steps(workflow, temp)
