@@ -67,7 +67,7 @@ func New(cfg Config, oidcHTTP *http.Client, oidc claudeauth.Config) (*Store, err
 		oidcHTTP = http.DefaultClient
 	}
 	google := newGoogleHTTP(oidcHTTP)
-	tokens := newTokenSource(cfg, google, oidcHTTP, oidc)
+	tokens := newTokenSource(cfg.Provider, cfg.ServiceAccount, storageScope, google, oidcHTTP, oidc)
 	return &Store{objects: &objects{google: google, tokens: tokens, bucket: cfg.Bucket}, now: time.Now}, nil
 }
 

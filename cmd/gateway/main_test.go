@@ -1,0 +1,171 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/known/emptypb"
+
+	"github.com/toshi0607/agent-factory/internal/extpolicy"
+	"github.com/toshi0607/agent-factory/internal/factorystate"
+	"github.com/toshi0607/agent-factory/internal/gateway"
+	"github.com/toshi0607/agent-factory/internal/policy"
+)
+
+var requiredFlags = []string{
+	"-listen", "172.18.0.1:50051", "-policy", "../../policy/google-cloud-emulator.yaml", "-project", "recording-test",
+	"-run", "runtest", "-test-member", "test@example.com", "-audit", "audit.jsonl", "-summary", "summary.json",
+}
+
+var gatewayEnv = map[string]string{
+	factorystate.EnvProvider:       "projects/123456789/locations/global/workloadIdentityPools/factory-pool/providers/github-main",
+	factorystate.EnvServiceAccount: "factory-state@factory-project.iam.gserviceaccount.com",
+	factorystate.EnvBucket:         "factory-state-test",
+	envExternalServiceAccount:      "recording@recording-project.iam.gserviceaccount.com",
+}
+
+func TestParseFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name, listen, missingEnv, want string
+		listenAny                      bool
+	}{
+		{name: "valid IPv4"},
+		{name: "valid IPv6", listen: "[fd00::1]:50051"},
+		{name: "IPv4 wildcard", listen: "0.0.0.0:50051", want: "-listen-any"},
+		{name: "IPv6 wildcard", listen: "[::]:50051", want: "-listen-any"},
+		{name: "mapped wildcard", listen: "[::ffff:0.0.0.0]:50051", want: "-listen-any"},
+		{name: "implicit wildcard", listen: ":50051", want: "-listen-any"},
+		{name: "intentional wildcard", listen: "0.0.0.0:50051", listenAny: true},
+		{name: "invalid address", listen: "172.18.0.1", want: "-listen"},
+		{name: "invalid port", listen: "172.18.0.1:99999", want: "-listen"},
+		{name: "missing provider", missingEnv: factorystate.EnvProvider, want: factorystate.EnvProvider},
+		{name: "missing state account", missingEnv: factorystate.EnvServiceAccount, want: factorystate.EnvServiceAccount},
+		{name: "missing state bucket", missingEnv: factorystate.EnvBucket, want: factorystate.EnvBucket},
+		{name: "missing recording account", missingEnv: envExternalServiceAccount, want: envExternalServiceAccount},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := slices.Clone(requiredFlags)
+			if tc.listen != "" {
+				args[1] = tc.listen
+			}
+			if tc.listenAny {
+				args = append(args, "-listen-any")
+			}
+			_, err := parseFlags(args, func(name string) string {
+				if name == tc.missingEnv {
+					return ""
+				}
+				return gatewayEnv[name]
+			})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("parseFlags = %v; want error about %s", err, tc.want)
+			}
+			for _, value := range gatewayEnv {
+				if strings.Contains(err.Error(), value) {
+					t.Fatal("configuration error exposed the environment")
+				}
+			}
+		})
+	}
+	for i := 0; i < len(requiredFlags); i += 2 {
+		name := requiredFlags[i]
+		t.Run("missing "+name, func(t *testing.T) {
+			args := slices.Delete(slices.Clone(requiredFlags), i, i+2)
+			code, err := run(t.Context(), args, func(name string) string { return gatewayEnv[name] }, &strings.Builder{})
+			if code != 2 || err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("run = %d, %v; want configuration error about %s", code, err, name)
+			}
+		})
+	}
+}
+
+func TestRunRejectsInvalidRecordingAccountBeforeListen(t *testing.T) {
+	const badAccount = "private-config-value"
+	var stdout strings.Builder
+	code, err := run(t.Context(), requiredFlags, func(name string) string {
+		if name == envExternalServiceAccount {
+			return badAccount
+		}
+		return gatewayEnv[name]
+	}, &stdout)
+	if code != 2 || err == nil || !strings.Contains(err.Error(), envExternalServiceAccount) ||
+		strings.Contains(err.Error(), badAccount) || stdout.Len() != 0 {
+		t.Fatalf("run = %d, %v, stdout %q", code, err, stdout.String())
+	}
+}
+
+type unusedSources struct{}
+
+func (unusedSources) Stopped(context.Context) (*factorystate.StopFlag, error) { return nil, nil }
+func (unusedSources) Token(context.Context) (string, error) {
+	panic("default-denied call requested credentials")
+}
+
+func TestServeWritesSummaryOnShutdown(t *testing.T) {
+	engine, err := extpolicy.Load(policy.Policy{}, protoregistry.GlobalFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	auditPath, summaryPath := filepath.Join(dir, "audit.jsonl"), filepath.Join(dir, "summary.json")
+	server, err := gateway.New(gateway.Config{Engine: engine, Stop: unusedSources{}, Tokens: unusedSources{}, AuditPath: auditPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := bufconn.Listen(1 << 20)
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var stdout strings.Builder
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, server, listener, summaryPath, &stdout) }()
+
+	conn, err := grpc.NewClient("passthrough:///gateway", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	err = conn.Invoke(ctx, "/test.Service/Unknown", &emptypb.Empty{}, &emptypb.Empty{})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("call = %v", err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if stdout.String() != "gateway ready\n" {
+		t.Errorf("stdout = %q", stdout.String())
+	}
+	data, err := os.ReadFile(summaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var summary gateway.Summary
+	if err := json.Unmarshal(data, &summary); err != nil {
+		t.Fatal(err)
+	}
+	if !summary.CleanShutdown || summary.FirstSeq != 1 || summary.LastSeq != 1 ||
+		summary.Categories[""] != (gateway.CategoryCounts{Refused: 1}) || summary.Rules["method"] != 1 {
+		t.Errorf("summary = %+v", summary)
+	}
+}

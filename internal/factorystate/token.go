@@ -9,17 +9,17 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/toshi0607/agent-factory/internal/claudeauth"
 )
 
 const (
+	CloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
+
 	tokenLifetime   = 600 * time.Second
 	refreshMargin   = 2 * time.Minute
 	storageScope    = "https://www.googleapis.com/auth/devstorage.read_write"
-	stsScope        = "https://www.googleapis.com/auth/cloud-platform"
 	tokenExchange   = "urn:ietf:params:oauth:grant-type:token-exchange"
 	jwtTokenType    = "urn:ietf:params:oauth:token-type:jwt"
 	accessTokenType = "urn:ietf:params:oauth:token-type:access_token"
@@ -30,26 +30,43 @@ type tokenSource struct {
 	oidcHTTP       *http.Client
 	oidc           claudeauth.Config
 	serviceAccount string
+	scope          string
 	now            func() time.Time
 
-	mu        sync.Mutex
+	gate      chan struct{}
 	token     string
 	expiresAt time.Time
 	exchanges int
 }
 
-func newTokenSource(cfg Config, google *googleHTTP, oidcHTTP *http.Client, oidc claudeauth.Config) *tokenSource {
+// NewTokenSource creates a cached impersonation credential for the given
+// service account and OAuth scope.
+func NewTokenSource(provider, serviceAccount, scope string, client *http.Client, oidc claudeauth.Config) (*tokenSource, error) {
+	if !providerPattern.MatchString(provider) || !serviceAccountPattern.MatchString(serviceAccount) || scope == "" {
+		return nil, errors.New("invalid Google impersonation configuration")
+	}
+	return newTokenSource(provider, serviceAccount, scope, newGoogleHTTP(client), client, oidc), nil
+}
+
+func newTokenSource(provider, serviceAccount, scope string, google *googleHTTP, oidcHTTP *http.Client, oidc claudeauth.Config) *tokenSource {
 	// The provider accepts the https form as the ID token audience by default;
 	// the STS request names the same provider in the scheme-less form.
-	oidc.Audience = "https://iam.googleapis.com/" + cfg.Provider
-	return &tokenSource{google: google, oidcHTTP: oidcHTTP, oidc: oidc, serviceAccount: cfg.ServiceAccount, now: time.Now}
+	oidc.Audience = "https://iam.googleapis.com/" + provider
+	return &tokenSource{
+		google: google, oidcHTTP: oidcHTTP, oidc: oidc, serviceAccount: serviceAccount, scope: scope,
+		now: time.Now, gate: make(chan struct{}, 1),
+	}
 }
 
 // Token returns a cached service-account access token, refreshing it when
 // less than two minutes remain.
 func (t *tokenSource) Token(ctx context.Context) (string, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	select {
+	case t.gate <- struct{}{}:
+		defer func() { <-t.gate }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -76,7 +93,7 @@ func (t *tokenSource) refresh(ctx context.Context) (string, time.Time, error) {
 	form := url.Values{
 		"grant_type":           {tokenExchange},
 		"audience":             {strings.TrimPrefix(t.oidc.Audience, "https:")},
-		"scope":                {stsScope},
+		"scope":                {CloudPlatformScope},
 		"requested_token_type": {accessTokenType},
 		"subject_token":        {jwt},
 		"subject_token_type":   {jwtTokenType},
@@ -94,7 +111,7 @@ func (t *tokenSource) refresh(ctx context.Context) (string, time.Time, error) {
 	body, err := json.Marshal(struct {
 		Scope    []string `json:"scope"`
 		Lifetime string   `json:"lifetime"`
-	}{[]string{storageScope}, "600s"})
+	}{[]string{t.scope}, "600s"})
 	if err != nil {
 		return "", time.Time{}, errors.New("could not encode the impersonation request")
 	}

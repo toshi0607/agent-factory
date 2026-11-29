@@ -272,6 +272,50 @@ func TestTokenExchangeCacheAndRefresh(t *testing.T) {
 	}
 }
 
+func TestExternalTokenSourceUsesItsOwnAccountAndScope(t *testing.T) {
+	const account = "recording@recording-project.iam.gserviceaccount.com"
+	f := newFake(t)
+	exchanges := 0
+	f.override = func(req *http.Request) *http.Response {
+		if req.URL.Host != "iamcredentials.googleapis.com" {
+			return nil
+		}
+		exchanges++
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req.URL.EscapedPath() != "/v1/projects/-/serviceAccounts/"+account+":generateAccessToken" ||
+			req.Header.Get("Authorization") != "Bearer "+testFederated ||
+			string(body) != `{"scope":["https://www.googleapis.com/auth/cloud-platform"],"lifetime":"600s"}` {
+			t.Fatal("incorrect external impersonation request")
+		}
+		return response(200, nil, fmt.Sprintf(`{"accessToken":"fake-external-placeholder","expireTime":%q}`, f.now.Add(10*time.Minute).Format(time.RFC3339)))
+	}
+	tokens, err := NewTokenSource(testProvider, account, CloudPlatformScope, &http.Client{Transport: f}, claudeauth.Config{
+		OIDCURL: "https://github.example.invalid/oidc", OIDCRequestToken: testRequestToken,
+		ExpectedWorkflowSHA: testCommit, Now: func() time.Time { return f.now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens.now = func() time.Time { return f.now }
+	for _, tc := range []struct {
+		elapsed   time.Duration
+		exchanges int
+	}{
+		{0, 1}, {8 * time.Minute, 1}, {time.Nanosecond, 2},
+	} {
+		f.now = f.now.Add(tc.elapsed)
+		if token, err := tokens.Token(t.Context()); err != nil || token != "fake-external-placeholder" {
+			t.Fatal("external token was unavailable", err)
+		}
+		if exchanges != tc.exchanges || f.oidc != tc.exchanges {
+			t.Fatalf("got %d exchanges and %d OIDC requests; want %d each", exchanges, f.oidc, tc.exchanges)
+		}
+	}
+}
+
 func TestTokenRequiresFactoryCommit(t *testing.T) {
 	f := newFake(t)
 	s := f.store(t)
