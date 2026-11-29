@@ -19,9 +19,9 @@ import (
 )
 
 type options struct {
-	product, taskID, p0check, work, patch, script, genScript string
-	archive, runner, image, modcache, buildScript            string
-	noPatch                                                  bool
+	product, taskID, p0check, work, patch, script, genScript     string
+	archive, runner, image, modcache, buildScript, regressScript string
+	noPatch                                                      bool
 }
 
 const (
@@ -45,7 +45,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (record.CheckResu
 	flags := flag.NewFlagSet("checkpatch", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {
-		fmt.Fprintln(stderr, "usage: checkpatch (-product <dir> | -product-archive <tar.gz>) -task <id> -p0check <bin> -work <dir> (-patch <file> | -no-patch) [-gen-script <file>] (-runner direct [-script <file>] | -runner docker -image <ref> -modcache <dir> [-build-script <file>])")
+		fmt.Fprintln(stderr, "usage: checkpatch (-product <dir> | -product-archive <tar.gz>) -task <id> -p0check <bin> -work <dir> (-patch <file> | -no-patch) [-gen-script <file>] (-runner direct [-script <file>] | -runner docker -image <ref> -modcache <dir> [-build-script <file>] [-regress-script <file>])")
 	}
 	flags.StringVar(&opt.product, "product", "", "product repository")
 	flags.StringVar(&opt.archive, "product-archive", "", "product Git archive (.tar.gz)")
@@ -57,6 +57,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (record.CheckResu
 	flags.StringVar(&opt.genScript, "gen-script", "scripts/p0-gen-tree.sh", "generation script")
 	flags.StringVar(&opt.script, "script", "scripts/p0-check-tree.sh", "direct check script")
 	flags.StringVar(&opt.buildScript, "build-script", "scripts/p0-build-tree.sh", "Docker build script")
+	flags.StringVar(&opt.regressScript, "regress-script", "", "optional Docker regression script")
 	flags.StringVar(&opt.runner, "runner", "", "required check runner: direct or docker")
 	flags.StringVar(&opt.image, "image", "", "Docker image for the check")
 	flags.StringVar(&opt.modcache, "modcache", "", "populated Go module cache for Docker")
@@ -70,14 +71,17 @@ func run(ctx context.Context, args []string, stderr io.Writer) (record.CheckResu
 	if flags.NArg() != 0 || (opt.product == "") == (opt.archive == "") || opt.taskID == "" || opt.p0check == "" ||
 		opt.work == "" || opt.genScript == "" || opt.noPatch == (opt.patch != "") ||
 		(opt.runner != "direct" && opt.runner != "docker") ||
-		(opt.runner == "direct" && opt.script == "") ||
+		(opt.runner == "direct" && (opt.script == "" || opt.regressScript != "")) ||
 		(opt.runner == "docker" && (opt.image == "" || strings.HasPrefix(opt.image, "-") || opt.modcache == "" || opt.buildScript == "")) {
 		flags.Usage()
 		out.Error = "invalid arguments"
 		return out, 2
 	}
 	out.Runner = opt.runner
-	for _, name := range []*string{&opt.product, &opt.work, &opt.p0check, &opt.script, &opt.genScript, &opt.modcache, &opt.buildScript} {
+	if opt.runner == "docker" && opt.regressScript == "" {
+		out.Regression.Status = "skipped"
+	}
+	for _, name := range []*string{&opt.product, &opt.work, &opt.p0check, &opt.script, &opt.genScript, &opt.modcache, &opt.buildScript, &opt.regressScript} {
 		if *name == "" {
 			continue
 		}

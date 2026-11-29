@@ -116,6 +116,7 @@ func stageInputs(t *testing.T, f fixture, patch, gen, judgedTree string, amend f
 	judge := record.CheckResult{
 		Task: taskName, Runner: "docker", PatchSHA256: digest([]byte(patch)),
 		PathsOK: true, ApplyOK: true, GenOK: true, BuildOK: true, CheckPassed: true,
+		Regression:      record.Regression{Status: "passed"},
 		GenChangedPaths: []string{}, Failures: []record.Failure{}, JudgedTree: judgedTree,
 	}
 	if gen != "" {
@@ -186,6 +187,43 @@ func runExpect(t *testing.T, args []string, code int, reason string) {
 	var stderr bytes.Buffer
 	if got := run(args, &stderr); got != code || !strings.Contains(stderr.String(), reason) {
 		t.Fatalf("run = (%d, %q), want (%d, containing %q)", got, stderr.String(), code, reason)
+	}
+}
+
+func TestVerifyRegression(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, reason string
+		require              bool
+		code                 int
+	}{
+		{name: "passed when required", status: "passed", require: true},
+		{name: "failed when optional", status: "failed", code: 1, reason: "judge regression failed"},
+		{name: "failed when required", status: "failed", require: true, code: 1, reason: "judge regression failed"},
+		{name: "skipped when optional", status: "skipped"},
+		{name: "skipped when required", status: "skipped", require: true, code: 1, reason: "judge result requires passed regression"},
+		{name: "missing when optional"},
+		{name: "missing when required", require: true, code: 1, reason: "judge result requires passed regression"},
+		{name: "invalid status", status: "unknown", code: 1, reason: "invalid judge regression status"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t, nil)
+			if !tc.require {
+				data, err := os.ReadFile(f.policy)
+				if err != nil {
+					t.Fatal(err)
+				}
+				put(t, f.policy, strings.Replace(string(data), "  require_regression: true\n", "", 1))
+			}
+			patch := edit(stateFile)
+			stageInputs(t, f, patch, "", fixtureJudgedTree(t, f, patch, ""), func(r *record.CheckResult) string {
+				r.Regression = record.Regression{Status: tc.status}
+				if tc.status == "failed" {
+					r.Regression.LogTail = new("test failed\n")
+				}
+				return ""
+			})
+			runExpect(t, verifyArgs(f, false), tc.code, tc.reason)
+		})
 	}
 }
 

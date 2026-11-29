@@ -78,7 +78,7 @@ func verifyPatch(opt options, d *decision) *failure {
 	if problem := checkRole(p, opt.role); problem != nil {
 		return problem
 	}
-	if problem := checkJudge(opt.judge, patches, d); problem != nil {
+	if problem := checkJudge(opt.judge, patches, d, p.Reflect.RequireRegression); problem != nil {
 		return problem
 	}
 	task, ok := p0.Lookup(opt.task)
@@ -111,7 +111,7 @@ func checkRole(p policy.Policy, role string) *failure {
 	return nil
 }
 
-func checkJudge(name string, patches patchData, d *decision) *failure {
+func checkJudge(name string, patches patchData, d *decision, requireRegression bool) *failure {
 	data, problem := readLimited(name, "judge result", maxJudgeSize)
 	if problem != nil {
 		return problem
@@ -131,6 +131,17 @@ func checkJudge(name string, patches patchData, d *decision) *failure {
 	}
 	if judge.PatchSHA256 != patches.roleHash {
 		return reject("judge patch hash mismatch")
+	}
+	switch judge.Regression.Status {
+	case "failed":
+		return reject("judge regression failed")
+	case "", "skipped":
+		if requireRegression {
+			return reject("judge result requires passed regression")
+		}
+	case "passed":
+	default:
+		return reject("invalid judge regression status")
 	}
 	for _, check := range []struct {
 		name string

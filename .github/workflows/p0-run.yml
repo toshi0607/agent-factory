@@ -344,7 +344,7 @@ jobs:
     needs: [start, collect]
     if: inputs.role == 'fixer'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions: {}
     env:
       CHECK_IMAGE: golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0
@@ -404,7 +404,12 @@ jobs:
           mkdir -p "$GOMODCACHE"
           tar -xzf "$RUNNER_TEMP/artifacts/p0-product/product.tar.gz" -C "$modules"
           cd "$modules"
-          go mod download
+          find . -mindepth 1 \( -type d \( -name '.*' -o -name '_*' -o -name vendor -o -name testdata \) \) -prune \
+            -o -type f -name go.mod -exec bash -ec '
+              for module; do
+                (cd -- "${module%/*}" && go mod download)
+              done
+            ' bash {} +
       - name: Pull the check image
         run: docker pull "$CHECK_IMAGE"
       - name: Check the patch and merge the record
@@ -419,6 +424,7 @@ jobs:
             -patch "$RUNNER_TEMP/artifacts/p0-collected/patch.diff" -task "$TASK" -p0check "$RUNNER_TEMP/bin/p0check" \
             -work "$RUNNER_TEMP/work" -runner docker -image "$CHECK_IMAGE" -modcache "$RUNNER_TEMP/modcache" \
             -gen-script scripts/p0-gen-tree.sh -build-script scripts/p0-build-tree.sh \
+            -regress-script scripts/p0-regress-tree.sh \
             > "$RUNNER_TEMP/checkresult.json" || status=$?
           printf 'checkpatch exited %s\n' "$status"
           printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
@@ -446,9 +452,13 @@ jobs:
         run: |
           result="$RUNNER_TEMP/checkresult.json"
           generated="$RUNNER_TEMP/work/gen-patch.diff"
+          regress="$RUNNER_TEMP/work/regress-out/regress.log"
           if [[ -f "$result" && ! -L "$result" && -s "$result" ]]; then
             if [[ -f "$generated" && ! -L "$generated" ]]; then
               cp -- "$generated" "$RUNNER_TEMP/gen-patch.diff"
+            fi
+            if [[ -f "$regress" && ! -L "$regress" ]]; then
+              cp -- "$regress" "$RUNNER_TEMP/regress.log"
             fi
             printf 'ready=true\n' >> "$GITHUB_OUTPUT"
           fi
@@ -459,6 +469,7 @@ jobs:
           path: |
             ${{ runner.temp }}/checkresult.json
             ${{ runner.temp }}/gen-patch.diff
+            ${{ runner.temp }}/regress.log
           if-no-files-found: error
 
   record-probe:

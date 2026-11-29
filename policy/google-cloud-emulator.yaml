@@ -57,6 +57,7 @@ roles:
       llm_usd_cents: 100
       minutes: 10
 reflect:
+  require_regression: true
   target_refs: [refs/heads/factory-f0, refs/heads/main]
   default_branch_allowed: true
   generated:

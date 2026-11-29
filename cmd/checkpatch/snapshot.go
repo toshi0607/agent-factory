@@ -63,6 +63,17 @@ func stageTree(tree string, env []string) (string, error) {
 	return strings.TrimSpace(string(id)), err
 }
 
+func checkSnapshot(tree string, env []string, judgedTree string) error {
+	current, err := stageTree(tree, env)
+	if err != nil {
+		return fmt.Errorf("snapshot worktree after check: %w", err)
+	}
+	if current != judgedTree {
+		return fmt.Errorf("worktree changed during check: got %s, judged %s", current, judgedTree)
+	}
+	return nil
+}
+
 func snapshotGeneration(work, tree string, env []string, out *record.CheckResult) error {
 	judgedTree, err := stageTree(tree, env)
 	if err != nil {

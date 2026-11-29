@@ -10,21 +10,25 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/toshi0607/agent-factory/poc/record"
 )
 
 const (
-	productPort          = "8080"
-	productAlias         = "product"
-	dockerBuildTimeout   = 10 * time.Minute
-	dockerJudgeTimeout   = 5 * time.Minute
-	dockerControlTimeout = 10 * time.Second
-	maxProductLogSize    = 1 << 20
+	productPort             = "8080"
+	productAlias            = "product"
+	dockerBuildTimeout      = 10 * time.Minute
+	dockerRegressionTimeout = 15 * time.Minute
+	dockerJudgeTimeout      = 5 * time.Minute
+	dockerControlTimeout    = 10 * time.Second
+	maxProductLogSize       = 1 << 20
+	regressionFailureExit   = 15 // scripts/p0-regress-tree.sh
 )
 
-func runDockerCheck(ctx context.Context, opt options, tree string, out *record.CheckResult, stderr io.Writer) (int, error) {
+func runDockerCheck(ctx context.Context, opt options, tree string, env []string, out *record.CheckResult, stderr io.Writer) (int, error) {
 	buildOut := filepath.Join(opt.work, "build-out")
 	productOut := filepath.Join(opt.work, "product-out")
 	judgeOut := filepath.Join(opt.work, "judge-out")
@@ -58,6 +62,18 @@ func runDockerCheck(ctx context.Context, opt options, tree string, out *record.C
 	out.BuildOK = true
 	if err := ctx.Err(); err != nil {
 		return 2, err
+	}
+	if err := checkSnapshot(tree, env, out.JudgedTree); err != nil {
+		return 2, err
+	}
+	if opt.regressScript != "" {
+		code, err = runDockerRegression(ctx, opt, tree, name+"-regress", uid, gid, out, stderr)
+		if err != nil || code != 0 {
+			return code, err
+		}
+		if err := checkSnapshot(tree, env, out.JudgedTree); err != nil {
+			return 2, err
+		}
 	}
 
 	// Arm cleanup before creation in case the client is interrupted after Docker creates the resource.
@@ -126,6 +142,67 @@ func runDockerCheck(ctx context.Context, opt options, tree string, out *record.C
 	return code, nil
 }
 
+func runDockerRegression(ctx context.Context, opt options, tree, name string, uid, gid int, out *record.CheckResult, stderr io.Writer) (int, error) {
+	output := filepath.Join(opt.work, "regress-out")
+	if err := os.Mkdir(output, 0o755); err != nil {
+		return 2, fmt.Errorf("create %s: %w", output, err)
+	}
+	logPath := filepath.Join(opt.work, "regress-script.log")
+	regressCtx, cancel := context.WithTimeout(ctx, dockerRegressionTimeout)
+	defer cancel()
+	code, err := runToLogs(regressCtx, logPath, logPath, 0, "docker", regressionDockerArgs(opt, tree, output, name, uid, gid)...)
+	switch {
+	case err != nil:
+		if regressCtx.Err() != nil {
+			cleanupDocker(stderr, "rm", "-f", name)
+		}
+		return 2, fmt.Errorf("run regression container: %w", err)
+	case code == regressionFailureExit:
+		logTail, err := readRegressionLogTail(filepath.Join(output, "regress.log"))
+		if err != nil {
+			fmt.Fprintf(stderr, "read regression log: %v\n", err)
+		}
+		out.Regression = record.Regression{Status: "failed", LogTail: new(logTail)}
+		return 1, nil
+	case code != 0:
+		return 2, fmt.Errorf("regression container exited %d; see %s", code, logPath)
+	default:
+		out.Regression.Status = "passed"
+		return 0, nil
+	}
+}
+
+func readRegressionLogTail(name string) (string, error) {
+	// Tests can write to the output directory. Do not follow a link or block on a FIFO.
+	file, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("expected regular output file %s", name)
+	}
+	const limit = 2000
+	size := min(info.Size(), limit)
+	data := make([]byte, size)
+	if _, err := file.ReadAt(data, info.Size()-size); err != nil {
+		return "", err
+	}
+	tail := strings.ToValidUTF8(string(data), "\uFFFD")
+	if len(tail) > limit {
+		start := len(tail) - limit
+		for !utf8.RuneStart(tail[start]) {
+			start++
+		}
+		tail = tail[start:]
+	}
+	return tail, nil
+}
+
 func cleanupProduct(stderr io.Writer, name, output string) {
 	defer cleanupDocker(stderr, "rm", "-f", name)
 	cleanupDocker(stderr, "kill", name)
@@ -177,6 +254,12 @@ func buildDockerArgs(opt options, tree, output, name string, uid, gid int) []str
 	return append(dockerGoArgs(opt, output, "gocache", uid, gid, "--rm", "--network", "none", "--name", name),
 		"-v", tree+":/tree:ro", "-v", opt.modcache+":/modcache:ro", "-v", opt.buildScript+":/p0-build-tree.sh:ro",
 		opt.image, "bash", "/p0-build-tree.sh", "/tree", "/out")
+}
+
+func regressionDockerArgs(opt options, tree, output, name string, uid, gid int) []string {
+	return append(dockerGoArgs(opt, output, "gocache", uid, gid, "--rm", "--network", "none", "--name", name),
+		"-v", tree+":/tree:ro", "-v", opt.modcache+":/modcache:ro", "-v", opt.regressScript+":/p0-regress-tree.sh:ro",
+		opt.image, "bash", "/p0-regress-tree.sh", "/tree", "/out")
 }
 
 func productDockerArgs(opt options, buildOut, network, name string, uid, gid int) []string {

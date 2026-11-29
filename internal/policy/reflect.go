@@ -10,6 +10,7 @@ import (
 type Reflect struct {
 	TargetRefs           []string `yaml:"target_refs"`
 	DefaultBranchAllowed bool     `yaml:"default_branch_allowed"`
+	RequireRegression    bool     `yaml:"require_regression"`
 	Generated            []string `yaml:"generated"`
 	GeneratedOutputs     []string `yaml:"generated_outputs"`
 	DependencyFiles      []string `yaml:"dependency_files"`

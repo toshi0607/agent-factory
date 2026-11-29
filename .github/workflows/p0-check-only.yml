@@ -22,7 +22,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     env:
@@ -75,7 +75,12 @@ jobs:
           mkdir -p "$GOMODCACHE"
           tar -xzf "$RUNNER_TEMP/product.tar.gz" -C "$modules"
           cd "$modules"
-          go mod download
+          find . -mindepth 1 \( -type d \( -name '.*' -o -name '_*' -o -name vendor -o -name testdata \) \) -prune \
+            -o -type f -name go.mod -exec bash -ec '
+              for module; do
+                (cd -- "${module%/*}" && go mod download)
+              done
+            ' bash {} +
       - name: Pull the check image
         run: docker pull "$CHECK_IMAGE"
       - name: Check the product
@@ -93,8 +98,12 @@ jobs:
           "$RUNNER_TEMP/bin/checkpatch" -product-archive "$RUNNER_TEMP/product.tar.gz" "${args[@]}" \
             -task "$TASK" -p0check "$RUNNER_TEMP/bin/p0check" -work "$RUNNER_TEMP/work" \
             -runner docker -image "$CHECK_IMAGE" -modcache "$RUNNER_TEMP/modcache" \
-            -build-script scripts/p0-build-tree.sh \
+            -build-script scripts/p0-build-tree.sh -regress-script scripts/p0-regress-tree.sh \
             > "$RUNNER_TEMP/checkresult.json" || status=$?
+          regress="$RUNNER_TEMP/work/regress-out/regress.log"
+          if [[ -f "$regress" && ! -L "$regress" ]]; then
+            cp -- "$regress" "$RUNNER_TEMP/regress.log"
+          fi
           {
             printf '### P0 check result (exit %s)\n\n```json\n' "$status"
             cat "$RUNNER_TEMP/checkresult.json"
@@ -107,5 +116,7 @@ jobs:
         if: always()
         with:
           name: p0-check-result
-          path: ${{ runner.temp }}/checkresult.json
+          path: |
+            ${{ runner.temp }}/checkresult.json
+            ${{ runner.temp }}/regress.log
           if-no-files-found: warn

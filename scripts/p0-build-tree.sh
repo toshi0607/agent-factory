@@ -18,7 +18,7 @@ case ${GOPROXY:-off} in
     file://*) export GOPROXY ;;
     *) export GOPROXY=off ;;
 esac
-export GOTOOLCHAIN=local GONOPROXY=none GOSUMDB=off
+export GOTOOLCHAIN=local GONOPROXY=none GOSUMDB=off GOWORK=off
 
 if ! command -v go >/dev/null; then
     printf 'go is required for the build\n' >&2

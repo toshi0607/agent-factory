@@ -87,19 +87,25 @@ type Patch struct {
 }
 
 type CheckResult struct {
-	Task            string    `json:"task"`
-	Runner          string    `json:"runner,omitempty"`
-	PatchSHA256     string    `json:"patch_sha256"`
-	GenPatchSHA256  string    `json:"gen_patch_sha256,omitempty"`
-	JudgedTree      string    `json:"judged_tree,omitempty"`
-	PathsOK         bool      `json:"paths_ok"`
-	ApplyOK         bool      `json:"apply_ok"`
-	GenOK           bool      `json:"gen_ok"`
-	GenChangedPaths []string  `json:"gen_changed_paths"`
-	BuildOK         bool      `json:"build_ok"`
-	CheckPassed     bool      `json:"check_passed"`
-	Failures        []Failure `json:"failures"`
-	Error           string    `json:"error"`
+	Task            string     `json:"task"`
+	Runner          string     `json:"runner,omitempty"`
+	PatchSHA256     string     `json:"patch_sha256"`
+	GenPatchSHA256  string     `json:"gen_patch_sha256,omitempty"`
+	JudgedTree      string     `json:"judged_tree,omitempty"`
+	PathsOK         bool       `json:"paths_ok"`
+	ApplyOK         bool       `json:"apply_ok"`
+	GenOK           bool       `json:"gen_ok"`
+	GenChangedPaths []string   `json:"gen_changed_paths"`
+	BuildOK         bool       `json:"build_ok"`
+	Regression      Regression `json:"regression,omitzero"`
+	CheckPassed     bool       `json:"check_passed"`
+	Failures        []Failure  `json:"failures"`
+	Error           string     `json:"error"`
+}
+
+type Regression struct {
+	Status  string  `json:"status"`
+	LogTail *string `json:"log_tail,omitempty"`
 }
 
 type Failure struct {

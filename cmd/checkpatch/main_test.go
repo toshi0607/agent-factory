@@ -19,7 +19,8 @@ import (
 
 func TestDockerArgs(t *testing.T) {
 	opt := options{taskID: "sm-create-get", image: "image@sha256:fake", modcache: "/module cache", work: "/work",
-		p0check: "/factory/bin/p0check", genScript: "/factory/scripts/p0-gen-tree.sh", buildScript: "/factory/scripts/p0-build-tree.sh"}
+		p0check: "/factory/bin/p0check", genScript: "/factory/scripts/p0-gen-tree.sh", buildScript: "/factory/scripts/p0-build-tree.sh",
+		regressScript: "/factory/scripts/p0-regress-tree.sh"}
 	hardening := []string{
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges", "--pids-limit", "1024", "--memory", "4g",
@@ -38,6 +39,16 @@ func TestDockerArgs(t *testing.T) {
 	})
 	if got := buildDockerArgs(opt, "/work/tree", "/work/build-out", "build", 123, 456); !slices.Equal(got, wantBuild) {
 		t.Fatalf("build Docker arguments\ngot  %q\nwant %q", got, wantBuild)
+	}
+	wantRegress := slices.Concat([]string{"run", "--rm", "--network", "none", "--name", "regress"}, hardening, goEnv, []string{
+		"-v", "/work/regress-out:/out", "-v", "/work/gocache:/gocache", "-w", "/tree",
+		"-v", "/work/tree:/tree:ro", "-v", "/module cache:/modcache:ro",
+		"-v", "/factory/scripts/p0-regress-tree.sh:/p0-regress-tree.sh:ro",
+		"image@sha256:fake", "bash", "/p0-regress-tree.sh", "/tree", "/out",
+	})
+	regressArgs := regressionDockerArgs(opt, "/work/tree", "/work/regress-out", "regress", 123, 456)
+	if !slices.Equal(regressArgs, wantRegress) {
+		t.Fatalf("regression Docker arguments\ngot  %q\nwant %q", regressArgs, wantRegress)
 	}
 	wantGen := slices.Concat([]string{"run", "--rm", "--network", "none"}, hardening, goEnv, []string{
 		"-v", "/work/gen-out:/out", "-v", "/work/gen-gocache:/gocache", "-w", "/tree",
@@ -69,6 +80,7 @@ func TestDockerArgs(t *testing.T) {
 		args      []string
 		forbidden []string
 	}{
+		{"regression", regressArgs, []string{"/work/build-out", "/factory/bin/p0check", "/work/judge-out"}},
 		{"product", wantProduct, []string{"/work/tree", "/module cache", "/factory/bin/p0check", "/work/judge-out", "/work/product-out"}},
 		{"judge", wantJudge, []string{"/work/tree", "/module cache", "/work/build-out", "/work/judge-out"}},
 	} {
@@ -329,11 +341,12 @@ for arg; do
         *:/out) out=${arg%:/out} ;;
         *:/tree) tree=${arg%:/tree}; phase=gen ;;
         *:/tree:ro) tree=${arg%:/tree:ro}; phase=build ;;
+        /p0-regress-tree.sh) phase=regress ;;
         /p0check) phase=judge ;;
         /product/emulator) phase=product ;;
     esac
 done
-if [[ $phase == gen || $phase == build ]]; then
+if [[ $phase == gen || $phase == build || $phase == regress ]]; then
     [[ ! -e "$tree/.git" && ! -L "$tree/.git" ]]
     [[ $(cat "$tree/services/secretmanager/state.go") == role ]]
 fi
@@ -361,6 +374,20 @@ if [[ $phase == build ]]; then
         printf '%s\n' '{"task":"sm-create-get","passed":true,"failures":[]}' > "$out/p0check.json"
     fi
     exit "$TEST_BUILD_EXIT"
+fi
+if [[ $phase == regress ]]; then
+    case "$TEST_REGRESSION_MODE" in
+        tamper) printf 'role\r\n' > "$tree/services/secretmanager/state.go" ;;
+        timeout) exec sleep 30 ;;
+    esac
+    if [[ $TEST_REGRESSION_EXIT == 15 ]]; then
+        printf 'prefix\n' > "$out/regress.log"
+        head -c 2100 /dev/zero | tr '\000' a >> "$out/regress.log"
+        printf '\377failure\n' >> "$out/regress.log"
+    else
+        printf 'regression log\n' > "$out/regress.log"
+    fi
+    exit "$TEST_REGRESSION_EXIT"
 fi
 if [[ $phase == product ]]; then
     if [[ $TEST_CHECK_METADATA == forged-verdicts ]]; then
@@ -398,14 +425,21 @@ exit "$TEST_CHECK_EXIT"
 
 	for _, tc := range []struct {
 		name, gen, metadata, wantError             string
+		regressionMode, regressionStatus           string
 		networkInternal                            string
 		genExit, buildExit, productExit            int
 		checkExit, inspectExit, code               int
+		regressionExit                             int
+		regression                                 bool
 		snapshot, build, tamper                    bool
 		cancel, cleanupFail, largeLogs, badNetwork bool
 	}{
-		{name: "patch", gen: "change", metadata: "fake", snapshot: true, build: true},
+		{name: "patch", gen: "change", metadata: "fake", snapshot: true, build: true, regression: true, regressionStatus: "passed"},
 		{name: "no changes", snapshot: true, build: true},
+		{name: "regression failure", snapshot: true, build: true, regression: true, regressionExit: 15, code: 1, regressionStatus: "failed"},
+		{name: "regression infrastructure failure", snapshot: true, build: true, regression: true, regressionExit: 14, code: 2, wantError: "regression container exited 14"},
+		{name: "regression timeout", snapshot: true, build: true, regression: true, regressionMode: "timeout", code: 2, wantError: "run regression container: run docker: context deadline exceeded"},
+		{name: "regression changes worktree bytes", snapshot: true, build: true, regression: true, regressionMode: "tamper", regressionStatus: "passed", code: 2, wantError: "worktree changed during check"},
 		{name: "build failure", gen: "change", buildExit: 11, code: 1, wantError: "build failed", snapshot: true},
 		{name: "build infrastructure failure", buildExit: 14, code: 2, wantError: "build container exited 14", snapshot: true},
 		{name: "network is not internal", networkInternal: "false", badNetwork: true, code: 2, wantError: "check network is not internal", snapshot: true, build: true},
@@ -442,6 +476,8 @@ exit "$TEST_CHECK_EXIT"
 			t.Setenv("TEST_GEN_ACTION", tc.gen)
 			t.Setenv("TEST_GEN_EXIT", fmt.Sprint(tc.genExit))
 			t.Setenv("TEST_BUILD_EXIT", fmt.Sprint(tc.buildExit))
+			t.Setenv("TEST_REGRESSION_EXIT", fmt.Sprint(tc.regressionExit))
+			t.Setenv("TEST_REGRESSION_MODE", tc.regressionMode)
 			t.Setenv("TEST_PRODUCT_EXIT", fmt.Sprint(tc.productExit))
 			t.Setenv("TEST_CHECK_EXIT", fmt.Sprint(tc.checkExit))
 			internal := "true"
@@ -458,7 +494,11 @@ exit "$TEST_CHECK_EXIT"
 			t.Setenv("TEST_CLEANUP_FAIL", fmt.Sprint(tc.cleanupFail))
 			t.Setenv("TEST_LARGE_LOGS", fmt.Sprint(tc.largeLogs))
 
-			ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+			timeout := 10 * time.Second
+			if tc.regressionMode == "timeout" {
+				timeout = 5 * time.Second
+			}
+			ctx, stop := context.WithTimeout(t.Context(), timeout)
 			defer stop()
 			if tc.cancel {
 				var cancel context.CancelFunc
@@ -482,15 +522,32 @@ exit "$TEST_CHECK_EXIT"
 			}
 			opt := options{taskID: "sm-create-get", work: work, p0check: filepath.Join(bin, "fake"), image: "fake", modcache: bin,
 				genScript: filepath.Join(bin, "gen.sh"), buildScript: filepath.Join(bin, "build.sh")}
+			regressionStatus := tc.regressionStatus
+			if tc.regression {
+				opt.regressScript = filepath.Join(bin, "regress.sh")
+			} else {
+				regressionStatus = "skipped"
+			}
 			var stderr bytes.Buffer
 			out, code := run(ctx, []string{"-runner", "docker", "-product", product, "-patch", rolePatch,
 				"-task", opt.taskID, "-p0check", opt.p0check, "-work", work, "-image", opt.image,
-				"-modcache", bin, "-gen-script", opt.genScript, "-build-script", opt.buildScript}, &stderr)
+				"-modcache", bin, "-gen-script", opt.genScript, "-build-script", opt.buildScript, "-regress-script", opt.regressScript}, &stderr)
 			if code != tc.code || (out.Error == "") != (tc.wantError == "") || !strings.Contains(out.Error, tc.wantError) {
 				t.Fatalf("run = (%d, %+v), want exit %d and error %q", code, out, tc.code, tc.wantError)
 			}
 			if out.Runner != "docker" || !out.PathsOK || !out.ApplyOK || out.GenOK != tc.snapshot || out.BuildOK != tc.build || out.CheckPassed != (tc.code == 0) {
 				t.Fatalf("unexpected judge status: %+v", out)
+			}
+			if out.Regression.Status != regressionStatus {
+				t.Fatalf("regression status = %q, want %q", out.Regression.Status, regressionStatus)
+			}
+			if regressionStatus == "failed" {
+				wantTail := strings.Repeat("a", 1989) + "\uFFFDfailure\n"
+				if out.Regression.LogTail == nil || *out.Regression.LogTail != wantTail {
+					t.Fatalf("unexpected regression log tail: %v", out.Regression.LogTail)
+				}
+			} else if out.Regression.LogTail != nil {
+				t.Fatal("log tail present without a regression failure")
 			}
 			if tc.checkExit == 1 && (len(out.Failures) != 1 || out.Failures[0].Name != "get") {
 				t.Fatalf("unexpected failures: %+v", out.Failures)
@@ -498,7 +555,8 @@ exit "$TEST_CHECK_EXIT"
 			if strings.Contains(stderr.String(), "test network removal failure") != tc.cleanupFail {
 				t.Fatalf("cleanup stderr = %q", &stderr)
 			}
-			assertDockerCalls(t, opt, trace, tc.snapshot, tc.build, tc.badNetwork, tc.productExit == 0, tc.cancel)
+			hasNetwork := tc.build && !tc.tamper && tc.regressionExit == 0 && tc.regressionMode == ""
+			assertDockerCalls(t, opt, trace, tc.snapshot, hasNetwork, tc.badNetwork, tc.productExit == 0, tc.cancel, tc.regressionMode == "timeout")
 			if tc.largeLogs {
 				data, err := os.ReadFile(filepath.Join(work, "product-out", "emulator.log"))
 				if err != nil || len(data) != 2<<20 || bytes.Count(data, []byte("a")) != 1<<20 ||
@@ -527,7 +585,7 @@ exit "$TEST_CHECK_EXIT"
 	}
 }
 
-func assertDockerCalls(t *testing.T, opt options, trace string, hasBuild, hasNetwork, badNetwork, hasJudge, canceled bool) {
+func assertDockerCalls(t *testing.T, opt options, trace string, hasBuild, hasNetwork, badNetwork, hasJudge, canceled, regressionTimeout bool) {
 	t.Helper()
 	data, err := os.ReadFile(trace)
 	if err != nil {
@@ -555,6 +613,13 @@ func assertDockerCalls(t *testing.T, opt options, trace string, hasBuild, hasNet
 		}
 		buildOut := filepath.Join(opt.work, "build-out")
 		want = append(want, buildDockerArgs(opt, tree, buildOut, buildName, uid, gid))
+		if opt.regressScript != "" {
+			regressName := name + "-regress"
+			want = append(want, regressionDockerArgs(opt, tree, filepath.Join(opt.work, "regress-out"), regressName, uid, gid))
+			if regressionTimeout {
+				want = append(want, []string{"rm", "-f", regressName})
+			}
+		}
 		if hasNetwork {
 			network, product, judge := name+"-net", name+"-product", name+"-judge"
 			want = append(want,

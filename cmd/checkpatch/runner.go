@@ -33,18 +33,14 @@ func judge(ctx context.Context, opt options, tree string, env []string, out *rec
 
 	checkOut, checkLog := filepath.Join(opt.work, "out"), filepath.Join(opt.work, "check-script.log")
 	if opt.runner == "docker" {
-		code, err = runDockerCheck(ctx, opt, tree, out, stderr)
+		code, err = runDockerCheck(ctx, opt, tree, env, out, stderr)
 	} else {
 		code, err = runDirectCheck(ctx, opt, tree, checkOut, checkLog)
 	}
-	current, stageErr := stageTree(tree, env)
-	if stageErr != nil {
-		return 2, fmt.Errorf("snapshot worktree after check: %w", stageErr)
+	if err := checkSnapshot(tree, env, out.JudgedTree); err != nil {
+		return 2, err
 	}
-	if current != out.JudgedTree {
-		return 2, fmt.Errorf("worktree changed during check: got %s, judged %s", current, out.JudgedTree)
-	}
-	if err != nil {
+	if err != nil || out.Regression.Status == "failed" {
 		return code, err
 	}
 	if opt.runner == "docker" {
