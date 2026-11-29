@@ -44,7 +44,7 @@ func TestReconcilePolicy(t *testing.T) {
 		{"factory_paths: [\"services/*/*.go\"]", "factory_paths: [../bad]", "invalid path pattern"},
 		{"factory-p0.yml: work", "factory-p0.yml: invalid", "audit stages"},
 		{"factory-p0.yml: work", "nested/factory-p0.yml: work", "workflow file names"},
-		{"workflows:\n    factory-p0.yml: work\n    factory-p0-check.yml: check\n    factory-p0-external.yml: external\n    factory-reconcile.yml: reconcile", "workflows: {}", "non-empty"},
+		{"workflows:\n    factory-p0.yml: work\n    factory-p0-check.yml: check\n    factory-p0-external.yml: external\n    factory-reconcile.yml: reconcile\n    factory-f2-auth-fail.yml: work", "workflows: {}", "non-empty"},
 		{"session_grace_minutes: 10", "session_grace_minutes: 0", "between 1 and 1000"},
 		{"session_grace_minutes: 10", "session_grace_minutes: 1.5", "integers"},
 		{"session_grace_minutes: 10", "session_grace_minutes: \"10\"", "integers"},
