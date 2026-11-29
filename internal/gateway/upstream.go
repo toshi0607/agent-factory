@@ -33,6 +33,12 @@ func (rawCodec) Unmarshal(data mem.BufferSlice, value any) error {
 	return nil
 }
 
+// upstreamCodec sends the plain "application/grpc" content type. Google's
+// frontends answer 404 to "application/grpc+proto" (observed 2026-11-29).
+type upstreamCodec struct{ rawCodec }
+
+func (upstreamCodec) Name() string { return "" }
+
 type bearerToken string
 
 func (token bearerToken) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
@@ -58,7 +64,7 @@ func (p *upstreamPool) connection(upstream string) (*grpc.ClientConn, error) {
 		grpc.WithNoProxy(),
 		grpc.WithDisableServiceConfig(),
 		grpc.WithDisableRetry(),
-		grpc.WithDefaultCallOptions(grpc.ForceCodecV2(rawCodec{}), grpc.MaxCallRecvMsgSize(maxResponseBytes)),
+		grpc.WithDefaultCallOptions(grpc.ForceCodecV2(upstreamCodec{}), grpc.MaxCallRecvMsgSize(maxResponseBytes)),
 	}
 	// grpc.NewClient does not dial until the first RPC.
 	conn, err := grpc.NewClient("dns:///"+upstream, append(opts, p.dialOptions...)...)
