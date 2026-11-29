@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -29,6 +30,7 @@ import (
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/factorystate"
 	"github.com/toshi0607/agent-factory/internal/gateway"
+	"github.com/toshi0607/agent-factory/internal/gcprest"
 	"github.com/toshi0607/agent-factory/internal/policy"
 )
 
@@ -126,7 +128,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	transport.Proxy = nil
 	defer transport.CloseIdleConnections()
 	c := commands{
-		getenv: getenv, stdout: stdout, stderr: stderr, now: time.Now,
+		getenv: getenv, stdout: stdout, stderr: stderr, now: time.Now, sleep: sleepContext,
 		client: &http.Client{Transport: transport},
 	}
 	c.openState = func() (budgetState, error) {
@@ -136,15 +138,38 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		}
 		return factorystate.New(cfg, c.client, claudeauth.ConfigFromEnv())
 	}
+	c.openRecord = func() (recordAPI, string, error) {
+		account := getenv(envExternalServiceAccount)
+		tokens, err := factorystate.NewTokenSource(getenv(factorystate.EnvProvider), account,
+			factorystate.CloudPlatformScope, c.client, claudeauth.ConfigFromEnv())
+		if err != nil {
+			return nil, "", errors.New("set " + factorystate.EnvProvider + " and " + envExternalServiceAccount + " to valid values")
+		}
+		return gcprest.New(c.client, tokens), account, nil
+	}
 	return c.run(ctx, args)
+}
+
+func sleepContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 type commands struct {
 	getenv         func(string) string
 	stdout, stderr io.Writer
 	now            func() time.Time
+	sleep          func(context.Context, time.Duration) error
 	client         *http.Client
 	openState      func() (budgetState, error)
+	// openRecord returns the recording-project API and the principal it acts as.
+	openRecord func() (recordAPI, string, error)
 }
 
 func (c commands) run(ctx context.Context, args []string) (int, error) {
@@ -156,9 +181,30 @@ func (c commands) run(ctx context.Context, args []string) (int, error) {
 			return c.reserve(ctx, args[1:])
 		case "settle":
 			return c.settle(ctx, args[1:])
+		case "reconcile":
+			return c.reconcile(ctx, args[1:])
+		case "work-id":
+			return c.workID(args[1:])
 		}
 	}
-	return 2, errors.New("expected gateway serve, reserve, or settle")
+	return 2, errors.New("expected gateway serve, reserve, settle, reconcile, or work-id")
+}
+
+// workID prints a fresh work ID in the format cmd/session uses.
+func (c commands) workID(args []string) (int, error) {
+	if len(args) != 0 {
+		return 2, errors.New("gateway work-id takes no arguments")
+	}
+	var suffix [4]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return 2, errors.New("could not read random bytes")
+	}
+	id := fmt.Sprintf("p0-%s-%x", c.now().UTC().Format("20060102T150405Z"), suffix)
+	if !factorystate.ValidWorkID(id) {
+		return 2, errors.New("generated an invalid work ID")
+	}
+	fmt.Fprintln(c.stdout, id)
+	return 0, nil
 }
 
 func (c commands) runServe(ctx context.Context, args []string) (int, error) {

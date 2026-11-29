@@ -25,6 +25,7 @@ import yaml
 
 workflow_file, verify_file = sys.argv[1:3]
 reflect_file = ".github/workflows/p0-reflect.yml"
+external_file = ".github/workflows/p0-external.yml"
 
 def fail(file, message):
     sys.exit(f"{file}: {message}")
@@ -143,6 +144,32 @@ if workflow_file == reflect_file:
             not re.search(r'^\s*exec "\$RUNNER_TEMP/bin/reflect" push ', pushes[0].get("run", ""), re.M) or
             len(token.findall(source)) != 1 or len(token.findall(yaml.safe_dump(workflow))) != 1):
         fail(workflow_file, "pass the GitHub token exactly once as GITHUB_TOKEN in the reflect push step env")
+if workflow_file == external_file:
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict) or len(jobs) != 1:
+        fail(workflow_file, "define exactly one job")
+    name, job = next(iter(jobs.items()))
+    if not isinstance(job, dict) or job.get("permissions") != {"id-token": "write", "contents": "read"}:
+        fail(workflow_file, f"set permissions for job {name} to id-token: write and contents: read only")
+    if any(key in job for key in ("if", "continue-on-error", "uses", "services", "container")):
+        fail(workflow_file, f"remove if, continue-on-error, uses, services, and container from job {name}")
+    steps = job.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+        fail(workflow_file, f"define the steps of job {name} as a list of mappings")
+    reserve = [index for index, step in enumerate(steps) if step.get("id") == "reserve"]
+    if len(reserve) != 1 or "if" in steps[reserve[0]]:
+        fail(workflow_file, f"define exactly one unconditional step with id reserve in job {name}")
+    guarded = ("steps.reserve.outputs.reserved == 'true'", "always() && steps.reserve.outputs.reserved == 'true'")
+    for index, step in enumerate(steps, 1):
+        if "continue-on-error" in step:
+            fail(workflow_file, f"remove continue-on-error from step {index} of job {name}")
+        if index <= reserve[0] + 1 and "if" in step:
+            fail(workflow_file, f"remove if from step {index} of job {name}")
+        if index > reserve[0] + 1 and step.get("if") not in guarded:
+            fail(workflow_file, f"guard step {index} of job {name} with the reservation output only")
+    token = re.compile(r"""\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\b)""", re.I)
+    if token.search(source) or token.search(yaml.safe_dump(workflow)):
+        fail(workflow_file, "remove secrets and GitHub token references")
 if workflow_file == verify_file:
     # Look up the literal key because YAML 1.1 resolves unquoted 'on' as a boolean.
     events_node = mapping_value(root, "on")
@@ -214,6 +241,7 @@ PY
     ruby -ryaml - "${args[@]}" <<'RUBY'
 workflow_file, verify_file, lock_file, *workflow_files = ARGV
 reflect_file = ".github/workflows/p0-reflect.yml"
+external_file = ".github/workflows/p0-external.yml"
 
 def emit(*values)
   abort "#{ARGV.fetch(0)}: expected string workflow fields" unless values.all? { |value| value.is_a?(String) }
@@ -352,6 +380,39 @@ if workflow_file == reflect_file
     abort "#{workflow_file}: pass the GitHub token exactly once as GITHUB_TOKEN in the reflect push step env"
   end
 end
+if workflow_file == external_file
+  jobs = workflow["jobs"]
+  abort "#{workflow_file}: define exactly one job" unless jobs.is_a?(Hash) && jobs.size == 1
+  name, job = jobs.first
+  unless job.is_a?(Hash) && job["permissions"] == {"id-token" => "write", "contents" => "read"}
+    abort "#{workflow_file}: set permissions for job #{name} to id-token: write and contents: read only"
+  end
+  if %w[if continue-on-error uses services container].any? { |key| job.key?(key) }
+    abort "#{workflow_file}: remove if, continue-on-error, uses, services, and container from job #{name}"
+  end
+  steps = job["steps"]
+  unless steps.is_a?(Array) && steps.all? { |step| step.is_a?(Hash) }
+    abort "#{workflow_file}: define the steps of job #{name} as a list of mappings"
+  end
+  reserve = steps.each_index.select { |index| steps[index]["id"] == "reserve" }
+  if reserve.size != 1 || steps[reserve.first].key?("if")
+    abort "#{workflow_file}: define exactly one unconditional step with id reserve in job #{name}"
+  end
+  guarded = ["steps.reserve.outputs.reserved == 'true'", "always() && steps.reserve.outputs.reserved == 'true'"]
+  steps.each.with_index(1) do |step, index|
+    abort "#{workflow_file}: remove continue-on-error from step #{index} of job #{name}" if step.key?("continue-on-error")
+    if index <= reserve.first + 1 && step.key?("if")
+      abort "#{workflow_file}: remove if from step #{index} of job #{name}"
+    end
+    if index > reserve.first + 1 && !guarded.include?(step["if"])
+      abort "#{workflow_file}: guard step #{index} of job #{name} with the reservation output only"
+    end
+  end
+  token = /\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\b)/i
+  if source.match?(token) || workflow.to_yaml.match?(token)
+    abort "#{workflow_file}: remove secrets and GitHub token references"
+  end
+end
 if workflow_file == verify_file
   # Look up the literal key because YAML 1.1 resolves unquoted 'on' as a boolean.
   events_node = mapping_value(root, "on")
@@ -449,7 +510,12 @@ action_version='^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+(/[^/@[:space:]]+)*@v[0-9]+\.[0-9]
 lockfile=.github/workflows/actions.lock
 verify_lockfile=.github/workflows/verify-lockfile.yml
 reflect_workflow=.github/workflows/p0-reflect.yml
+external_workflow=.github/workflows/p0-external.yml
+external_caller=poc/caller/factory-p0-external.yml
 forbidden='(^|[^[:alnum:]_.-])(docker|make|go[[:space:]]+(test|run|generate))([^[:alnum:]_.-]|$)'
+# The external-call job runs containers; its docker commands are pinned below instead.
+forbidden_external='(^|[^[:alnum:]_.-])(make|go[[:space:]]+(test|run|generate))([^[:alnum:]_.-]|$)'
+docker_command='(^|[^[:alnum:]_.-])docker[[:blank:]]+([^[:blank:];&|<>]+)([[:blank:]]+([^[:blank:];&|<>]+))?'
 build='(^|[^[:alnum:]_.-])go[[:space:]]+build([^[:alnum:]_.-]|$)'
 # Match literal -o arguments in run blocks, including quoted paths and -o=path.
 build_output=$'(^|[^[:alnum:]_.-])go[[:blank:]]+build[[:blank:]]+([^;&|[:cntrl:]]*[[:blank:]])?-o([[:blank:]]+|=)("[^"]+"|\'[^\']+\'|[^[:space:];&|]+)'
@@ -470,6 +536,20 @@ GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $credential"
 printf '::add-mask::%s\n' "$GIT_CONFIG_VALUE_0"
 BASH
 )
+# The untrusted client gets no runner environment, no writable mount, and only the internal network.
+external_client_run=$(cat <<'BASH'
+set -euo pipefail
+docker run --name p0-ext-client --network p0-ext-net \
+  --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+  --pids-limit 64 --memory 256m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+  --mount type=bind,source="$RUNNER_TEMP/bin/extclient",target=/opt/factory/extclient,readonly \
+  "$CHECK_IMAGE" /opt/factory/extclient -addr gateway:8443 \
+  -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -test-member "$TEST_MEMBER" \
+  -reserved-read "$RESERVED_READ" -reserved-write "$RESERVED_WRITE" \
+  > "$RUNNER_TEMP/external/client.json"
+BASH
+)
+external_connect='docker network connect --alias gateway p0-ext-net p0-ext-gateway'
 reflect_gate_guard=$(cat <<'BASH'
 if [[ -z "$GATE_ATTEMPT" || "$GATE_ATTEMPT" != "$RUN_ATTEMPT" ]]; then
   printf 'the reflect job must run in the same attempt as its gate: re-run all jobs\n' >&2
@@ -537,12 +617,50 @@ validate_session_invocations() {
   done <<< "$script"
 }
 
+# Allow only the docker commands of the external-call stage, and count those
+# that start or connect containers.
+validate_external_docker() {
+  local script=${1//$'\\\n'/} match subcommand action line creates=0
+  local script_joined=$script
+  while [[ $script =~ $docker_command ]]; do
+    match=${BASH_REMATCH[0]}
+    subcommand=${BASH_REMATCH[2]}
+    action=${BASH_REMATCH[4]}
+    case "$subcommand:$action" in
+      run:*) ((++external_runs)) ;;
+      create:*) ((++creates)) ;;
+      network:connect) ((++external_connects)) ;;
+      network:create|network:inspect|network:rm|pull:*|start:*|logs:*|stop:*|rm:*|inspect:*) ;;
+      *) fail "use only the pinned docker commands in job $name" ;;
+    esac
+    script=${script#*"$match"}
+  done
+  # Compare without line continuations: bash 3.2 drops them inside $(cat <<'BASH').
+  local pinned=${external_client_run//$'\\\n'/}
+  if [[ $script_joined =~ (^|[^[:alnum:]_.-])docker[[:blank:]]+run([^[:alnum:]_.-]|$) && ${script_joined%$'\n'} != "$pinned" ]]; then
+    fail "run the client container only with the pinned docker run command in job $name"
+  fi
+  if [[ $1 == *ACTIONS_ID_TOKEN_REQUEST* ]] && ((creates != 1)); then
+    fail "pass ACTIONS_ID_TOKEN_REQUEST_* only to the gateway container in job $name"
+  fi
+  if [[ $1 == *'docker network connect'* ]]; then
+    while IFS= read -r line; do
+      line=${line#"${line%%[![:blank:]]*}"}
+      if [[ $line == *'docker network connect'* && $line != "$external_connect" ]]; then
+        fail "connect only the gateway to the internal network in job $name"
+      fi
+    done <<< "$1"
+  fi
+  ((external_creates += creates)) || true
+}
+
 validate_workflow() {
   local record name= oidc empty contents_read actions recovery_permissions uses locked persist repository factory pinned_go
   local contents_write contents_write_only oidc_contents_read oidc_contents_write
-  local factory_ref ref_guard checked_ref step_number script run_line directory artifact_path ref_step
+  local factory_ref ref_guard checked_ref step_number script run_line directory artifact_path ref_step privileged_forbidden
   local downloads= outputs= commands output match
   local verify_job=0 verify_checkout=0 verify_runs=0
+  local external_runs=0 external_creates=0 external_connects=0
   while IFS= read -r -d '' record; do
     case $record in
       workflow)
@@ -581,6 +699,9 @@ validate_workflow() {
         elif [[ $contents_write == 1 ]]; then
           fail "grant contents: write only to the reflect workflow and its caller"
         fi
+        if [[ $file == "$external_workflow" || $file == "$external_caller" ]]; then
+          [[ $oidc_contents_read == 1 ]] || fail "set permissions for job $name to id-token: write and contents: read only"
+        fi
         step_number=0
         checked_ref=0
         if [[ $file == .github/workflows/p0-recover.yml || $file == poc/caller/factory-p0-recover.yml ]]; then
@@ -595,7 +716,7 @@ validate_workflow() {
         fi
         if [[ -n $uses && ! $uses =~ $pinned ]]; then
           # The caller templates are pinned when installed in the product repository.
-          if [[ $file != poc/caller/* || ! $uses =~ ^toshi0607/agent-factory/\.github/workflows/p0-(run|auth-check|check-only|recover|reflect)\.yml@FACTORY_SHA$ ]]; then
+          if [[ $file != poc/caller/* || ! $uses =~ ^toshi0607/agent-factory/\.github/workflows/p0-(run|auth-check|check-only|recover|reflect|external)\.yml@FACTORY_SHA$ ]]; then
             fail "pin the reusable workflow for job $name to a full commit SHA"
           fi
         fi
@@ -633,7 +754,7 @@ validate_workflow() {
             checked_ref=1
           elif [[ $script == "$factory_ref_guard"$'\n'* ]]; then
             case "$file:$name" in
-              .github/workflows/p0-run.yml:start|.github/workflows/p0-run.yml:collect|.github/workflows/p0-recover.yml:recover|"$reflect_workflow":reflect)
+              .github/workflows/p0-run.yml:start|.github/workflows/p0-run.yml:collect|.github/workflows/p0-recover.yml:recover|"$reflect_workflow":reflect|"$external_workflow":external)
                 checked_ref=1 ;;
             esac
           fi
@@ -689,9 +810,14 @@ validate_workflow() {
         if [[ $script == *'${{'* ]]; then
           fail "pass expressions into run steps of job $name through env"
         fi
+        if [[ $file == "$external_workflow" ]]; then
+          validate_external_docker "$script"
+        fi
         if [[ $oidc == 1 || $file == "$reflect_workflow" ]]; then
           script=${script//$'\\\n'/}
-          if [[ $script =~ $forbidden || $script =~ (^|[^[:alnum:]_.-])go[[:space:]]+-C ]]; then
+          privileged_forbidden=$forbidden
+          [[ $file != "$external_workflow" ]] || privileged_forbidden=$forbidden_external
+          if [[ $script =~ $privileged_forbidden || $script =~ (^|[^[:alnum:]_.-])go[[:space:]]+-C ]]; then
             fail "move product build and execution commands out of privileged job $name"
           fi
           if [[ $script =~ $build ]]; then
@@ -710,6 +836,11 @@ validate_workflow() {
     esac
   done
   validate_artifact_paths "$name" "$downloads" "$outputs"
+  if [[ $file == "$external_workflow" && -n $name ]]; then
+    [[ $external_runs == 1 ]] || fail "start exactly one container with docker run (the client) in job $name"
+    [[ $external_creates == 1 ]] || fail "create exactly one container with docker create (the gateway) in job $name"
+    [[ $external_connects == 1 ]] || fail "connect exactly one container to the internal network in job $name"
+  fi
   if [[ $file == "$verify_lockfile" ]]; then
     [[ $verify_job == 1 ]] || fail 'define exactly one job'
     [[ $verify_checkout == 1 ]] || fail "use a single actions/checkout step in job $name"

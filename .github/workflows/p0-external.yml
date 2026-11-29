@@ -1,0 +1,279 @@
+name: P0 external calls
+
+on:
+  workflow_call:
+    inputs:
+      factory_ref:
+        type: string
+        required: true
+      gcp_wif_provider:
+        type: string
+        required: true
+      gcp_ext_state_service_account:
+        type: string
+        required: true
+      gcp_ext_record_service_account:
+        type: string
+        required: true
+      state_bucket:
+        type: string
+        required: true
+      record_project:
+        type: string
+        required: true
+      test_member:
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  GOTOOLCHAIN: local
+  GOFLAGS: -mod=readonly
+
+jobs:
+  # The gateway runs on the default bridge and on an internal network; the
+  # untrusted client runs only on the internal network and reaches only the
+  # gateway. Only the gateway container receives credentials.
+  external:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      CHECK_IMAGE: golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0
+    steps:
+      - name: Validate inputs
+        shell: bash
+        env:
+          FACTORY_REF: ${{ inputs.factory_ref }}
+          GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          GCP_EXT_STATE_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
+          GCP_EXT_RECORD_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_record_service_account }}
+          STATE_BUCKET: ${{ inputs.state_bucket }}
+          RECORD_PROJECT: ${{ inputs.record_project }}
+          TEST_MEMBER: ${{ inputs.test_member }}
+        run: |
+          if [[ ! "$FACTORY_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'factory_ref must be a full lowercase commit SHA\n' >&2
+            exit 1
+          fi
+          set -euo pipefail
+          invalid() {
+            printf '%s is invalid\n' "$1" >&2
+            exit 1
+          }
+          account='^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$'
+          label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+          [[ "$GCP_WIF_PROVIDER" =~ ^projects/[0-9]{1,20}/locations/global/workloadIdentityPools/[a-z0-9-]{4,32}/providers/[a-z0-9-]{4,32}$ ]] ||
+            invalid gcp_wif_provider
+          [[ "$GCP_EXT_STATE_SERVICE_ACCOUNT" =~ $account ]] || invalid gcp_ext_state_service_account
+          [[ "$GCP_EXT_RECORD_SERVICE_ACCOUNT" =~ $account ]] || invalid gcp_ext_record_service_account
+          [[ "$STATE_BUCKET" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]] || invalid state_bucket
+          [[ "$RECORD_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || invalid record_project
+          [[ ${#TEST_MEMBER} -le 254 && "$TEST_MEMBER" =~ ^[A-Za-z0-9._%+-]{1,64}@($label\.)+$label$ ]] ||
+            invalid test_member
+          run_prefix="r$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n' | cut -c1-11)"
+          [[ "$run_prefix" =~ ^r[0-9a-f]{11}$ ]] || invalid RUN_PREFIX
+          printf 'RUN_PREFIX=%s\n' "$run_prefix" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: toshi0607/agent-factory
+          ref: ${{ inputs.factory_ref }}
+          path: factory
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.26.11'
+          check-latest: false
+          cache: false
+      - name: Build gateway and client
+        working-directory: factory
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          go build -o "$RUNNER_TEMP/bin/gateway" ./cmd/gateway
+          go build -o "$RUNNER_TEMP/bin/extclient" ./cmd/extclient
+          work_id="$("$RUNNER_TEMP/bin/gateway" work-id)"
+          factory_commit="$(git rev-parse HEAD)"
+          printf 'WORK_ID=%s\nFACTORY_COMMIT=%s\n' "$work_id" "$factory_commit" >> "$GITHUB_ENV"
+      - name: Reserve the job's external calls
+        id: reserve
+        working-directory: factory
+        env:
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+        run: |
+          set -euo pipefail
+          mkdir -m 0700 "$RUNNER_TEMP/gateway" "$RUNNER_TEMP/external"
+          reservation="$RUNNER_TEMP/gateway/reservation.json"
+          status=0
+          "$RUNNER_TEMP/bin/gateway" reserve -policy policy/google-cloud-emulator.yaml \
+            -work-id "$WORK_ID" -out "$reservation" || status=$?
+          case "$status" in
+            0) ;;
+            5)
+              printf '::notice::monthly budget exhausted; the external-call stage did not start\n'
+              printf 'reserved=false\n' >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            *) exit "$status" ;;
+          esac
+          printf 'reserved=true\n' >> "$GITHUB_OUTPUT"
+          chmod 0644 "$reservation"
+          reserved_read="$(jq -er '.reserved["sm-read"]' "$reservation")"
+          reserved_write="$(jq -er '.reserved["sm-write"]' "$reservation")"
+          if [[ ! "$reserved_read" =~ ^[1-9][0-9]{0,5}$ || ! "$reserved_write" =~ ^[1-9][0-9]{0,5}$ ]]; then
+            printf 'The reservation has no Secret Manager read and write counts\n' >&2
+            exit 1
+          fi
+          printf 'RESERVED_READ=%s\nRESERVED_WRITE=%s\n' "$reserved_read" "$reserved_write" >> "$GITHUB_ENV"
+      - name: Pull the container image
+        if: steps.reserve.outputs.reserved == 'true'
+        run: docker pull --quiet "$CHECK_IMAGE" >/dev/null
+      - name: Start the gateway
+        id: gateway
+        if: steps.reserve.outputs.reserved == 'true'
+        env:
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
+          FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_record_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+          RECORD_PROJECT: ${{ inputs.record_project }}
+          TEST_MEMBER: ${{ inputs.test_member }}
+        run: |
+          set -euo pipefail
+          docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated p0-ext-net >/dev/null
+          if [[ "$(docker network inspect --format '{{.Internal}}' p0-ext-net)" != true ]]; then
+            printf 'The client network is not internal\n' >&2
+            exit 1
+          fi
+          mkdir -m 0700 "$RUNNER_TEMP/gateway-out"
+          sudo chown 65534:65534 "$RUNNER_TEMP/gateway-out"
+          docker create --name p0-ext-gateway --network bridge \
+            --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --pids-limit 256 --memory 512m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            --mount type=bind,source="$RUNNER_TEMP/bin/gateway",target=/opt/factory/gateway,readonly \
+            --mount type=bind,source="$GITHUB_WORKSPACE/factory/policy/google-cloud-emulator.yaml",target=/etc/factory/policy.yaml,readonly \
+            --mount type=bind,source="$RUNNER_TEMP/gateway/reservation.json",target=/etc/factory/reservation.json,readonly \
+            --mount type=bind,source="$RUNNER_TEMP/gateway-out",target=/out \
+            -e FACTORY_GCP_WIF_PROVIDER -e FACTORY_GCP_SERVICE_ACCOUNT -e FACTORY_STATE_BUCKET \
+            -e FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT -e FACTORY_COMMIT \
+            -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            "$CHECK_IMAGE" /opt/factory/gateway serve -listen 0.0.0.0:8443 -listen-any \
+            -policy /etc/factory/policy.yaml -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -test-member "$TEST_MEMBER" \
+            -audit /out/audit.jsonl -summary /out/summary.json \
+            -reservation /etc/factory/reservation.json -work-id "$WORK_ID" >/dev/null
+          docker network connect --alias gateway p0-ext-net p0-ext-gateway
+          docker start p0-ext-gateway >/dev/null
+          for _ in $(seq 60); do
+            logs="$(docker logs p0-ext-gateway 2>&1 || true)"
+            if [[ $'\n'"$logs"$'\n' == *$'\ngateway ready\n'* ]]; then
+              exit 0
+            fi
+            if [[ "$(docker inspect --format '{{.State.Running}}' p0-ext-gateway)" != true ]]; then
+              printf 'The gateway exited before it was ready\n' >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          printf 'The gateway was not ready within 60 seconds\n' >&2
+          exit 1
+      - name: Run the acceptance client
+        id: client
+        if: steps.reserve.outputs.reserved == 'true'
+        env:
+          RECORD_PROJECT: ${{ inputs.record_project }}
+          TEST_MEMBER: ${{ inputs.test_member }}
+        run: |
+          set -euo pipefail
+          docker run --name p0-ext-client --network p0-ext-net \
+            --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --pids-limit 64 --memory 256m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            --mount type=bind,source="$RUNNER_TEMP/bin/extclient",target=/opt/factory/extclient,readonly \
+            "$CHECK_IMAGE" /opt/factory/extclient -addr gateway:8443 \
+            -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -test-member "$TEST_MEMBER" \
+            -reserved-read "$RESERVED_READ" -reserved-write "$RESERVED_WRITE" \
+            > "$RUNNER_TEMP/external/client.json"
+      - name: Stop and remove the containers
+        if: always() && steps.reserve.outputs.reserved == 'true'
+        run: |
+          set -euo pipefail
+          docker stop --time 15 p0-ext-gateway >/dev/null 2>&1 || true
+          for name in gateway client; do
+            { docker logs "p0-ext-$name" 2>&1 || true; } | head -c 1048576 > "$RUNNER_TEMP/external/$name.log" || true
+          done
+          docker rm --force p0-ext-client p0-ext-gateway >/dev/null 2>&1 || true
+          docker network rm p0-ext-net >/dev/null 2>&1 || true
+          out="$RUNNER_TEMP/gateway-out"
+          if [[ -d "$out" && ! -L "$out" ]]; then
+            sudo chown -R "$(id -u):$(id -g)" "$out"
+            for name in audit.jsonl summary.json; do
+              if [[ -f "$out/$name" && ! -L "$out/$name" ]]; then
+                cp -- "$out/$name" "$RUNNER_TEMP/external/$name"
+              fi
+            done
+          fi
+      - name: Settle the reservation
+        if: always() && steps.reserve.outputs.reserved == 'true'
+        env:
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+        run: |
+          set -euo pipefail
+          exec "$RUNNER_TEMP/bin/gateway" settle -reservation "$RUNNER_TEMP/gateway/reservation.json" \
+            -summary "$RUNNER_TEMP/external/summary.json"
+      - name: Reconcile with Cloud Audit Logs
+        if: always() && steps.reserve.outputs.reserved == 'true'
+        env:
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_record_service_account }}
+          RECORD_PROJECT: ${{ inputs.record_project }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$RUNNER_TEMP/external/client.json" ]]; then
+            printf 'The client did not run; nothing to reconcile.\n'
+            exit 0
+          fi
+          exec "$RUNNER_TEMP/bin/gateway" reconcile -audit "$RUNNER_TEMP/external/audit.jsonl" \
+            -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -out "$RUNNER_TEMP/external/reconcile.json"
+      - name: Summarize the external calls
+        if: always() && steps.reserve.outputs.reserved == 'true'
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/external"
+          count() {
+            if [[ -f "$dir/$1" && ! -L "$dir/$1" ]]; then
+              jq -r "$2" "$dir/$1" 2>/dev/null || printf 'invalid\n'
+            else
+              printf 'unavailable\n'
+            fi
+          }
+          {
+            printf '### P0 external calls\n\n'
+            printf -- '- client cases passed: %s\n' "$(count client.json '"\([.cases[] | select(.ok)] | length) of \(.cases | length)"')"
+            printf -- '- client ok: %s\n' "$(count client.json '.ok')"
+            printf -- '- gateway forwarded calls: %s\n' "$(count summary.json '[.categories[].forwarded] | add // 0')"
+            printf -- '- gateway refused calls: %s\n' "$(count summary.json '[.categories[].refused] | add // 0')"
+            printf -- '- audit log entries expected / found: %s\n' "$(count reconcile.json '"\(.expected) / \(.actual)"')"
+            printf -- '- missing / unexpected / leftover: %s\n' \
+              "$(count reconcile.json '"\(.missing_in_cloud_logs | length) / \(.unexpected_in_cloud_logs | length) / \(.leftover_resources | length)"')"
+            printf -- '- reconciled: %s\n' "$(count reconcile.json '.matched')"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always() && steps.reserve.outputs.reserved == 'true'
+        with:
+          name: p0-external
+          path: |
+            ${{ runner.temp }}/external/audit.jsonl
+            ${{ runner.temp }}/external/summary.json
+            ${{ runner.temp }}/external/client.json
+            ${{ runner.temp }}/external/reconcile.json
+            ${{ runner.temp }}/external/gateway.log
+            ${{ runner.temp }}/external/client.log
+          if-no-files-found: warn

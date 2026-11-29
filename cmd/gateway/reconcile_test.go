@@ -1,0 +1,402 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/toshi0607/agent-factory/internal/gcprest"
+)
+
+const (
+	recProject   = "recording-test"
+	recRun       = "rabc123def45"
+	recPrincipal = "recording@recording-project.iam.gserviceaccount.com"
+)
+
+var recStart = time.Date(2026, 11, 29, 3, 0, 0, 0, time.UTC)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type staticToken struct{}
+
+func (staticToken) Token(context.Context) (string, error) { return "test-token", nil }
+
+func secretName(id string) string { return "projects/" + recProject + "/secrets/" + recRun + "-" + id }
+
+// auditFixture mirrors the gateway records of an acceptance run.
+func auditFixture(t *testing.T) string {
+	t.Helper()
+	secret := secretName("a")
+	lines := []map[string]any{
+		{"decision": "refused", "service": secretManagerService, "method": "UpdateSecret", "rule_id": "method"},
+		{"decision": "intent", "service": secretManagerService, "method": "CreateSecret", "resources": []string{"projects/" + recProject, secret}},
+		{"decision": "forwarded", "service": secretManagerService, "method": "CreateSecret", "resources": []string{"projects/" + recProject, secret}, "upstream_code": "OK"},
+		{"decision": "forwarded", "service": secretManagerService, "method": "AddSecretVersion", "resources": []string{secret}, "upstream_code": "OK"},
+		{"decision": "forwarded", "service": secretManagerService, "method": "AccessSecretVersion", "resources": []string{secret + "/versions/1"}, "upstream_code": "OK"},
+		{"decision": "forwarded", "service": secretManagerService, "method": "GetSecret", "resources": []string{secret}, "upstream_code": "OK"},
+		{"decision": "forwarded", "service": secretManagerService, "method": "GetSecret", "resources": []string{secretName("missing")}, "upstream_code": "NOT_FOUND"},
+		{"decision": "forwarded", "service": secretManagerService, "method": "ListSecrets", "resources": []string{"projects/" + recProject}, "upstream_code": "OK"},
+		{"decision": "forwarded", "service": secretManagerService, "method": "DeleteSecret", "resources": []string{secret}, "upstream_code": "OK"},
+		{"decision": "forwarded", "service": secretManagerService, "method": "GetSecret", "resources": []string{secretName("missing")}, "upstream_code": "NOT_FOUND"},
+		{"decision": "refused", "service": secretManagerService, "method": "GetSecret", "resources": []string{secretName("missing")}, "rule_id": "job-budget:sm-read"},
+	}
+	var b strings.Builder
+	for i, line := range lines {
+		line["seq"] = i + 1
+		line["time"] = recStart.Add(time.Duration(i) * time.Second)
+		if line["resources"] == nil {
+			line["resources"] = []string{}
+		}
+		data, err := json.Marshal(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(append(data, '\n'))
+	}
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func entry(id, method, resource string, code int) map[string]any {
+	payload := map[string]any{
+		"methodName":   "google.cloud.secretmanager.v1.SecretManagerService." + method,
+		"resourceName": resource,
+	}
+	if code != 0 {
+		payload["status"] = map[string]any{"code": code, "message": "secret recording-test was not found"}
+	}
+	return map[string]any{"logName": "projects/recording-test/logs/cloudaudit.googleapis.com%2Fdata_access", "insertId": id, "protoPayload": payload}
+}
+
+// matchingEntries is what Cloud Audit Logs records for auditFixture.
+func matchingEntries() []map[string]any {
+	secret := secretName("a")
+	return []map[string]any{
+		entry("1", "CreateSecret", secret, 0),
+		entry("2", "AddSecretVersion", secret+"/versions/1", 0),
+		entry("3", "AccessSecretVersion", secret+"/versions/1", 0),
+		entry("4", "GetSecret", secret, 0),
+		entry("5", "GetSecret", secretName("missing"), 5),
+		entry("6", "ListSecrets", "", 0),
+		entry("7", "DeleteSecret", secret, 0),
+		entry("8", "GetSecret", secretName("missing"), 5),
+	}
+}
+
+type fakeGoogle struct {
+	t        *testing.T
+	mu       sync.Mutex
+	logCalls int
+	// logPages returns the pages for one entries.list poll (1-based).
+	logPages    func(poll int) [][]map[string]any
+	secretPages [][]string
+	logBody     func(poll int) string // overrides logPages when set
+	filters     []string
+	tokens      []string
+}
+
+func (f *fakeGoogle) roundTrip(r *http.Request) (*http.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer test-token" {
+		f.t.Errorf("missing bearer token on %s", r.URL.Host)
+	}
+	respond := func(code int, body string) (*http.Response, error) {
+		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	}
+	switch {
+	case r.Method == http.MethodPost && r.URL.String() == "https://logging.googleapis.com/v2/entries:list":
+		var req struct {
+			ResourceNames []string `json:"resourceNames"`
+			Filter        string   `json:"filter"`
+			PageToken     string   `json:"pageToken"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			f.t.Fatal(err)
+		}
+		if len(req.ResourceNames) != 1 || req.ResourceNames[0] != "projects/"+recProject {
+			f.t.Errorf("resourceNames = %v", req.ResourceNames)
+		}
+		page := 0
+		if req.PageToken != "" {
+			fmt.Sscanf(req.PageToken, "page-%d", &page)
+		} else {
+			f.logCalls++
+			f.filters = append(f.filters, req.Filter)
+		}
+		if f.logBody != nil {
+			return respond(200, f.logBody(f.logCalls))
+		}
+		pages := f.logPages(f.logCalls)
+		body := map[string]any{"entries": []map[string]any{}}
+		if page < len(pages) {
+			body["entries"] = pages[page]
+		}
+		if page+1 < len(pages) {
+			body["nextPageToken"] = fmt.Sprintf("page-%d", page+1)
+		}
+		data, _ := json.Marshal(body)
+		return respond(200, string(data))
+	case r.Method == http.MethodGet && r.URL.Host == "secretmanager.googleapis.com" &&
+		r.URL.Path == "/v1/projects/"+recProject+"/secrets":
+		if got := r.URL.Query().Get("filter"); got != "name:"+recRun {
+			f.t.Errorf("secret filter = %q", got)
+		}
+		page := 0
+		fmt.Sscanf(r.URL.Query().Get("pageToken"), "s-%d", &page)
+		body := map[string]any{}
+		if page < len(f.secretPages) {
+			var secrets []map[string]string
+			for _, name := range f.secretPages[page] {
+				secrets = append(secrets, map[string]string{"name": name})
+			}
+			body["secrets"] = secrets
+		}
+		if page+1 < len(f.secretPages) {
+			body["nextPageToken"] = fmt.Sprintf("s-%d", page+1)
+		}
+		data, _ := json.Marshal(body)
+		return respond(200, string(data))
+	}
+	f.t.Errorf("unexpected request %s %s", r.Method, r.URL)
+	return respond(404, `{}`)
+}
+
+type reconcileRun struct {
+	code   int
+	err    error
+	result reconcileResult
+	sleeps int
+}
+
+func runReconcile(t *testing.T, google *fakeGoogle, extra ...string) reconcileRun {
+	t.Helper()
+	if google.logPages == nil {
+		google.logPages = func(int) [][]map[string]any { return [][]map[string]any{matchingEntries()} }
+	}
+	clock := recStart.Add(time.Hour)
+	var run reconcileRun
+	c := commands{
+		stdout: io.Discard, stderr: io.Discard,
+		now: func() time.Time { return clock },
+		sleep: func(_ context.Context, d time.Duration) error {
+			run.sleeps++
+			clock = clock.Add(d)
+			return nil
+		},
+		openRecord: func() (recordAPI, string, error) {
+			return gcprest.New(&http.Client{Transport: roundTripFunc(google.roundTrip)}, staticToken{}), recPrincipal, nil
+		},
+	}
+	out := filepath.Join(t.TempDir(), "reconcile.json")
+	args := append([]string{"-audit", auditFixture(t), "-project", recProject, "-run", recRun, "-out", out, "-wait", "60s"}, extra...)
+	run.code, run.err = c.reconcile(context.Background(), args)
+	if data, err := os.ReadFile(out); err == nil {
+		if err := json.Unmarshal(data, &run.result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return run
+}
+
+func TestReconcileExactMatch(t *testing.T) {
+	google := &fakeGoogle{t: t, secretPages: [][]string{{"projects/123456789012/secrets/other-secret"}}}
+	run := runReconcile(t, google)
+	if run.code != 0 || run.err != nil {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+	r := run.result
+	if !r.Matched || r.Expected != 8 || r.Actual != 8 || r.Polls != 1 || len(r.LeftoverResources) != 0 || run.sleeps != 0 {
+		t.Fatalf("result = %+v", r)
+	}
+	want := `protoPayload.serviceName="secretmanager.googleapis.com" AND protoPayload.authenticationInfo.principalEmail="` +
+		recPrincipal + `" AND timestamp>="2026-11-29T02:59:00Z"`
+	if len(google.filters) != 1 || google.filters[0] != want {
+		t.Fatalf("filters = %q", google.filters)
+	}
+}
+
+func TestReconcileWaitsForLateEntries(t *testing.T) {
+	google := &fakeGoogle{t: t, logPages: func(poll int) [][]map[string]any {
+		entries := matchingEntries()
+		if poll < 3 {
+			entries = entries[:len(entries)-1]
+		}
+		return [][]map[string]any{entries}
+	}}
+	run := runReconcile(t, google)
+	if run.code != 0 || !run.result.Matched || run.result.Polls != 3 || run.sleeps != 2 {
+		t.Fatalf("exit %d, err %v, sleeps %d, result %+v", run.code, run.err, run.sleeps, run.result)
+	}
+}
+
+func TestReconcileTimesOutOnMissingEntry(t *testing.T) {
+	google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any {
+		entries := matchingEntries()
+		return [][]map[string]any{entries[:len(entries)-1]}
+	}}
+	run := runReconcile(t, google)
+	missing := []callCount{{callKey{"GetSecret", secretName("missing"), "NOT_FOUND"}, 1}}
+	if run.code != 1 || run.result.Matched || run.result.Polls != 7 || fmt.Sprint(run.result.MissingInCloudLogs) != fmt.Sprint(missing) {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}
+
+func TestReconcileUnexpectedEntry(t *testing.T) {
+	google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any {
+		return [][]map[string]any{append(matchingEntries(), entry("9", "GetSecret", secretName("a"), 0))}
+	}}
+	run := runReconcile(t, google, "-wait", "0s")
+	want := []callCount{{callKey{"GetSecret", secretName("a"), "OK"}, 1}}
+	if run.code != 1 || run.result.Matched || fmt.Sprint(run.result.UnexpectedInCloudLogs) != fmt.Sprint(want) ||
+		len(run.result.MissingInCloudLogs) != 0 {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}
+
+func TestReconcileLeftoverSecret(t *testing.T) {
+	leftover := "projects/123456789012/secrets/" + recRun + "-b"
+	google := &fakeGoogle{t: t, secretPages: [][]string{{"projects/123456789012/secrets/x" + recRun + "-b", leftover}}}
+	run := runReconcile(t, google)
+	if run.code != 1 || !run.result.Matched || fmt.Sprint(run.result.LeftoverResources) != fmt.Sprint([]string{leftover}) {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}
+
+func TestReconcilePaging(t *testing.T) {
+	leftover := "projects/123456789012/secrets/" + recRun + "-c"
+	google := &fakeGoogle{t: t,
+		logPages: func(int) [][]map[string]any {
+			entries := matchingEntries()
+			// A page without entries but with a token must not end the listing.
+			return [][]map[string]any{entries[:3], {}, entries[3:]}
+		},
+		secretPages: [][]string{{"projects/123456789012/secrets/other"}, {leftover}},
+	}
+	run := runReconcile(t, google)
+	if run.code != 1 || !run.result.Matched || run.result.Actual != 8 || fmt.Sprint(run.result.LeftoverResources) != fmt.Sprint([]string{leftover}) {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}
+
+func TestReconcileStatusCodeMapping(t *testing.T) {
+	google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any {
+		entries := matchingEntries()
+		// Logged without a status, the NOT_FOUND read counts as OK.
+		entries[len(entries)-1] = entry("8", "GetSecret", secretName("missing"), 0)
+		return [][]map[string]any{entries}
+	}}
+	run := runReconcile(t, google, "-wait", "0s")
+	missing := []callCount{{callKey{"GetSecret", secretName("missing"), "NOT_FOUND"}, 1}}
+	unexpected := []callCount{{callKey{"GetSecret", secretName("missing"), "OK"}, 1}}
+	if run.code != 1 || fmt.Sprint(run.result.MissingInCloudLogs) != fmt.Sprint(missing) ||
+		fmt.Sprint(run.result.UnexpectedInCloudLogs) != fmt.Sprint(unexpected) {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}
+
+func TestReconcileProjectNumber(t *testing.T) {
+	numbered := func() [][]map[string]any {
+		entries := matchingEntries()
+		entries[0] = entry("1", "CreateSecret", "projects/123456789012/secrets/"+recRun+"-a", 0)
+		return [][]map[string]any{entries}
+	}
+	google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any { return numbered() }}
+	if run := runReconcile(t, google, "-wait", "0s"); run.code != 1 {
+		t.Fatalf("project number matched without -project-number: exit %d, err %v", run.code, run.err)
+	}
+	google = &fakeGoogle{t: t, logPages: func(int) [][]map[string]any { return numbered() }}
+	if run := runReconcile(t, google, "-project-number", "123456789012"); run.code != 0 {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}
+
+func TestReconcileDeduplicatesInsertID(t *testing.T) {
+	google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any {
+		entries := matchingEntries()
+		return [][]map[string]any{entries, entries[:1]}
+	}}
+	if run := runReconcile(t, google); run.code != 0 {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}
+
+func TestReconcileMalformedResponses(t *testing.T) {
+	for name, body := range map[string]string{
+		"not JSON":       `{"entries": [`,
+		"string status":  `{"entries": [{"protoPayload": {"methodName": "x.GetSecret", "status": {"code": "5"}}}]}`,
+		"entries object": `{"entries": {}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			google := &fakeGoogle{t: t, logBody: func(int) string { return body }}
+			run := runReconcile(t, google)
+			if run.code != 2 || run.err == nil {
+				t.Fatalf("exit %d, err %v", run.code, run.err)
+			}
+		})
+	}
+	t.Run("HTTP error", func(t *testing.T) {
+		c := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			body := `{"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "principal ` + recPrincipal + ` denied"}}`
+			return &http.Response{StatusCode: 403, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+		})}
+		_, err := gcprest.New(c, staticToken{}).ListLogEntries(context.Background(), recProject, "")
+		if err == nil || strings.Contains(err.Error(), recPrincipal) || !strings.Contains(err.Error(), "PERMISSION_DENIED") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+func TestReconcileRejectsUnmappedMethodAndBadFlags(t *testing.T) {
+	dir := t.TempDir()
+	audit := filepath.Join(dir, "audit.jsonl")
+	line := `{"seq":1,"time":"2026-11-29T03:00:00Z","service":"` + secretManagerService +
+		`","method":"DisableSecretVersion","resources":["x"],"decision":"forwarded","upstream_code":"OK"}` + "\n"
+	if err := os.WriteFile(audit, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := commands{now: time.Now, openRecord: func() (recordAPI, string, error) {
+		t.Fatal("opened the recording project")
+		return nil, "", nil
+	}}
+	for _, args := range [][]string{
+		{"-audit", audit, "-project", recProject, "-run", recRun, "-out", filepath.Join(dir, "a.json")},
+		{"-audit", audit, "-project", "Bad", "-run", recRun, "-out", filepath.Join(dir, "b.json")},
+		{"-audit", audit, "-project", recProject, "-run", "short", "-out", filepath.Join(dir, "c.json")},
+		{"-audit", audit, "-project", recProject, "-run", recRun, "-out", audit},
+		{"-audit", audit, "-project", recProject, "-run", recRun, "-project-number", "p1", "-out", filepath.Join(dir, "d.json")},
+	} {
+		if code, err := c.reconcile(context.Background(), args); code != 2 || err == nil {
+			t.Fatalf("%v: exit %d, err %v", args, code, err)
+		}
+	}
+}
+
+func TestWorkID(t *testing.T) {
+	var out strings.Builder
+	c := commands{stdout: &out, now: func() time.Time { return recStart }}
+	if code, err := c.workID(nil); code != 0 || err != nil {
+		t.Fatalf("exit %d, err %v", code, err)
+	}
+	id := strings.TrimSpace(out.String())
+	if !strings.HasPrefix(id, "p0-20261129T030000Z-") || len(id) != len("p0-20261129T030000Z-")+8 {
+		t.Fatalf("work id = %q", id)
+	}
+	if code, _ := c.workID([]string{"x"}); code != 2 {
+		t.Fatalf("extra argument accepted")
+	}
+}
