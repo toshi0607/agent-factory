@@ -1,6 +1,7 @@
 package claude_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -89,5 +90,19 @@ func TestReconcileClaudeRejectsIncompleteResponses(t *testing.T) {
 				t.Fatal("accepted incomplete input")
 			}
 		})
+	}
+}
+
+func TestListedSessionReadsResponseModelObject(t *testing.T) {
+	var session claude.ListedSession
+	body := `{"id":"sesn_1","created_at":"2026-11-29T00:00:00Z","environment_id":"env_1","agent":{"model":{"id":"claude-haiku-5-5","effort":{"type":"low"}},"system":"s","tools":[{"type":"agent_toolset_20260401","default_config":{"enabled":false,"permission_policy":{"type":"always_allow"}},"configs":[{"type":"bash","name":"bash","enabled":true,"permission_policy":{"type":"always_allow"}}]}],"mcp_servers":[{"type":"url","name":"x","url":"https://example.com"}],"skills":[]}}`
+	if err := json.Unmarshal([]byte(body), &session); err != nil {
+		t.Fatal(err)
+	}
+	if session.Agent.Model != "claude-haiku-5-5" || session.Agent.System == nil || len(session.Agent.Tools) != 1 || session.ExtraDefinitions != 1 {
+		t.Fatalf("session = %+v", session)
+	}
+	if err := json.Unmarshal([]byte(`{"id":"sesn_2","created_at":"2026-11-29T00:00:00Z","agent":{"model":"plain"}}`), &session); err != nil || session.Agent.Model != "plain" {
+		t.Fatalf("session = %+v, error = %v", session, err)
 	}
 }

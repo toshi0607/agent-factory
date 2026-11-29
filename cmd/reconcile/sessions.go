@@ -110,6 +110,9 @@ func (r *report) checkSessionDefinition(ctx context.Context, api sessionsAPI, p 
 	agent := claude.ManagedAgent(role.Model, string(prompt))
 	network := claude.ManagedEnvironment(p.ManagedAllowedHosts(role)).Networking
 	agentMismatch := r.compareAgent(agent, session.Agent)
+	if session.ExtraDefinitions > 0 {
+		agentMismatch = true
+	}
 	networkMismatch, err := r.checkEnvironment(ctx, api, network, session.EnvironmentID)
 	if agentMismatch || networkMismatch {
 		r.add("session-definition-mismatch", session.ID)
@@ -178,12 +181,28 @@ func (r *report) compareAgent(expected, actual claude.AgentDefinition) bool {
 	return mismatch
 }
 
+// sameToolConfigs reports whether every expected tool has the expected
+// setting and no other tool is enabled. A response may list tools that the
+// request did not name; those must be disabled.
 func sameToolConfigs(want, got []claude.ToolConfig) bool {
-	compare := func(a, b claude.ToolConfig) int { return cmp.Compare(a.Name, b.Name) }
-	want, got = slices.Clone(want), slices.Clone(got)
-	slices.SortFunc(want, compare)
-	slices.SortFunc(got, compare)
-	return slices.Equal(want, got)
+	expected := make(map[string]bool, len(want))
+	for _, config := range want {
+		expected[config.Name] = config.Enabled
+	}
+	seen := make(map[string]bool, len(got))
+	for _, config := range got {
+		enabled, ok := expected[config.Name]
+		if seen[config.Name] || (ok && enabled != config.Enabled) || (!ok && config.Enabled) {
+			return false
+		}
+		seen[config.Name] = true
+	}
+	for name := range expected {
+		if !seen[name] {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *report) compareNetwork(expected, actual claude.Networking) bool {

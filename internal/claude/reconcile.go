@@ -14,6 +14,9 @@ type ListedSession struct {
 	CreatedAt     time.Time       `json:"created_at"`
 	EnvironmentID string          `json:"environment_id"`
 	Agent         AgentDefinition `json:"agent"`
+	// ExtraDefinitions counts MCP servers and skills in the agent snapshot.
+	// The factory creates agents with none.
+	ExtraDefinitions int `json:"-"`
 }
 
 // UnmarshalJSON keeps a session whose agent snapshot has an unexpected shape:
@@ -31,9 +34,24 @@ func (s *ListedSession) UnmarshalJSON(data []byte) error {
 	}
 	*s = ListedSession{ID: raw.ID, CreatedAt: raw.CreatedAt, EnvironmentID: raw.EnvironmentID}
 	if len(raw.Agent) > 0 {
-		var agent AgentDefinition
-		if json.Unmarshal(raw.Agent, &agent) == nil {
-			s.Agent = agent
+		// Responses carry the model as an object ({"id": ...}); requests send
+		// a string. Both forms are read.
+		var snapshot struct {
+			Model      json.RawMessage   `json:"model"`
+			System     *string           `json:"system"`
+			Tools      []Toolset         `json:"tools"`
+			MCPServers []json.RawMessage `json:"mcp_servers"`
+			Skills     []json.RawMessage `json:"skills"`
+		}
+		if json.Unmarshal(raw.Agent, &snapshot) == nil {
+			s.Agent = AgentDefinition{System: snapshot.System, Tools: snapshot.Tools}
+			var model struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(snapshot.Model, &s.Agent.Model) != nil && json.Unmarshal(snapshot.Model, &model) == nil {
+				s.Agent.Model = model.ID
+			}
+			s.ExtraDefinitions = len(snapshot.MCPServers) + len(snapshot.Skills)
 		}
 	}
 	return nil
