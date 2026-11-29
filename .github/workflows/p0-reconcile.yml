@@ -100,12 +100,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           since="$(date -u -d '14 days ago' '+%Y-%m-%dT%H:%M:%SZ')"
+          printf 'since=%s\n' "$since" >> "$GITHUB_OUTPUT"
           gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?created=>=${since}&per_page=100" |
             jq -s '
               if length == 0 or any(.[]; (.workflow_runs | type) != "array")
-                or (map(.workflow_runs | length) | add) != .[0].total_count
               then error("incomplete workflow run listing")
-              else [.[].workflow_runs[] | {id, run_attempt, path, event, status, conclusion, created_at}]
+              else [.[].workflow_runs[] | {id, run_attempt, path, event, head_branch, status, conclusion, created_at}]
               end' > "$RUNNER_TEMP/runs.json"
       - name: Reconcile factory records
         id: reconcile
@@ -122,20 +122,21 @@ jobs:
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
           MONITORING_PROJECT: ${{ inputs.monitoring_project }}
           CHECK_SESSIONS: ${{ inputs.check_sessions }}
+          RUNS_FROM: ${{ steps.workflow-runs.outputs.since }}
         run: |
           sessions=skip
           if [[ "$CHECK_SESSIONS" == true ]]; then
             sessions=check
           fi
           exec "$RUNNER_TEMP/bin/reconcile" run -policy policy/google-cloud-emulator.yaml \
-            -product ../product -ref "$PRODUCT_REF" -runs "$RUNNER_TEMP/runs.json" \
+            -product ../product -ref "$PRODUCT_REF" -runs "$RUNNER_TEMP/runs.json" -runs-from "$RUNS_FROM" \
             -factory . -sessions "$sessions" -monitoring-project "$MONITORING_PROJECT" \
             -out "$RUNNER_TEMP/reconcile"
       - name: Upload reconciliation result
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: p0-reconcile
+          name: ${{ github.run_attempt == '1' && 'p0-reconcile' || format('{0}-{1}', 'p0-reconcile', github.run_attempt) }}
           path: ${{ runner.temp }}/reconcile
 
   notify:

@@ -138,7 +138,7 @@ func TestReconcileHeartbeatReplacesOnlyItsOwnObject(t *testing.T) {
 	s := f.store(t)
 	f.objects[auditName] = fakeObject{data: []byte("audit"), generation: 70}
 	f.objects[stopObject] = fakeObject{data: []byte("stop"), generation: 71}
-	for _, status := range []string{"match", "mismatch"} {
+	for _, status := range []string{"match", "mismatch", "partial"} {
 		if err := s.PutReconcileHeartbeat(t.Context(), f.now, status, "100"); err != nil {
 			t.Fatal(err)
 		}

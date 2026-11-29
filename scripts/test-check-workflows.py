@@ -308,13 +308,15 @@ def check_reconcile_steps(temp):
         return
 
     listing = next(step["run"] for step in jobs["reconcile"]["steps"] if step.get("id") == "workflow-runs")
-    env = dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_REPOSITORY="example/repo")
+    env = dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_REPOSITORY="example/repo", GITHUB_OUTPUT=str(temp / "listing-outputs"))
     stub = r'''
 gh() {
   [[ "$*" == 'api --paginate repos/example/repo/actions/runs?created=>='*'&per_page=100' ]] || return 2
-  printf '%s\n' '{"total_count":2,"workflow_runs":[{"id":1,"run_attempt":1,"path":".github/workflows/factory-p0.yml","event":"schedule","status":"completed","conclusion":"failure","created_at":"2026-12-01T00:00:00Z","body":"hidden"}]}'
+  printf '%s\n' '{"total_count":3,"workflow_runs":[{"id":1,"run_attempt":1,"path":".github/workflows/factory-p0.yml","event":"schedule","head_branch":"main","status":"completed","conclusion":"failure","created_at":"2026-12-01T00:00:00Z","body":"hidden"}]}'
   if [[ "$LIST_COMPLETE" == true ]]; then
-    printf '%s\n' '{"total_count":2,"workflow_runs":[{"id":2,"run_attempt":2,"path":".github/workflows/factory-p0.yml","event":"push","status":"completed","conclusion":null,"created_at":"2026-12-01T01:00:00Z","body":"hidden"}]}'
+    printf '%s\n' '{"total_count":3,"workflow_runs":[{"id":2,"run_attempt":2,"path":".github/workflows/factory-p0.yml","event":"push","head_branch":null,"status":"completed","conclusion":null,"created_at":"2026-12-01T01:00:00Z","body":"hidden"}]}'
+  else
+    printf '%s\n' '{"total_count":3,"workflow_runs":null}'
   fi
 }
 '''
@@ -326,6 +328,8 @@ gh() {
             runs = json.loads((temp / "runs.json").read_text())
             assert [run["id"] for run in runs] == [1, 2]
             assert runs[1]["conclusion"] is None and "body" not in runs[1]
+            assert runs[0]["head_branch"] == "main" and runs[1]["head_branch"] is None
+            assert (temp / "listing-outputs").read_text().startswith("since=")
     print("reconciliation run blocks: passed (stubbed GitHub listing)")
 
 

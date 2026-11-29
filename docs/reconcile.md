@@ -8,22 +8,40 @@ first run. Set the state and Claude repository variables used by the caller.
 
 The workflow runs every six hours and can also be started manually.
 Scheduled runs skip Claude. Manual runs check it by default.
-The workflow provides 14 days of GitHub run metadata to the CLI.
-The CLI reads audit objects from the current and previous UTC months.
+The workflow provides 14 days of GitHub run metadata and the listing start
+time (`-runs-from`) to the CLI. When `runs_since` is earlier than the
+listing start, the run check is `partial`. The CLI reads audit objects from
+the current and previous UTC months.
 
 - Commits after the anchor are checked on main's first-parent history.
   Factory trailers must match a verified reflection record. Other commits
   must stay outside the configured paths. Pushed reflection records must
-  point to commits reachable from main.
+  point to commits reachable from main. A trailer commit whose committer
+  time is before the previous UTC month is counted in
+  `commits_outside_window` and makes the commit check `partial`.
+- A missing record or commit younger than 15 minutes (committer time, or
+  the time on the record's audit line) is listed under `deferred` and does
+  not set the stop flag. Older ones are findings.
+- Runs and failures consider only `workflow_dispatch` and `schedule` runs
+  on the product default branch (`-branch`, default `main`).
 - Each completed, configured run since the policy cutoff needs a verified
-  audit for its attempt and stage. The audit can be in the run's creation
-  month or the following month. Runs outside the available audit window
-  without a matching audit leave this check `not_checked`.
+  audit for its stage and any attempt up to its own. The audit can be in
+  the run's creation month or the following month. Runs outside the
+  available audit window without a matching audit leave this check
+  `not_checked`. Unrecorded reconciliation runs are counted in
+  `reconcile_runs_without_audit`, and unrecorded `cancelled`, `skipped` or
+  `startup_failure` runs in `runs_unrecorded_not_run`. Neither is a finding.
+- A log whose run is listed under a workflow that does not own its stage
+  is the finding `audit-from-wrong-workflow`. A workflow owns its mapped
+  stage, and the `work` workflow also owns `reflect`. Session start events
+  count only from `work` logs and reflection records only from `reflect`
+  logs. Logs of runs outside the listing are accepted.
 - The newest completed factory runs, excluding reconciliation, are checked
   for consecutive failures.
 - The Claude check uses seven days of unarchived sessions. A verified start
   event or the in-progress record accounts for a session. The grace period
-  covers sessions created while the record still has no session ID.
+  covers sessions created while the record still has no session ID. The
+  in-progress record is read again once before a session is reported.
 
 For the in-progress Claude session, the CLI checks age and compares its
 model, system prompt, tools, networking mode, and allowed hosts against
@@ -33,21 +51,25 @@ identify the original factory revision, so the supplied revision is used.
 The comparison excludes assigned agent and environment IDs,
 session resources (file IDs and mounts), and the initial user message.
 
-`result.json` contains the findings, check states, counts, and stop status.
-Exit 0 means no findings, exit 1 means a mismatch, and exit 2 means an
-operational error. Use the exit code and check states with the report.
-A mismatch sets the stop flag. A prior stop flag is kept. An existing open
-stop issue receives a comment only when this run sets the flag.
+`result.json` contains the findings, deferred items, check states, counts,
+`complete` (every check `checked`), and stop status. Exit 0 means no
+findings, exit 1 means a mismatch, and exit 2 means an operational error,
+with `status` set to `error`. Use the exit code and check states with the
+report. A mismatch sets the stop flag. A prior stop flag is kept, and the
+`stop_set_by` output names the stage that set it. An existing open stop
+issue receives a comment only when this run sets the flag.
 
 Each run writes its own audit. A repeat upload of the same bytes must be
-denied. An allowed overwrite is an operational error. After checks finish
-without operational errors, the CLI updates `reconcile/last-run.json`
-and writes the configured Cloud Monitoring point for match or mismatch.
+denied. An allowed overwrite is an operational error and sets the stop
+flag. After checks finish without operational errors, the CLI updates
+`reconcile/last-run.json` and writes the configured Cloud Monitoring point
+with status `match`, `mismatch`, or `partial` (no findings, but a check is
+`partial` or `not_checked`, as on scheduled runs that skip Claude).
 
 A human can acknowledge an unrecorded change or a run of failures by
 advancing the anchor or run cutoff in policy and deleting the stop flag.
-Keep the anchor within the period covered by audit retention when factory
-commits need their reflection records.
+The human moves `anchor_commit` forward at least once a month so that
+factory commits after it stay within the loaded audit months.
 
 Regenerate the action lockfile before running GitHub's lockfile check.
 The offline checker uses the already locked action versions for this workflow.

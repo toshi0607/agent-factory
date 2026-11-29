@@ -34,6 +34,7 @@ type fakeStore struct {
 	audits       map[string][]byte
 	months       []string
 	current      *factorystate.InProgress
+	reread       *factorystate.InProgress
 	currentReads int
 	flag         *factorystate.StopFlag
 	stopCalls    int
@@ -68,6 +69,9 @@ func (s *fakeStore) ReadAudit(_ context.Context, obj factorystate.AuditObject) (
 
 func (s *fakeStore) Current(context.Context) (*factorystate.InProgress, int64, error) {
 	s.currentReads++
+	if s.currentReads > 1 && s.reread != nil {
+		return s.reread, 1, nil
+	}
 	return s.current, 1, nil
 }
 
@@ -134,20 +138,29 @@ func (c *fakeClaude) GetEnvironment(_ context.Context, id string) (claude.Enviro
 }
 
 type fixture struct {
-	t      *testing.T
-	cmd    command
-	store  *fakeStore
-	claude *fakeClaude
-	repo   repository
-	anchor string
-	dir    string
-	mon    []string
-	policy policy.Policy
+	t        *testing.T
+	cmd      command
+	store    *fakeStore
+	claude   *fakeClaude
+	repo     repository
+	anchor   string
+	dir      string
+	mon      []string
+	policy   policy.Policy
+	auditAt  time.Time
+	runsFrom string
+}
+
+func (f *fixture) commitAt(at time.Time) {
+	stamp := at.UTC().Format(time.RFC3339)
+	f.t.Setenv("GIT_COMMITTER_DATE", stamp)
+	f.t.Setenv("GIT_AUTHOR_DATE", stamp)
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	f := &fixture{t: t, dir: t.TempDir(), repo: repository(t.TempDir())}
+	f := &fixture{t: t, dir: t.TempDir(), repo: repository(t.TempDir()), auditAt: testNow.Add(-time.Hour), runsFrom: "2026-11-18T00:00:00Z"}
+	f.commitAt(testNow.Add(-time.Hour))
 	f.git("init", "-b", "main")
 	f.anchor = f.commit("README.md", "baseline")
 	source := read(t, "../../policy/google-cloud-emulator.yaml")
@@ -203,7 +216,7 @@ func (f *fixture) audit(month, id, attempt, stage, event string, data map[string
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	b, err := auditlog.New(stage, id, attempt, "", testNow)
+	b, err := auditlog.New(stage, id, attempt, "", f.auditAt)
 	if err != nil || b.Append(event, data) != nil {
 		f.t.Fatal("could not build audit fixture")
 	}
@@ -218,7 +231,7 @@ func (f *fixture) audit(month, id, attempt, stage, event string, data map[string
 func (f *fixture) run(sessions string) (report, bool, error) {
 	f.t.Helper()
 	mismatch, err := f.cmd.run(f.t.Context(), []string{"run", "-policy", filepath.Join(f.dir, "policy.yaml"),
-		"-product", string(f.repo), "-ref", mainTarget, "-runs", filepath.Join(f.dir, "runs.json"),
+		"-product", string(f.repo), "-ref", mainTarget, "-runs", filepath.Join(f.dir, "runs.json"), "-runs-from", f.runsFrom,
 		"-factory", f.dir, "-sessions", sessions, "-monitoring-project", "factory-project", "-out", f.dir})
 	var result report
 	data := read(f.t, filepath.Join(f.dir, "result.json"))
@@ -263,7 +276,7 @@ func TestRunPublication(t *testing.T) {
 		errorText  string
 		heartbeats []string
 	}{
-		{"match with skipped sessions", func(*fixture) {}, "skip", false, "denied", "checked", "", []string{"match"}},
+		{"partial with skipped sessions", func(*fixture) {}, "skip", false, "denied", "checked", "", []string{"partial"}},
 		{"mismatch", func(f *fixture) { f.commit(factoryPath, privateText) }, "skip", true, "denied", "checked", "", []string{"mismatch"}},
 		{"zero anchor", func(f *fixture) {
 			path := filepath.Join(f.dir, "policy.yaml")
@@ -300,7 +313,7 @@ func TestRunPublication(t *testing.T) {
 				}
 				return getenv(name)
 			}
-		}, "skip", false, "denied", "checked", "", []string{"match"}},
+		}, "skip", false, "denied", "checked", "", []string{"partial"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -318,9 +331,15 @@ func TestRunPublication(t *testing.T) {
 			}
 			if tc.name == "already stopped" {
 				if f.store.stopCalls != 0 || !got.StopPresent || got.StopSet ||
-					read(t, filepath.Join(f.dir, "outputs")) != "stop_set=false\nstop_present=true\nstop_set_by=reconcile\nstop_reason=oldstopreason\n" {
+					read(t, filepath.Join(f.dir, "outputs")) != "stop_set=false\nstop_present=true\nstop_set_by=work\nstop_reason=oldstopreason\n" {
 					t.Fatal("already-stopped run did not preserve the flag and expose sanitized outputs")
 				}
+			}
+			if tc.name == "overwrite allowed" && (!got.StopSet || f.store.flag.Reason != "reconcile: audit objects replaceable") {
+				t.Fatal("replaceable audit objects did not set the stop flag")
+			}
+			if (got.Status == "error") != (err != nil) || got.Complete {
+				t.Fatalf("status %q and complete %t do not reflect the run", got.Status, got.Complete)
 			}
 			if tc.name == "mismatch" && (!got.StopSet || !got.StopPresent || f.store.stopCalls != 1 ||
 				f.store.flag.Reason != "reconcile: unrecorded-change-in-factory-paths") {
@@ -337,7 +356,7 @@ func TestRunPublication(t *testing.T) {
 				}
 				var summary report
 				if err := json.Unmarshal(lines[1].Data, &summary); err != nil ||
-					summary.Status != got.Status || summary.Checks["commits"] != tc.checks {
+					tc.errorText == "" && summary.Status != got.Status || summary.Checks["commits"] != tc.checks {
 					t.Fatal("audit summary does not match result")
 				}
 			}

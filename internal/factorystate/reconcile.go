@@ -140,7 +140,7 @@ func (s *Store) ProbeAuditOverwrite(ctx context.Context, name string, data []byt
 
 // PutReconcileHeartbeat creates or replaces only the reconciliation heartbeat.
 func (s *Store) PutReconcileHeartbeat(ctx context.Context, now time.Time, status, runID string) error {
-	if (status != "match" && status != "mismatch") || runID == "" || !stopRunNumber.MatchString(runID) {
+	if (status != "match" && status != "mismatch" && status != "partial") || runID == "" || !stopRunNumber.MatchString(runID) {
 		return errors.New("invalid reconciliation heartbeat")
 	}
 	data, err := json.Marshal(struct {

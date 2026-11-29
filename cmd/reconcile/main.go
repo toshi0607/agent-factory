@@ -51,7 +51,8 @@ type command struct {
 }
 
 type options struct {
-	policy, product, ref, runs, factory, sessions, project, out string
+	policy, product, ref, runs, runsFrom, branch, factory, sessions, project, out string
+	listedFrom                                                                    time.Time
 }
 
 type finding struct {
@@ -61,23 +62,25 @@ type finding struct {
 
 type report struct {
 	Status                    string            `json:"status"`
+	Complete                  bool              `json:"complete"`
 	Checks                    map[string]string `json:"checks"`
 	Counts                    map[string]int    `json:"counts"`
 	Findings                  []finding         `json:"findings"`
+	Deferred                  []finding         `json:"deferred"`
 	StopPresent               bool              `json:"stop_present"`
 	StopSet                   bool              `json:"stop_set_by_this_run"`
 	ImmutableCheck            string            `json:"immutable_check"`
 	SessionDefinitionExcluded []string          `json:"session_definition_excluded"`
 	SessionNotChecked         []string          `json:"session_not_checked,omitempty"`
-	stopReason                string
+	stopReason, stopSetBy     string
 }
 
 func newReport() report {
 	return report{
 		Status: "match", ImmutableCheck: "not_checked",
 		Checks:   map[string]string{"commits": "not_checked", "sessions": "not_checked", "runs": "not_checked", "failures": "not_checked"},
-		Counts:   map[string]int{"commits": 0, "sessions": 0, "runs": 0, "audit_objects": 0, "findings": 0},
-		Findings: []finding{},
+		Counts:   map[string]int{"commits": 0, "sessions": 0, "runs": 0, "audit_objects": 0, "findings": 0, "deferred": 0},
+		Findings: []finding{}, Deferred: []finding{},
 		SessionDefinitionExcluded: []string{
 			"original_factory_revision", "agent_and_environment_ids", "session_resources", "initial_user_message",
 		},
@@ -90,6 +93,33 @@ func (r *report) add(kind, id string) {
 	if len(r.Findings) < 200 {
 		r.Findings = append(r.Findings, finding{kind, id})
 	}
+}
+
+// deferFinding records a disagreement that may still be settling. It does not
+// change the status or set the stop flag.
+func (r *report) deferFinding(kind, id string) {
+	r.Counts["deferred"]++
+	if len(r.Deferred) < 200 {
+		r.Deferred = append(r.Deferred, finding{kind, id})
+	}
+}
+
+var checkRank = map[string]int{"checked": 0, "partial": 1, "not_checked": 2}
+
+// degrade lowers a check state and never raises it.
+func (r *report) degrade(check, state string) {
+	if checkRank[state] > checkRank[r.Checks[check]] {
+		r.Checks[check] = state
+	}
+}
+
+func (r *report) complete() bool {
+	for _, state := range r.Checks {
+		if state != "checked" {
+			return false
+		}
+	}
+	return true
 }
 
 func main() {
@@ -140,6 +170,8 @@ func (c command) run(ctx context.Context, args []string) (mismatch bool, runErr 
 	flags.StringVar(&opt.product, "product", "", "product Git directory")
 	flags.StringVar(&opt.ref, "ref", "refs/remotes/origin/main", "product ref")
 	flags.StringVar(&opt.runs, "runs", "", "workflow runs JSON file")
+	flags.StringVar(&opt.runsFrom, "runs-from", "", "RFC3339 start time of the workflow run listing")
+	flags.StringVar(&opt.branch, "branch", "main", "product default branch name")
 	flags.StringVar(&opt.factory, "factory", "", "factory checkout directory")
 	flags.StringVar(&opt.sessions, "sessions", "check", "check or skip Claude sessions")
 	flags.StringVar(&opt.project, "monitoring-project", "", "Cloud Monitoring project")
@@ -155,15 +187,22 @@ func (c command) run(ctx context.Context, args []string) (mismatch bool, runErr 
 				c.getenv(factorystate.EnvBucket), opt.project, c.getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN")} {
 				if secret != "" {
 					result.stopReason = strings.ReplaceAll(result.stopReason, secret, "")
+					result.stopSetBy = strings.ReplaceAll(result.stopSetBy, secret, "")
 				}
 			}
-			runErr = errors.Join(runErr, result.write(opt.out), result.writeOutputs(c.getenv("GITHUB_OUTPUT")))
+			runErr = errors.Join(runErr, result.writeOutputs(c.getenv("GITHUB_OUTPUT")))
+			if runErr != nil {
+				result.Status = "error"
+			}
+			runErr = errors.Join(runErr, result.write(opt.out))
 		}()
 	}
-	if err != nil || flags.NArg() != 0 || opt.policy == "" || opt.product == "" || opt.runs == "" || opt.out == "" ||
-		opt.factory == "" || !strings.HasPrefix(opt.ref, "refs/") || (opt.sessions != "check" && opt.sessions != "skip") {
+	listedFrom, fromErr := time.Parse(time.RFC3339, opt.runsFrom)
+	if err != nil || fromErr != nil || flags.NArg() != 0 || opt.policy == "" || opt.product == "" || opt.runs == "" || opt.out == "" ||
+		opt.factory == "" || opt.branch == "" || !strings.HasPrefix(opt.ref, "refs/") || (opt.sessions != "check" && opt.sessions != "skip") {
 		return false, errors.New("invalid reconcile run arguments")
 	}
+	opt.listedFrom = listedFrom
 
 	cfg, err := policy.Load(opt.policy)
 	if err != nil {
@@ -191,18 +230,26 @@ func (c command) run(ctx context.Context, args []string) (mismatch bool, runErr 
 	}
 	result.readStop(ctx, store, &runErr)
 	checkErr := c.compare(ctx, store, cfg, opt, runID, now, &result)
+	result.Complete = result.complete()
 	if result.Status == "mismatch" {
-		runErr = errors.Join(runErr, result.setStop(ctx, store))
+		runErr = errors.Join(runErr, result.setStop(ctx, store, "reconcile: "+result.Findings[0].Kind))
 	}
 	auditErr := result.publishAudit(ctx, store, name, runID, attempt, now)
+	if result.ImmutableCheck == "allowed" {
+		runErr = errors.Join(runErr, result.setStop(ctx, store, "reconcile: audit objects replaceable"))
+	}
 	runErr = errors.Join(runErr, checkErr, auditErr)
 	if runErr == nil {
+		status := result.Status
+		if status == "match" && !result.Complete {
+			status = "partial"
+		}
 		finished := c.now().UTC()
-		if err := store.PutReconcileHeartbeat(ctx, finished, result.Status, runID); err != nil {
+		if err := store.PutReconcileHeartbeat(ctx, finished, status, runID); err != nil {
 			runErr = errors.New("could not write reconciliation heartbeat")
 		}
 		if opt.project != "" {
-			runErr = errors.Join(runErr, c.monitor(ctx, opt.project, result.Status, finished))
+			runErr = errors.Join(runErr, c.monitor(ctx, opt.project, status, finished))
 		}
 	}
 	return result.Status == "mismatch", runErr
@@ -214,20 +261,19 @@ func (r *report) readStop(ctx context.Context, store stateStore, runErr *error) 
 		*runErr = errors.Join(*runErr, errors.New("could not read the stop flag"))
 	}
 	if stop != nil {
-		r.StopPresent, r.stopReason = true, stop.Reason
+		r.StopPresent, r.stopReason, r.stopSetBy = true, stop.Reason, stop.SetBy
 	}
 }
 
-func (r *report) setStop(ctx context.Context, store stateStore) error {
+func (r *report) setStop(ctx context.Context, store stateStore, reason string) error {
 	if r.StopPresent {
 		return nil
 	}
-	reason := "reconcile: " + r.Findings[0].Kind
 	alreadyStopped, err := store.Stop(ctx, reason, stage, "")
 	if err != nil {
 		return errors.New("could not set the stop flag")
 	}
-	r.StopPresent, r.StopSet, r.stopReason = true, !alreadyStopped, reason
+	r.StopPresent, r.StopSet, r.stopReason, r.stopSetBy = true, !alreadyStopped, reason, stage
 	if alreadyStopped {
 		r.readStop(ctx, store, &err)
 	}
@@ -297,8 +343,12 @@ func (r report) writeOutputs(path string) error {
 	if err != nil {
 		return errors.New("could not open GitHub outputs")
 	}
+	setBy := stage
+	if !r.StopSet && auditlog.SafeOutput(r.stopSetBy) != "" {
+		setBy = auditlog.SafeOutput(r.stopSetBy)
+	}
 	_, err = fmt.Fprintf(f, "stop_set=%t\nstop_present=%t\nstop_set_by=%s\nstop_reason=%s\n",
-		r.StopSet, r.StopPresent, stage, auditlog.SafeOutput(r.stopReason))
+		r.StopSet, r.StopPresent, setBy, auditlog.SafeOutput(r.stopReason))
 	if errors.Join(err, f.Close()) != nil {
 		return errors.New("could not write GitHub outputs")
 	}

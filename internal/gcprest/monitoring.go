@@ -11,7 +11,7 @@ import (
 // WriteReconcilePoint writes one INT64 gauge sample for a completed comparison.
 func (c *Client) WriteReconcilePoint(ctx context.Context, project, status string, now time.Time) error {
 	const operation = "Cloud Monitoring timeSeries.create"
-	if !projectID.MatchString(project) || (status != "match" && status != "mismatch") {
+	if !projectID.MatchString(project) || (status != "match" && status != "mismatch" && status != "partial") {
 		return errors.New(operation + ": invalid project or status")
 	}
 	body, err := json.Marshal(map[string]any{

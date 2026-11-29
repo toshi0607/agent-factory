@@ -5,12 +5,18 @@ import (
 	"errors"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/toshi0607/agent-factory/internal/policy"
 )
 
-const mainTarget = "refs/heads/main"
+const (
+	mainTarget = "refs/heads/main"
+	// settleTime lets a reflect run finish pushing and publishing its record.
+	settleTime = 15 * time.Minute
+)
 
 var (
 	commitHash = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -50,7 +56,21 @@ func (repo repository) isAncestor(ctx context.Context, commit, ref string) (bool
 	return false, errors.New("could not check product Git ancestry")
 }
 
-func (r *report) checkCommits(ctx context.Context, opt options, cfg policy.Reconcile, records []reflection) error {
+// settling reports whether t is younger than the settle time. A time further
+// in the future than the settle time is not treated as settling.
+func settling(t, now time.Time) bool {
+	return t.After(now.Add(-settleTime)) && !t.After(now.Add(settleTime))
+}
+
+func (r *report) commitDisagreement(kind, id string, at, now time.Time) {
+	if settling(at, now) {
+		r.deferFinding(kind, id)
+	} else {
+		r.add(kind, id)
+	}
+}
+
+func (r *report) checkCommits(ctx context.Context, opt options, cfg policy.Reconcile, records []reflection, now time.Time) error {
 	repo := repository(opt.product)
 	ref, err := repo.git(ctx, "", "show-ref", "--verify", "--hash", "--", opt.ref)
 	ref = strings.TrimSpace(ref)
@@ -77,7 +97,7 @@ func (r *report) checkCommits(ctx context.Context, opt options, cfg policy.Recon
 			byCommit[record.Commit] = append(byCommit[record.Commit], record)
 		}
 		for hash := range strings.FieldsSeq(commits) {
-			if err := r.checkCommit(ctx, repo, hash, cfg, byCommit[hash]); err != nil {
+			if err := r.checkCommit(ctx, repo, hash, cfg, byCommit[hash], now); err != nil {
 				return err
 			}
 		}
@@ -85,51 +105,67 @@ func (r *report) checkCommits(ctx context.Context, opt options, cfg policy.Recon
 		r.add("anchor-not-ancestor", anchor)
 	}
 
-	checked := make(map[string]bool)
+	oldest := make(map[string]time.Time)
+	var hashes []string
 	for _, rec := range records {
 		hash := strings.ToLower(rec.Commit)
 		if !commitHash.MatchString(hash) {
-			r.add("record-without-commit", rec.object)
+			r.commitDisagreement("record-without-commit", rec.object, rec.at, now)
 			continue
 		}
-		if checked[hash] {
-			continue
+		if at, seen := oldest[hash]; !seen {
+			hashes = append(hashes, hash)
+			oldest[hash] = rec.at
+		} else if rec.at.Before(at) {
+			oldest[hash] = rec.at
 		}
-		checked[hash] = true
+	}
+	for _, hash := range hashes {
 		exists, err := repo.isAncestor(ctx, hash, ref)
 		if err != nil {
 			return err
 		}
 		if !exists {
-			r.add("record-without-commit", hash)
+			r.commitDisagreement("record-without-commit", hash, oldest[hash], now)
 		}
 	}
 	if ancestor {
 		r.Checks["commits"] = "checked"
+		if r.Counts["commits_outside_window"] > 0 {
+			r.Checks["commits"] = "partial"
+		}
 	}
 	return nil
 }
 
-func (r *report) checkCommit(ctx context.Context, repo repository, hash string, cfg policy.Reconcile, records []reflection) error {
+func (r *report) checkCommit(ctx context.Context, repo repository, hash string, cfg policy.Reconcile, records []reflection, now time.Time) error {
 	if !commitHash.MatchString(hash) {
 		return errors.New("Git returned an invalid product commit ID")
 	}
-	r.Counts["commits"]++
-	data, err := repo.git(ctx, "", "show", "-s", "--no-notes", "--format=%P%x00%(trailers:only,unfold)", hash, "--")
+	data, err := repo.git(ctx, "", "show", "-s", "--no-notes", "--format=%ct%x00%P%x00%(trailers:only,unfold)", hash, "--")
 	if err != nil {
 		return errors.New("could not read product commit trailers")
 	}
-	parents, trailers, ok := strings.Cut(data, "\x00")
-	if !ok {
-		return errors.New("Git did not return product commit trailers")
+	stamp, rest, ok := strings.Cut(data, "\x00")
+	parents, trailers, ok2 := strings.Cut(rest, "\x00")
+	seconds, err := strconv.ParseInt(stamp, 10, 64)
+	if !ok || !ok2 || err != nil {
+		return errors.New("Git did not return product commit time and trailers")
 	}
+	committed := time.Unix(seconds, 0).UTC()
+	r.Counts["commits"]++
 	parent, _, _ := strings.Cut(strings.TrimSpace(parents), " ")
 	_, workCount := trailer(trailers, "Factory-Work-Id")
 	if workCount != 0 {
+		// Reflection records are loaded only for the previous and current months.
+		if committed.Before(monthStart(now).AddDate(0, -1, 0)) {
+			r.Counts["commits_outside_window"]++
+			return nil
+		}
 		patch, patchCount := trailer(trailers, "Factory-Patch-Sha256")
 		if patchCount != 1 || !patchHash.MatchString(patch) ||
 			!commitHash.MatchString(parent) || !hasReflection(records, parent, patch) {
-			r.add("commit-without-record", hash)
+			r.commitDisagreement("commit-without-record", hash, committed, now)
 		}
 		return nil
 	}

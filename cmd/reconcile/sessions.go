@@ -33,6 +33,7 @@ func (r *report) checkSessions(ctx context.Context, store stateStore, api sessio
 	}
 	inGrace := current != nil && current.SessionID == "" && now.Sub(current.StartedAt) < grace
 	foundCurrent := false
+	var unaccounted []claude.ListedSession
 	slices.SortFunc(sessions, func(a, b claude.ListedSession) int { return cmp.Compare(a.ID, b.ID) })
 	for _, session := range sessions {
 		if !sessionID.MatchString(session.ID) || session.CreatedAt.IsZero() {
@@ -55,7 +56,26 @@ func (r *report) checkSessions(ctx context.Context, store stateStore, api sessio
 			}
 		case recorded[session.ID], inGrace && session.CreatedAt.After(current.StartedAt):
 		default:
-			r.add("session-without-record", session.ID)
+			unaccounted = append(unaccounted, session)
+		}
+	}
+	if len(unaccounted) > 0 {
+		// A session may have started between the first read and the listing.
+		again, _, err := store.Current(ctx)
+		if err != nil {
+			return errors.New("could not read the in-progress record")
+		}
+		reread := clock().UTC()
+		if again != nil && (again.StartedAt.IsZero() || again.StartedAt.After(reread)) && again.SessionID == "" {
+			return errors.New("in-progress record has an invalid start time")
+		}
+		for _, session := range unaccounted {
+			switch {
+			case again != nil && again.SessionID != "" && session.ID == again.SessionID:
+			case again != nil && again.SessionID == "" && reread.Sub(again.StartedAt) < grace && session.CreatedAt.After(again.StartedAt):
+			default:
+				r.add("session-without-record", session.ID)
+			}
 		}
 	}
 	if current != nil && current.SessionID != "" && !foundCurrent && current.Candidate != "cloudflare-sandbox" {
