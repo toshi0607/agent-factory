@@ -78,8 +78,8 @@ reflect:
   protected:
     - Makefile
 reconcile:
-  anchor_commit: 09c52b0d5562e50b6bb3d7d407672d3122e53201
-  runs_since: 2026-11-29T13:45:00Z
+  anchor_commit: d8ea89433246964608bec97b28838a6904c86538
+  runs_since: 2026-11-29T14:00:00Z
   factory_paths: ["services/*/*.go"]
   workflows:
     factory-p0.yml: work
