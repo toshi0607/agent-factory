@@ -544,6 +544,18 @@ func TestCommitsOutsideAuditWindow(t *testing.T) {
 		}
 		requireFindings(t, got, finding{"audit-from-unlisted-run", name}, finding{"commit-without-record", hash})
 	})
+	t.Run("object at the edge of the listing window", func(t *testing.T) {
+		f := newFixture(t)
+		hash := f.commit(factoryPath, factoryMessage)
+		name := f.audit("2026-11", "1", "1", "reflect", "reflected",
+			map[string]any{"commit": hash, "patch_sha256": testPatch, "target_ref": mainTarget, "parent": f.anchor, "pushed": true})
+		f.store.created[name] = time.Date(2026, 11, 18, 1, 0, 0, 0, time.UTC)
+		got, mismatch, err := f.run("skip")
+		if err != nil || mismatch {
+			t.Fatalf("unexpected result %+v, error %v", got, err)
+		}
+		requireFindings(t, got)
+	})
 	t.Run("extra month limit", func(t *testing.T) {
 		f := newFixture(t)
 		var hashes []string
@@ -590,7 +602,8 @@ func TestUnlistedRunAudit(t *testing.T) {
 		want    bool
 	}{
 		{"created before the listing", time.Date(2026, 11, 17, 23, 59, 59, 0, time.UTC), "5", "0", false},
-		{"created at the listing start", time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC), "5", "0", true},
+		{"created inside the first day of the listing", time.Date(2026, 11, 18, 23, 59, 59, 0, time.UTC), "5", "0", false},
+		{"created a day after the listing start", time.Date(2026, 11, 19, 0, 0, 0, 0, time.UTC), "5", "0", true},
 		{"current run", testNow, "999", "0", false},
 		{"listing truncated", testNow, "5", "1", false},
 	} {

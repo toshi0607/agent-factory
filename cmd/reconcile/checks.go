@@ -113,7 +113,11 @@ func (index *auditIndex) add(ctx context.Context, src auditSource, objects []fac
 			index.wrong = append(index.wrong, object.Name)
 			continue
 		}
-		if !listed && src.checkListed && first.RunID != src.currentRun && !object.Created.Before(src.listedFrom) {
+		// A run created just before the listing starts can upload its log just
+		// after it, so the first day of the window is not judged. An object from
+		// an unlisted run was already inside the judged part of every earlier
+		// window since it was created.
+		if !listed && src.checkListed && first.RunID != src.currentRun && !object.Created.Before(src.listedFrom.Add(unlistedMargin)) {
 			index.unlisted = append(index.unlisted, object.Name)
 			continue
 		}
@@ -123,6 +127,9 @@ func (index *auditIndex) add(ctx context.Context, src auditSource, objects []fac
 	}
 	return nil
 }
+
+// unlistedMargin is longer than any run of the factory lasts.
+const unlistedMargin = 24 * time.Hour
 
 func objectMatchesLog(name string, line auditlog.Line) bool {
 	month := strings.SplitN(name, "/", 3)[1]
@@ -319,6 +326,10 @@ func (c command) compare(ctx context.Context, store stateStore, p policy.Policy,
 		r.checkRuns(listing.compared, index, *p.Reconcile, now)
 		if since, _ := time.Parse(time.RFC3339, p.Reconcile.RunsSince); since.Before(opt.listedFrom) || truncated {
 			r.degrade("runs", "partial")
+		}
+		if truncated {
+			// Records from unlisted runs were accepted without the owner check.
+			r.degrade("commits", "partial")
 		}
 	} else {
 		r.addAuditFindings(index)
