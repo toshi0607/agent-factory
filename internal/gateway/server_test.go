@@ -669,9 +669,11 @@ func TestAuditWriteFailurePreventsForwarding(t *testing.T) {
 	if len(h.requests()) != 0 || h.dials.Load() != 0 {
 		t.Fatal("forwarded without a durable intent")
 	}
+	_, err = h.call(t.Context(), "/"+service+"/Disabled", nil)
+	assertRefusal(t, err, codes.PermissionDenied, "audit")
 	summary, err := h.shutdown()
 	if err == nil || !errors.Is(err, h.server.audit.err) || summary.CleanShutdown || !summary.AuditError ||
-		summary.Categories["read"] != (CategoryCounts{Refused: 1}) || summary.Rules["audit"] != 1 {
+		summary.Categories["read"] != (CategoryCounts{Refused: 1}) || summary.Rules["audit"] != 2 || summary.Denials != 0 {
 		t.Errorf("shutdown = %+v, %v", summary, err)
 	}
 }
@@ -707,7 +709,7 @@ func TestFinalAuditFailureLeavesIntent(t *testing.T) {
 	summary, err := h.shutdown()
 	if err == nil || !errors.Is(err, h.server.audit.err) || summary.CleanShutdown || !summary.AuditError ||
 		summary.Categories["read"] != (CategoryCounts{Forwarded: 1, Refused: 1}) ||
-		summary.Rules["audit"] != 2 {
+		summary.Rules["audit"] != 2 || summary.Denials != 0 {
 		t.Errorf("shutdown = %+v, %v", summary, err)
 	}
 }
@@ -771,6 +773,41 @@ func TestExistingAuditFileIsKept(t *testing.T) {
 	}
 }
 
+func TestPolicyDenialRules(t *testing.T) {
+	for _, tc := range []struct {
+		rule  string
+		code  codes.Code
+		count bool
+	}{
+		{"method", codes.PermissionDenied, true},
+		{"unary", codes.PermissionDenied, true},
+		{"unary", codes.ResourceExhausted, true},
+		{"unary", codes.DeadlineExceeded, false},
+		{"unary", codes.Canceled, false},
+		{"unary", codes.Unavailable, false},
+		{"decode", codes.PermissionDenied, true},
+		{"unknown-field", codes.PermissionDenied, true},
+		{"field", codes.PermissionDenied, true},
+		{"field:name", codes.PermissionDenied, true},
+		{"resource:secret", codes.PermissionDenied, true},
+		{"condition:run-prefix", codes.PermissionDenied, true},
+		{"stopped", codes.Unavailable, false},
+		{"stop-check", codes.Unavailable, false},
+		{"credential", codes.Unavailable, false},
+		{"upstream", codes.PermissionDenied, false},
+		{"audit", codes.PermissionDenied, false},
+		{"job-budget:read", codes.PermissionDenied, false},
+		{"monthly-budget:read", codes.PermissionDenied, false},
+		{"unknown-rule", codes.PermissionDenied, false},
+	} {
+		t.Run(tc.rule+"/"+tc.code.String(), func(t *testing.T) {
+			if got := policyDenial(tc.code, tc.rule); got != tc.count {
+				t.Errorf("policyDenial = %t, want %t", got, tc.count)
+			}
+		})
+	}
+}
+
 func TestExternalDenialThreshold(t *testing.T) {
 	for _, writeFails := range []bool{false, true} {
 		t.Run(fmt.Sprintf("writeFails=%t", writeFails), func(t *testing.T) {
@@ -799,7 +836,7 @@ func TestExternalDenialThreshold(t *testing.T) {
 				assertRefusal(t, err, codes.Unavailable, "stopped")
 			}
 			summary, err := h.shutdown()
-			if summary.Denials != 6 || summary.StopSet == writeFails ||
+			if summary.Denials != 3 || summary.StopSet == writeFails ||
 				(err != nil) != writeFails || h.stop.writes.Load() != 1 || h.tokens.calls.Load() != 1 {
 				t.Fatalf("shutdown = %+v, %v; %d stop writes, %d token requests", summary, err, h.stop.writes.Load(), h.tokens.calls.Load())
 			}
@@ -818,18 +855,26 @@ func TestExternalDenialThreshold(t *testing.T) {
 func TestConcurrentDenialsWriteStopOnce(t *testing.T) {
 	h := newHarnessWithDenialLimit(t, 1, 1, nil)
 	badMethod := "/" + service + "/Disabled"
+	var policyRefusals atomic.Uint64
 	var callers sync.WaitGroup
 	for range 12 {
 		callers.Go(func() {
 			_, err := h.call(t.Context(), badMethod, nil)
-			if code := status.Code(err); code != codes.PermissionDenied && code != codes.Unavailable {
+			switch status.Code(err) {
+			case codes.PermissionDenied:
+				assertRefusal(t, err, codes.PermissionDenied, "method")
+				policyRefusals.Add(1)
+			case codes.Unavailable:
+				assertRefusal(t, err, codes.Unavailable, "stopped")
+			default:
 				t.Errorf("call = %v", err)
 			}
 		})
 	}
 	callers.Wait()
 	summary, err := h.shutdown()
-	if err != nil || summary.Denials != 12 || !summary.StopSet || h.stop.writes.Load() != 1 {
+	if err != nil || summary.Denials < 2 || summary.Denials != policyRefusals.Load() ||
+		!summary.StopSet || h.stop.writes.Load() != 1 {
 		t.Fatalf("shutdown = %+v, %v; %d stop writes", summary, err, h.stop.writes.Load())
 	}
 }

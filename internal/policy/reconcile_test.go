@@ -7,13 +7,24 @@ import (
 )
 
 func TestReconcilePolicy(t *testing.T) {
+	const anchor = "0000000000000000000000000000000000000000"
+	const since = "2026-11-30T00:00:00Z"
 	data, err := os.ReadFile("../../policy/google-cloud-emulator.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	source := string(data)
 	cfg, err := Decode(strings.NewReader(source))
-	if err != nil || cfg.Reconcile == nil || cfg.Reconcile.AnchorCommit != strings.Repeat("0", 40) ||
+	if err != nil || cfg.Reconcile == nil {
+		t.Fatalf("reconcile policy = %+v, error = %v", cfg.Reconcile, err)
+	}
+	// Use fixed values for validation cases even when the deployed anchor and start time change.
+	source = strings.NewReplacer(
+		"anchor_commit: "+cfg.Reconcile.AnchorCommit, "anchor_commit: "+anchor,
+		"runs_since: "+cfg.Reconcile.RunsSince, "runs_since: "+since,
+	).Replace(source)
+	cfg, err = Decode(strings.NewReader(source))
+	if err != nil || cfg.Reconcile == nil || cfg.Reconcile.AnchorCommit != anchor || cfg.Reconcile.RunsSince != since ||
 		!cfg.Reconcile.MatchesPath("services/secret/store.go") || cfg.Reconcile.MatchesPath("services/secret/internal/store.go") {
 		t.Fatalf("reconcile policy = %+v, error = %v", cfg.Reconcile, err)
 	}
@@ -24,11 +35,11 @@ func TestReconcilePolicy(t *testing.T) {
 	}
 
 	for _, tc := range []struct{ old, replacement, want string }{
-		{"anchor_commit: " + strings.Repeat("0", 40), "anchor_commit: abc", "40 hex"},
-		{"anchor_commit: " + strings.Repeat("0", 40), "anchor_commit: " + strings.Repeat("Z", 40), "40 hex"},
-		{"runs_since: 2026-11-30T00:00:00Z", "runs_since: 2026-11-30T0:00:00Z", "RFC3339"},
-		{"runs_since: 2026-11-30T00:00:00Z", "runs_since: 2026-02-30T00:00:00Z", "RFC3339"},
-		{"runs_since: 2026-11-30T00:00:00Z", "runs_since: 2026-11-30T00:00:00+24:00", "RFC3339"},
+		{"anchor_commit: " + anchor, "anchor_commit: abc", "40 hex"},
+		{"anchor_commit: " + anchor, "anchor_commit: " + strings.Repeat("Z", 40), "40 hex"},
+		{"runs_since: " + since, "runs_since: 2026-11-30T0:00:00Z", "RFC3339"},
+		{"runs_since: " + since, "runs_since: 2026-02-30T00:00:00Z", "RFC3339"},
+		{"runs_since: " + since, "runs_since: 2026-11-30T00:00:00+24:00", "RFC3339"},
 		{"factory_paths: [\"services/*/*.go\"]", "factory_paths: []", "non-empty"},
 		{"factory_paths: [\"services/*/*.go\"]", "factory_paths: [../bad]", "invalid path pattern"},
 		{"factory-p0.yml: work", "factory-p0.yml: invalid", "audit stages"},

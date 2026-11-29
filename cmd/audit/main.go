@@ -43,6 +43,7 @@ type receipt struct {
 	SHA256         string `json:"sha256"`
 	Uploaded       bool   `json:"uploaded"`
 	StopSet        bool   `json:"stop_set_by_this_run"`
+	StopPresent    bool   `json:"stop_present"`
 	StopSetBy      string `json:"stop_set_by"`
 	StopReason     string `json:"stop_reason"`
 }
@@ -121,6 +122,16 @@ func (c command) run(ctx context.Context, args []string) error {
 			return err
 		}
 	}
+	rec := receipt{ImmutableCheck: "not_checked", Object: name}
+	store, storeErr := c.openStore()
+	var stopErr error
+	if storeErr == nil {
+		if store == nil {
+			fmt.Fprintln(c.stderr, "::notice::Factory state is not configured; audit upload and stop notification were skipped.")
+		} else {
+			stopErr = recordStop(ctx, store, &rec, log, runID, attempt)
+		}
+	}
 	data, err := log.Bytes()
 	if err != nil {
 		return err
@@ -135,32 +146,36 @@ func (c command) run(ctx context.Context, args []string) error {
 		return errors.New("could not write audit.jsonl")
 	}
 
-	rec := receipt{ImmutableCheck: "not_checked", Object: name, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
-	stateErr := c.publish(ctx, &rec, runID, data)
+	rec.SHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
+	if storeErr == nil && store != nil {
+		storeErr = publish(ctx, store, &rec, data)
+	}
 	recordErr := delivery.WriteAtomic(filepath.Join(*out, "record.json"), func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(rec)
 	})
 	if recordErr != nil {
 		recordErr = errors.New("could not write record.json")
 	}
-	return errors.Join(files.err, stateErr, recordErr, writeOutputs(c.getenv("GITHUB_OUTPUT"), rec))
+	return errors.Join(files.err, stopErr, storeErr, recordErr, writeOutputs(c.getenv("GITHUB_OUTPUT"), rec))
 }
 
-func (c command) publish(ctx context.Context, rec *receipt, runID string, data []byte) error {
-	store, err := c.openStore()
-	if err != nil {
+func recordStop(ctx context.Context, store auditStore, rec *receipt, log *auditlog.Builder, runID, attempt string) error {
+	stop, err := store.Stopped(ctx)
+	if stop == nil {
 		return err
 	}
-	if store == nil {
-		fmt.Fprintln(c.stderr, "::notice::Factory state is not configured; audit upload and stop notification were skipped.")
-		return nil
+	rec.StopPresent = true
+	rec.StopSet = stop.RunID == runID && (stop.RunAttempt == "" || stop.RunAttempt == attempt)
+	rec.StopSetBy, rec.StopReason = auditlog.SafeOutput(stop.SetBy), auditlog.SafeOutput(stop.Reason)
+	if rec.StopSet {
+		err = errors.Join(err, log.Append("stopped", map[string]any{"set_by": rec.StopSetBy, "reason": rec.StopReason}))
 	}
-	stop, stopErr := store.Stopped(ctx)
-	if stop != nil {
-		rec.StopSet = stop.RunID == runID
-		rec.StopSetBy, rec.StopReason = auditlog.SafeOutput(stop.SetBy), auditlog.SafeOutput(stop.Reason)
-	}
-	rec.Uploaded, err = store.PutAudit(ctx, rec.Object, data)
+	return err
+}
+
+func publish(ctx context.Context, store auditStore, rec *receipt, data []byte) error {
+	uploaded, err := store.PutAudit(ctx, rec.Object, data)
+	rec.Uploaded = uploaded
 	if err == nil && !rec.Uploaded {
 		err = errors.New("audit object already exists for this run attempt")
 	}
@@ -176,7 +191,7 @@ func (c command) publish(ctx context.Context, rec *receipt, runID string, data [
 			err = errors.New("audit objects are replaceable by this stage")
 		}
 	}
-	return errors.Join(stopErr, err)
+	return err
 }
 
 func writeOutputs(path string, rec receipt) error {
@@ -187,7 +202,7 @@ func writeOutputs(path string, rec receipt) error {
 	if err != nil {
 		return errors.New("could not open GitHub outputs")
 	}
-	_, err = fmt.Fprintf(f, "stop_set=%t\nstop_set_by=%s\nstop_reason=%s\n", rec.StopSet, rec.StopSetBy, rec.StopReason)
+	_, err = fmt.Fprintf(f, "stop_set=%t\nstop_present=%t\nstop_set_by=%s\nstop_reason=%s\n", rec.StopSet, rec.StopPresent, rec.StopSetBy, rec.StopReason)
 	if errors.Join(err, f.Close()) != nil {
 		return errors.New("could not write GitHub outputs")
 	}

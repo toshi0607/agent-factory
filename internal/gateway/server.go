@@ -222,7 +222,7 @@ func (s *Server) handle(_ any, stream grpc.ServerStream) error {
 		return s.refuse(ctx, rec, start, body, codes.PermissionDenied, decision.RuleID)
 	}
 	if !s.takeCall(decision.Category) {
-		return s.recordRefusal(rec, start, body, codes.PermissionDenied, "job-budget:"+decision.Category)
+		return s.refuse(ctx, rec, start, body, codes.PermissionDenied, "job-budget:"+decision.Category)
 	}
 
 	// Start with an empty outgoing metadata set and retain the deadline.
@@ -250,7 +250,6 @@ func (s *Server) handle(_ any, stream grpc.ServerStream) error {
 		rec.ResponseSHA256, rec.ResponseBytes = digest(response), len(response)
 	}
 	if auditErr := s.record(&rec, start); auditErr != nil {
-		s.countDenial(ctx)
 		return refusal(codes.PermissionDenied, "audit")
 	}
 	if err != nil {
@@ -276,8 +275,28 @@ func (s *Server) record(rec *auditRecord, start time.Time) error {
 }
 
 func (s *Server) refuse(ctx context.Context, rec auditRecord, start time.Time, request []byte, code codes.Code, rule string) error {
-	s.countDenial(ctx)
-	return s.recordRefusal(rec, start, request, code, rule)
+	rule = strings.ToValidUTF8(rule[:min(len(rule), maxRuleIDBytes)], "")
+	rec.RequestSHA256, rec.RequestBytes = digest(request), len(request)
+	rec.Decision, rec.RuleID = refused, rule
+	if err := s.record(&rec, start); err != nil {
+		return refusal(codes.PermissionDenied, "audit")
+	}
+	if policyDenial(code, rule) {
+		s.countDenial(ctx)
+	}
+	return refusal(code, rule)
+}
+
+func policyDenial(code codes.Code, rule string) bool {
+	if code != codes.PermissionDenied && code != codes.ResourceExhausted {
+		return false
+	}
+	switch rule {
+	case "method", "unary", "decode", "unknown-field", "field":
+		return true
+	default:
+		return strings.HasPrefix(rule, "field:") || strings.HasPrefix(rule, "resource:") || strings.HasPrefix(rule, "condition:")
+	}
 }
 
 func (s *Server) overDenialLimit() bool {
@@ -295,16 +314,6 @@ func (s *Server) countDenial(ctx context.Context) {
 	already, err := s.stop.Stop(ctx, "external denials over threshold", "external", s.workID)
 	s.stopSet.Store(err == nil && !already)
 	s.stopFailed.Store(err != nil)
-}
-
-func (s *Server) recordRefusal(rec auditRecord, start time.Time, request []byte, code codes.Code, rule string) error {
-	rule = strings.ToValidUTF8(rule[:min(len(rule), maxRuleIDBytes)], "")
-	rec.RequestSHA256, rec.RequestBytes = digest(request), len(request)
-	rec.Decision, rec.RuleID = refused, rule
-	if err := s.record(&rec, start); err != nil {
-		return refusal(codes.PermissionDenied, "audit")
-	}
-	return refusal(code, rule)
 }
 
 func refusal(code codes.Code, rule string) error {
@@ -357,7 +366,7 @@ func limitCall(ctx context.Context, _ *tap.Info) (context.Context, error) {
 
 func framingCode(err error) codes.Code {
 	switch code := status.Code(err); code {
-	case codes.ResourceExhausted, codes.DeadlineExceeded, codes.Canceled:
+	case codes.ResourceExhausted, codes.DeadlineExceeded, codes.Canceled, codes.Unavailable:
 		return code
 	default:
 		return codes.PermissionDenied

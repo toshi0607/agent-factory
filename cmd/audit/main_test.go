@@ -139,12 +139,12 @@ func TestStageArtifacts(t *testing.T) {
 			fmt.Sprintf(`{"work_id":"work-1","role":"fixer","task":"invalid","base_commit":"base","patch_sha256":"patch","gen_patch_sha256":null,"policy_sha256":"policy","commit":"head","tree":"tree","parent":"parent","target_ref":"refs/heads/main","pushed":true,"previous":"old","decision_sha256":%q}`, hash(decision)),
 		}},
 		{"external", "work-1", map[string]string{
-			"p0-external/summary.json":     `{"work_id":"work-1","month":"2026-11","categories":{"read":{"forwarded":2,"refused":1,"note":"PRIVATE"},"bad name":{"forwarded":0}},"first_seq":1,"last_seq":3,"clean_shutdown":true,"rules":{"PRIVATE":1}}`,
+			"p0-external/summary.json":     `{"work_id":"work-1","month":"2026-11","categories":{"read":{"forwarded":2,"refused":1,"note":"PRIVATE"},"bad name":{"forwarded":0}},"first_seq":1,"last_seq":3,"clean_shutdown":true,"denials":2,"stop_set":false,"rules":{"PRIVATE":1}}`,
 			"p0-external/reservation.json": `{"work_id":"work-1","month":"2026-11","reserved":{"read":3}}`,
-			"p0-external/reconcile.json":   `{"matched":false,"leftover_resources":["PRIVATE"]}`,
+			"p0-external/reconcile.json":   `{"matched":true,"outcome":"incomplete","leftover_resources":["PRIVATE"]}`,
 			"p0-external/audit.jsonl":      gatewayAudit,
 		}, []string{"external"}, []string{
-			fmt.Sprintf(`{"work_id":"work-1","month":"2026-11","categories":{"read":{"forwarded":2,"refused":1},"invalid":{"forwarded":0}},"reserved":{"read":3},"first_seq":1,"last_seq":3,"clean_shutdown":true,"reconcile_status":"mismatch","audit_sha256":%q}`, hash(gatewayAudit)),
+			fmt.Sprintf(`{"work_id":"work-1","month":"2026-11","categories":{"read":{"forwarded":2,"refused":1},"invalid":{"forwarded":0}},"reserved":{"read":3},"first_seq":1,"last_seq":3,"clean_shutdown":true,"denials":2,"stop_set":false,"outcome":"incomplete","leftover_resources":1,"audit_sha256":%q}`, hash(gatewayAudit)),
 		}},
 		{"reflect", "", nil, []string{"missing", "missing", "missing"}, []string{
 			`{"file":"decision"}`, `{"file":"commit"}`, `{"file":"push"}`,
@@ -186,15 +186,47 @@ func TestStageArtifacts(t *testing.T) {
 	}
 }
 
+func TestInvalidArtifacts(t *testing.T) {
+	for _, tc := range []struct {
+		name, final string
+	}{
+		{"malformed", `{"PRIVATE":`},
+		{"oversize", `{}` + strings.Repeat(" ", 1<<20)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines, _, _, err := runRecord(t, testCommand(), "work", map[string]string{
+				"p0-record/record.json":            tc.final,
+				"p0-collected/record.partial.json": `{"stop_reason":"cancelled"}`,
+			})
+			if err == nil || !strings.Contains(err.Error(), "invalid collected artifact") {
+				t.Fatalf("record error = %v", err)
+			}
+			var events []string
+			for _, line := range lines {
+				events = append(events, line.Event)
+			}
+			want := []string{"job", "session_collected", "missing", "invalid", "missing", "end"}
+			if !slices.Equal(events, want) || string(lines[1].Data) != `{"stop_reason":"cancelled"}` ||
+				string(lines[3].Data) != `{"file":"collected"}` {
+				t.Fatalf("audit events = %+v", lines)
+			}
+		})
+	}
+}
+
 func TestUploadAndStopOutputs(t *testing.T) {
 	for _, tc := range []struct {
-		name, runID      string
+		name             string
+		flag             *factorystate.StopFlag
 		created, stopSet bool
 	}{
-		{"this run", "123", true, true},
-		{"other run", "456", true, false},
-		{"legacy stop", "", true, false},
-		{"already exists", "123", false, true},
+		{"this run attempt", &factorystate.StopFlag{RunID: "123", RunAttempt: "2"}, true, true},
+		{"prior attempt", &factorystate.StopFlag{RunID: "123", RunAttempt: "1"}, true, false},
+		{"other run", &factorystate.StopFlag{RunID: "456", RunAttempt: "2"}, true, false},
+		{"legacy stop", &factorystate.StopFlag{}, true, false},
+		{"legacy flag with run ID", &factorystate.StopFlag{RunID: "123"}, true, true},
+		{"already exists", &factorystate.StopFlag{RunID: "123", RunAttempt: "2"}, false, true},
+		{"no flag", nil, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -207,21 +239,34 @@ func TestUploadAndStopOutputs(t *testing.T) {
 				}
 				return getenv(key)
 			}
-			rawReason := "auth%precheck failed\r\n" + strings.Repeat("X", 210)
-			store := &fakeStore{created: tc.created, flag: &factorystate.StopFlag{
-				RunID: tc.runID, RunAttempt: "1", SetBy: "work-start", Reason: rawReason,
-			}}
+			store := &fakeStore{created: tc.created, flag: tc.flag}
+			var stage, reason string
+			if store.flag != nil {
+				store.flag.SetBy = "work%-start\r\n"
+				store.flag.Reason = "auth%precheck failed\r\n" + strings.Repeat("X", 210)
+				stage = "work-start"
+				reason = ("authprecheck failed" + strings.Repeat("X", 210))[:200]
+			}
 			cmd.openStore = func() (auditStore, error) { return store, nil }
-			_, rec, log, err := runRecord(t, cmd, "work", nil)
+			lines, rec, log, err := runRecord(t, cmd, "work", nil)
 			if tc.created && err != nil || !tc.created && (err == nil || !strings.Contains(err.Error(), "already exists")) {
 				t.Fatalf("record: %v", err)
 			}
-			reason := ("authprecheck failed" + strings.Repeat("X", 210))[:200]
-			if rec.Uploaded != tc.created || rec.StopSet != tc.stopSet || rec.StopSetBy != "work-start" || rec.StopReason != reason ||
+			present := tc.flag != nil
+			if rec.Uploaded != tc.created || rec.StopSet != tc.stopSet || rec.StopPresent != present || rec.StopSetBy != stage || rec.StopReason != reason ||
 				store.object != rec.Object || !bytes.Equal(store.data, log) || store.probed != tc.created {
 				t.Fatalf("unexpected upload or receipt: %+v", rec)
 			}
-			want := fmt.Sprintf("earlier=value\nstop_set=%t\nstop_set_by=work-start\nstop_reason=%s\n", tc.stopSet, reason)
+			stopped := slices.IndexFunc(lines, func(line auditlog.Line) bool { return line.Event == "stopped" })
+			if tc.stopSet {
+				want := fmt.Sprintf(`{"reason":%q,"set_by":%q}`, reason, stage)
+				if stopped != len(lines)-2 || string(lines[stopped].Data) != want {
+					t.Fatalf("expected stopped event with sanitized data before end: %+v", lines)
+				}
+			} else if stopped != -1 {
+				t.Fatalf("unexpected stopped event: %s", lines[stopped].Data)
+			}
+			want := fmt.Sprintf("earlier=value\nstop_set=%t\nstop_present=%t\nstop_set_by=%s\nstop_reason=%s\n", tc.stopSet, present, stage, reason)
 			if got := readFixture(t, dir, "outputs"); string(got) != want {
 				t.Fatalf("GitHub outputs: %q, want %q", got, want)
 			}

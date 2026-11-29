@@ -114,6 +114,7 @@ type reconcileResult struct {
 	UnfinishedIntents     []unfinishedIntent `json:"unfinished_intents"`
 	GatewayUnclean        bool               `json:"gateway_unclean"`
 	Matched               bool               `json:"matched"`
+	Outcome               string             `json:"outcome"`
 }
 
 type reconcileOptions struct {
@@ -166,7 +167,7 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 	expected, since, err := readForwarded(f, &result)
 	// A write failure can leave a partial audit line. Report the unclean
 	// gateway and any intents recorded before it.
-	if err != nil && (!result.GatewayUnclean || errors.Is(err, errAuditSequence)) {
+	if err != nil && !result.GatewayUnclean {
 		return 2, err
 	}
 	result.Expected = total(expected)
@@ -196,7 +197,11 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 		result.Actual = total(actual)
 		result.MissingInCloudLogs = difference(expected, actual)
 		result.UnexpectedInCloudLogs = difference(actual, expected)
-		matches := len(result.MissingInCloudLogs) == 0 && len(result.UnexpectedInCloudLogs) == 0
+		if len(result.UnexpectedInCloudLogs) > 0 {
+			// A later poll can fill in missing entries, but cannot resolve this discrepancy.
+			break
+		}
+		matches := len(result.MissingInCloudLogs) == 0
 		if matches && previousMatch {
 			result.Matched = true
 			break
@@ -214,6 +219,11 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 	// Listing is itself a logged ListSecrets call, so it runs after the last log query.
 	names, err := api.ListSecretNames(ctx, opts.project, "name:"+opts.run)
 	if err != nil {
+		if len(result.UnexpectedInCloudLogs) > 0 {
+			// Keep the mismatch verdict if the subsequent resource check fails.
+			code, writeErr := writeReconcileResult(opts.out, result)
+			return code, errors.Join(err, writeErr)
+		}
 		return 2, err
 	}
 	result.LeftoverResources = []string{}
@@ -227,6 +237,15 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 }
 
 func writeReconcileResult(path string, result reconcileResult) (int, error) {
+	exit := 0
+	switch {
+	case result.GatewayUnclean, len(result.UnreconciledForwarded) > 0, len(result.UnfinishedIntents) > 0, len(result.UnexpectedInCloudLogs) > 0:
+		result.Outcome, exit = "mismatch", 1
+	case len(result.MissingInCloudLogs) > 0, len(result.LeftoverResources) > 0:
+		result.Outcome, exit = "incomplete", 4
+	default:
+		result.Outcome = "match"
+	}
 	if err := delivery.WriteNew(path, func(w io.Writer) error {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
@@ -234,10 +253,7 @@ func writeReconcileResult(path string, result reconcileResult) (int, error) {
 	}); err != nil {
 		return 2, errors.New("could not write -out")
 	}
-	if !result.Matched || len(result.LeftoverResources) > 0 {
-		return 1, nil
-	}
-	return 0, nil
+	return exit, nil
 }
 
 func cleanGatewaySummary(path string) bool {

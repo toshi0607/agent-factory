@@ -82,7 +82,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, transpo
 		Timeout:       10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	number, created, err := api.notify(ctx, n)
 	if err != nil {

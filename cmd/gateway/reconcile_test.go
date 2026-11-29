@@ -118,6 +118,7 @@ type fakeGoogle struct {
 	logPages    func(poll int) [][]map[string]any
 	secretPages [][]string
 	logBody     func(poll int) string // overrides logPages when set
+	secretBody  string                // overrides secretPages when set
 	filters     []string
 	tokens      []string
 }
@@ -168,6 +169,9 @@ func (f *fakeGoogle) roundTrip(r *http.Request) (*http.Response, error) {
 		r.URL.Path == "/v1/projects/"+recProject+"/secrets":
 		if got := r.URL.Query().Get("filter"); got != "name:"+recRun {
 			f.t.Errorf("secret filter = %q", got)
+		}
+		if f.secretBody != "" {
+			return respond(200, f.secretBody)
 		}
 		page := 0
 		fmt.Sscanf(r.URL.Query().Get("pageToken"), "s-%d", &page)
@@ -234,7 +238,7 @@ func TestReconcileExactMatch(t *testing.T) {
 		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 	}
 	r := run.result
-	if !r.Matched || r.Expected != 8 || r.Actual != 8 || r.Polls != 2 || len(r.LeftoverResources) != 0 || run.sleeps != 1 {
+	if r.Outcome != "match" || !r.Matched || r.Expected != 8 || r.Actual != 8 || r.Polls != 2 || len(r.LeftoverResources) != 0 || run.sleeps != 1 {
 		t.Fatalf("result = %+v", r)
 	}
 	want := `protoPayload.serviceName="secretmanager.googleapis.com" AND protoPayload.authenticationInfo.principalEmail="` +
@@ -295,20 +299,29 @@ func TestReconcileTimesOutOnMissingEntry(t *testing.T) {
 	}}
 	run := runReconcile(t, google)
 	missing := []callCount{{callKey{"GetSecret", secretName("missing"), "NOT_FOUND"}, 1}}
-	if run.code != 1 || run.result.Matched || run.result.Polls != 7 || fmt.Sprint(run.result.MissingInCloudLogs) != fmt.Sprint(missing) {
+	if run.code != 4 || run.err != nil || run.result.Outcome != "incomplete" || run.result.Matched ||
+		run.result.Polls != 7 || !slices.Equal(run.result.MissingInCloudLogs, missing) {
 		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 	}
 }
 
 func TestReconcileUnexpectedEntry(t *testing.T) {
-	google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any {
-		return [][]map[string]any{append(matchingEntries(), entry("9", "GetSecret", secretName("a"), 0))}
-	}}
-	run := runReconcile(t, google, "-wait", "0s")
-	want := []callCount{{callKey{"GetSecret", secretName("a"), "OK"}, 1}}
-	if run.code != 1 || run.result.Matched || fmt.Sprint(run.result.UnexpectedInCloudLogs) != fmt.Sprint(want) ||
-		len(run.result.MissingInCloudLogs) != 0 {
-		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	for _, tc := range []struct{ name, secretBody string }{
+		{"listed resources", ""},
+		{"could not list resources", `{"secrets":{}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			google := &fakeGoogle{t: t, secretBody: tc.secretBody, logPages: func(int) [][]map[string]any {
+				return [][]map[string]any{append(matchingEntries(), entry("9", "GetSecret", secretName("a"), 0))}
+			}}
+			run := runReconcile(t, google)
+			want := []callCount{{callKey{"GetSecret", secretName("a"), "OK"}, 1}}
+			if run.code != 1 || (run.err != nil) != (tc.secretBody != "") || run.result.Outcome != "mismatch" ||
+				run.result.Polls != 1 || run.result.Matched || !slices.Equal(run.result.UnexpectedInCloudLogs, want) ||
+				len(run.result.MissingInCloudLogs) != 0 {
+				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+			}
+		})
 	}
 }
 
@@ -316,7 +329,8 @@ func TestReconcileLeftoverSecret(t *testing.T) {
 	leftover := "projects/123456789012/secrets/" + recRun + "-b"
 	google := &fakeGoogle{t: t, secretPages: [][]string{{"projects/123456789012/secrets/x" + recRun + "-b", leftover}}}
 	run := runReconcile(t, google)
-	if run.code != 1 || !run.result.Matched || fmt.Sprint(run.result.LeftoverResources) != fmt.Sprint([]string{leftover}) {
+	if run.code != 4 || run.err != nil || run.result.Outcome != "incomplete" ||
+		!run.result.Matched || !slices.Equal(run.result.LeftoverResources, []string{leftover}) {
 		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 	}
 }
@@ -332,7 +346,7 @@ func TestReconcilePaging(t *testing.T) {
 		secretPages: [][]string{{"projects/123456789012/secrets/other"}, {leftover}},
 	}
 	run := runReconcile(t, google)
-	if run.code != 1 || !run.result.Matched || run.result.Actual != 8 || fmt.Sprint(run.result.LeftoverResources) != fmt.Sprint([]string{leftover}) {
+	if run.code != 4 || !run.result.Matched || run.result.Actual != 8 || !slices.Equal(run.result.LeftoverResources, []string{leftover}) {
 		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 	}
 }
@@ -347,8 +361,8 @@ func TestReconcileStatusCodeMapping(t *testing.T) {
 	run := runReconcile(t, google, "-wait", "0s")
 	missing := []callCount{{callKey{"GetSecret", secretName("missing"), "NOT_FOUND"}, 1}}
 	unexpected := []callCount{{callKey{"GetSecret", secretName("missing"), "OK"}, 1}}
-	if run.code != 1 || fmt.Sprint(run.result.MissingInCloudLogs) != fmt.Sprint(missing) ||
-		fmt.Sprint(run.result.UnexpectedInCloudLogs) != fmt.Sprint(unexpected) {
+	if run.code != 1 || run.result.Outcome != "mismatch" || !slices.Equal(run.result.MissingInCloudLogs, missing) ||
+		!slices.Equal(run.result.UnexpectedInCloudLogs, unexpected) {
 		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 	}
 }
@@ -380,6 +394,12 @@ func TestReconcileDeduplicatesInsertID(t *testing.T) {
 }
 
 func TestReconcileMalformedResponses(t *testing.T) {
+	t.Run("cannot list resources after matching calls", func(t *testing.T) {
+		run := runReconcile(t, &fakeGoogle{t: t, secretBody: `{"secrets":{}}`})
+		if run.code != 2 || run.err == nil || run.result.Outcome != "" {
+			t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+		}
+	})
 	for name, body := range map[string]string{
 		"not JSON":       `{"entries": [`,
 		"string status":  `{"entries": [{"protoPayload": {"methodName": "x.GetSecret", "status": {"code": "5"}}}]}`,
@@ -420,7 +440,8 @@ func TestReconcileUnmappedForwardedCalls(t *testing.T) {
 		{unmappedCall{tasksService, "CreateQueue", "location"}, 2},
 		{unmappedCall{tasksService, "GetSecret", ""}, 1},
 	}
-	if run.code != 1 || run.err != nil || run.result.Matched || !slices.Equal(run.result.UnreconciledForwarded, want) {
+	if run.code != 1 || run.err != nil || run.result.Matched || run.result.Outcome != "mismatch" ||
+		!slices.Equal(run.result.UnreconciledForwarded, want) {
 		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 	}
 }
@@ -442,7 +463,7 @@ func TestReconcileUncleanGateway(t *testing.T) {
 				path = reconcileFixture(t, "summary.json", tc.summary)
 			}
 			run := runReconcile(t, &fakeGoogle{t: t}, "-summary", path)
-			if run.code != 1 || run.err != nil || run.result.Matched || !run.result.GatewayUnclean {
+			if run.code != 1 || run.err != nil || run.result.Matched || run.result.Outcome != "mismatch" || !run.result.GatewayUnclean {
 				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 			}
 		})
@@ -464,7 +485,8 @@ func TestReconcileAuditSequence(t *testing.T) {
 	t.Run("unfinished intent", func(t *testing.T) {
 		run := runReconcile(t, &fakeGoogle{t: t}, "-audit", reconcileFixture(t, "audit.jsonl", intent+newer))
 		want := []unfinishedIntent{{1, "GetSecret", "target"}}
-		if run.code != 1 || run.err != nil || run.result.Matched || !slices.Equal(run.result.UnfinishedIntents, want) {
+		if run.code != 1 || run.err != nil || run.result.Matched || run.result.Outcome != "mismatch" ||
+			!slices.Equal(run.result.UnfinishedIntents, want) {
 			t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 		}
 	})
@@ -488,6 +510,11 @@ func TestReconcileAuditSequence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			run := runReconcile(t, &fakeGoogle{t: t}, "-audit", reconcileFixture(t, "audit.jsonl", tc.audit))
 			if run.code != 2 || run.err == nil {
+				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+			}
+			summary := reconcileFixture(t, "summary.json", `{"work_id":"test-work","audit_error":true}`)
+			run = runReconcile(t, &fakeGoogle{t: t}, "-audit", reconcileFixture(t, "audit.jsonl", tc.audit), "-summary", summary)
+			if run.code != 1 || run.err != nil || run.result.Outcome != "mismatch" || !run.result.GatewayUnclean {
 				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 			}
 		})

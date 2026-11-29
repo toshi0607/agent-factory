@@ -38,10 +38,10 @@ As a last resort, a human who has confirmed the session has stopped can delete
 
 - `work-start` sets `auth precheck failed` when Anthropic rejects the token
   exchange or denies the read-only Agents check.
-- `external` sets `external denials over threshold` when non-budget refusals
+- `external` sets `external denials over threshold` when policy refusals
   exceed the policy limit.
 - `external` sets `external reconcile mismatch` when reconciliation reports
-  a failed comparison.
+  a mismatch (exit 1).
 - An operator can set the flag explicitly with `session state stop` and a
   supplied reason and stage.
 
@@ -52,5 +52,6 @@ mode and the manual `p0-auth-check.yml` workflow run while the flag exists.
 The work, check-only, reflect, and external workflows record chained JSON Lines logs in
 `audit/<YYYY-MM>/<run_id>-<run_attempt>-<stage>.jsonl`, using the UTC month.
 The record job writes this object once and keeps a copy with its receipt as a
-workflow artifact. If the flag names the current run, the notification job
-opens or updates an issue labeled `factory:stopped`.
+workflow artifact. The notification job opens or updates an issue labeled
+`factory:stopped` when the flag names the current run and matches its attempt
+if recorded. For any other existing flag, it opens an issue only if none is open.

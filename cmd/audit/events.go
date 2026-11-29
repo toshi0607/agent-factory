@@ -18,9 +18,9 @@ type event struct {
 }
 
 type inputs struct {
-	root    *os.Root
-	err     error
-	missing []event
+	root              *os.Root
+	err               error
+	unavailableEvents []event
 }
 
 type object map[string]json.RawMessage
@@ -51,27 +51,30 @@ func (f *inputs) read(path string) (object, string, error) {
 }
 
 func (f *inputs) unavailable(logical string, err error) {
+	data := map[string]any{"file": logical}
 	if errors.Is(err, os.ErrNotExist) {
-		f.missing = append(f.missing, event{"missing", map[string]any{"file": logical}})
+		f.unavailableEvents = append(f.unavailableEvents, event{"missing", data})
 	} else {
+		f.unavailableEvents = append(f.unavailableEvents, event{"invalid", data})
 		f.err = errors.Join(f.err, fmt.Errorf("invalid %s artifact", logical))
 	}
 }
 
 func (f *inputs) json(logical string, paths ...string) (object, string) {
-	var err error
+	invalid := false
 	for _, path := range paths {
-		var fields object
-		var hash string
-		fields, hash, err = f.read(path)
-		if !errors.Is(err, os.ErrNotExist) {
-			if err != nil {
-				break
-			}
+		fields, hash, err := f.read(path)
+		if err == nil {
 			return fields, hash
 		}
+		if !errors.Is(err, os.ErrNotExist) {
+			f.unavailable(logical, err)
+			invalid = true
+		}
 	}
-	f.unavailable(logical, err)
+	if !invalid {
+		f.unavailable(logical, os.ErrNotExist)
+	}
 	return nil, ""
 }
 
@@ -144,7 +147,7 @@ func (f *inputs) stageEvents(stage string) (string, []event) {
 	case "external":
 		workID, events = f.external()
 	}
-	return workID, append(events, f.missing...)
+	return workID, append(events, f.unavailableEvents...)
 }
 
 func collectFields(collected object) map[string]any {
@@ -211,8 +214,8 @@ func (f *inputs) external() (string, []event) {
 	fields := map[string]any{}
 	copyFields[string](fields, reservation, "work_id", "month")
 	copyFields[string](fields, summary, "work_id", "month")
-	copyFields[uint64](fields, summary, "first_seq", "last_seq")
-	copyFields[bool](fields, summary, "clean_shutdown")
+	copyFields[uint64](fields, summary, "first_seq", "last_seq", "denials")
+	copyFields[bool](fields, summary, "clean_shutdown", "stop_set")
 	if categories := summary.nested("categories"); categories != nil {
 		counts := make(map[string]any, len(categories))
 		for _, category := range slices.Sorted(maps.Keys(categories)) {
@@ -232,12 +235,13 @@ func (f *inputs) external() (string, []event) {
 		}
 		fields["reserved"] = counts
 	}
-	var matched *bool
-	if json.Unmarshal(reconcile["matched"], &matched) == nil && matched != nil {
-		fields["reconcile_status"] = "mismatch"
-		if *matched {
-			fields["reconcile_status"] = "match"
-		}
+	switch outcome := reconcile.string("outcome"); outcome {
+	case "match", "mismatch", "incomplete":
+		fields["outcome"] = outcome
+	}
+	var leftovers []json.RawMessage
+	if json.Unmarshal(reconcile["leftover_resources"], &leftovers) == nil {
+		fields["leftover_resources"] = len(leftovers)
 	}
 	if hash != "" {
 		fields["audit_sha256"] = hash

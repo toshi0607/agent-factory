@@ -29,8 +29,10 @@ It reads the repository variables `FACTORY_GCP_WIF_PROVIDER`,
    Audit Logs entries by the recording service account. The counts must match
    in both directions on two consecutive polls. It then checks that no secret
    with the run prefix remains.
-   Exit 1 means a mismatch or a leftover. Exit 2 means an error, including a
-   duplicate final record or an out-of-order first occurrence of a sequence.
+   A mismatch exits 1 and triggers the stop flag. When no mismatch is known,
+   a tool error such as a duplicate final record or out-of-order sequence exits 2,
+   and missing Cloud Audit Logs entries after the full wait or leftover secrets
+   produce an incomplete result (exit 4).
 6. After settlement and reconciliation, the job fails if the gateway exited
    with a nonzero status or had to be killed.
 

@@ -132,7 +132,7 @@ func (r runner) authPrecheck(ctx context.Context) error {
 		return &exitError{exitStateError, errors.New(reason)}
 	}
 	if _, err := r.factory.Stop(ctx, reason, "work-start", ""); err != nil {
-		return &exitError{exitStopped, errors.New("factory stopped: auth precheck failed (could not write the stop flag)")}
+		return &exitError{exitStateError, errors.New("auth precheck failed: could not write the stop flag")}
 	}
 	return &exitError{exitStopped, errors.New("factory stopped: auth precheck failed")}
 }

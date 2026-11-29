@@ -13,6 +13,10 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = Path(".github/workflows/p0-external.yml")
 RECONCILE_WORKFLOW = Path(".github/workflows/p0-reconcile.yml")
+RUN_WORKFLOW = Path(".github/workflows/p0-run.yml")
+CHECK_WORKFLOW = Path(".github/workflows/p0-check-only.yml")
+REFLECT_WORKFLOW = Path(".github/workflows/p0-reflect.yml")
+AUDIT_WORKFLOWS = (RUN_WORKFLOW, CHECK_WORKFLOW, WORKFLOW, REFLECT_WORKFLOW)
 GUARD = "always() && steps.reserve.outputs.reserved == 'true'"
 SETTLE = "Settle the reservation"
 RECONCILE = "Reconcile with Cloud Audit Logs"
@@ -116,8 +120,29 @@ def check_parsers(source, temp):
                 assert run.stderr.startswith(f"{WORKFLOW}:"), (name, parser, run.stderr)
         print(name, *codes, sep="\t")
 
-
     (temp / WORKFLOW).write_text(source)
+    for workflow in AUDIT_WORKFLOWS:
+        original = (ROOT / workflow).read_text()
+        rejected = [
+            ("audit record with continue-on-error", "        id: audit\n", "        id: audit\n        continue-on-error: true\n"),
+        ]
+        if workflow == RUN_WORKFLOW:
+            rejected.extend([
+                ("check without gate", "    needs: [start, collect, gate]\n", "    needs: [start, collect]\n"),
+                ("gate without collect", "  gate:\n    needs: collect\n", "  gate:\n    needs: start\n"),
+            ])
+        if workflow == CHECK_WORKFLOW:
+            rejected.append(("check-only without gate", "    needs: gate\n", "    needs: []\n"))
+        for name, before, after in rejected:
+            (temp / workflow).write_text(replace(original, before, after))
+            codes = []
+            for parser, env in zip(("Python", "Ruby"), envs):
+                run = subprocess.run(["bash", "scripts/check-workflows.sh"], cwd=temp, env=env, capture_output=True, text=True)
+                codes.append(run.returncode)
+                assert run.returncode == 1 and run.stderr.startswith(f"{workflow}:"), (name, parser, run.stderr)
+            print(name, *codes, sep="\t")
+        (temp / workflow).write_text(original)
+
     reconcile = (ROOT / RECONCILE_WORKFLOW).read_text()
     for name, edited, expected in (
         ("reconciliation workflow", reconcile, 0),
@@ -197,7 +222,7 @@ printf '%s\n' "$@" >> "$RUNNER_TEMP/stop-args"
 """)
     session.chmod(0o755)
     stop_args = temp / "stop-args"
-    for result in (0, 1, 2):
+    for result in (0, 1, 2, 4):
         stop_args.write_text("")
         step(RECONCILE, result, RECONCILE_STATUS=str(result), WORK_ID="work-1",
              RECORD_PROJECT="project", RECORD_PROJECT_NUMBER="1", RUN_PREFIX="run",
@@ -224,22 +249,50 @@ docker() {
     step("Run the acceptance client", 47, stub=client_stub, CLIENT_STATUS="47", **params)
 
     (external / "client.json").write_text(json.dumps({"ok": True, "cases": [{"ok": True}, {"ok": False}]}))
-    (external / "reconcile.json").write_text(json.dumps({"matched": True, "expected": 2, "actual": 2}))
-    step("Summarize the external calls")
-    report = summary.read_text()
-    for line in ("client: passed", "reconcile: matched", "client cases passed: 1", "audit log entries expected: 2"):
-        assert f"- {line}\n" in report, report
+    for outcome in ("match", "mismatch", "incomplete"):
+        (external / "reconcile.json").write_text(json.dumps({"outcome": outcome, "expected": 2, "actual": 2}))
+        summary.write_text("")
+        step("Summarize the external calls")
+        report = summary.read_text()
+        for line in ("client: passed", f"reconcile: {outcome}", "client cases passed: 1", "audit log entries expected: 2"):
+            assert f"- {line}\n" in report, report
 
     injected = "payload\n# injected heading"
     (external / "client.json").write_text(json.dumps({"ok": injected, "cases": []}))
-    (external / "reconcile.json").write_text(json.dumps({"matched": injected, "expected": "42", "actual": -1}))
+    (external / "reconcile.json").write_text(json.dumps({"outcome": injected, "expected": "42", "actual": -1}))
     summary.write_text("")
     step("Summarize the external calls")
     report = summary.read_text()
-    assert "- client: failed\n" in report and "- reconcile: mismatch\n" in report, report
+    assert "- client: failed\n" in report and "- reconcile: unavailable\n" in report, report
     assert "payload" not in report and "injected" not in report, report
     assert "entries expected:" not in report and "entries found:" not in report, report
     print("workflow run blocks: passed (stubbed Docker and timeout)")
+
+
+def check_audit_notifications(temp):
+    notify = temp / "bin" / "notify"
+    notify.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+    notify.chmod(0o755)
+    for workflow in AUDIT_WORKFLOWS:
+        config = yaml.safe_load((ROOT / workflow).read_text())
+        jobs = config["jobs"]
+        if workflow == REFLECT_WORKFLOW:
+            assert config[True]["workflow_call"]["inputs"]["audit_artifact_name"]["default"] == "p0-audit-reflect"
+        assert jobs["record"]["outputs"]["stop_present"] == "${{ steps.audit.outputs.stop_present }}"
+        step = next(step for step in jobs["notify"]["steps"] if step.get("name") == "Notify that the factory stopped")
+        for name, output in (("STOP_SET", "stop_set"), ("STAGE", "stop_set_by"), ("REASON", "stop_reason")):
+            assert step["env"][name] == "${{ needs.record.outputs." + output + " }}"
+        for stop_set in ("true", "false"):
+            env = dict(os.environ, RUNNER_TEMP=str(temp), REPO="example/repo", STAGE="work-start",
+                       REASON="auth precheck failed", RUN_URL="https://github.com/example/repo/actions/runs/123",
+                       STOP_SET=stop_set)
+            run = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, check=True)
+            expected = ["issue", "-repo", env["REPO"], "-kind", "stopped", "-stage", env["STAGE"],
+                        "-reason", env["REASON"], "-run-url", env["RUN_URL"]]
+            if stop_set == "false":
+                expected.append("-if-missing")
+            assert run.stdout.splitlines() == expected, (workflow, stop_set, run.stdout)
+    print("audit notification run blocks: passed (stubbed notify)")
 
 
 def check_reconcile_steps(temp):
@@ -282,4 +335,5 @@ if __name__ == "__main__":
         temp = Path(directory)
         check_parsers(workflow, temp)
         check_run_steps(workflow, temp)
+        check_audit_notifications(temp)
         check_reconcile_steps(temp)

@@ -569,7 +569,7 @@ jobs:
 
   notify:
     needs: record
-    if: ${{ always() && needs.record.outputs.stop_set == 'true' }}
+    if: ${{ always() && (needs.record.outputs.stop_set == 'true' || needs.record.outputs.stop_present == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -606,11 +606,17 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          STOP_SET: ${{ needs.record.outputs.stop_set }}
           STAGE: ${{ needs.record.outputs.stop_set_by }}
           REASON: ${{ needs.record.outputs.stop_reason }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          exec "$RUNNER_TEMP/bin/notify" issue -repo "$REPO" -kind stopped -stage "$STAGE" -reason "$REASON" -run-url "$RUN_URL"
+          args=()
+          if [[ "$STOP_SET" != true ]]; then
+            args+=(-if-missing)
+          fi
+          exec "$RUNNER_TEMP/bin/notify" issue -repo "$REPO" -kind stopped -stage "$STAGE" \
+            -reason "$REASON" -run-url "$RUN_URL" "${args[@]}"
 
   record:
     needs: [prepare, start, collect, gate, check, record-probe]
@@ -622,6 +628,7 @@ jobs:
       contents: read
     outputs:
       stop_set: ${{ steps.audit.outputs.stop_set }}
+      stop_present: ${{ steps.audit.outputs.stop_present }}
       stop_set_by: ${{ steps.audit.outputs.stop_set_by }}
       stop_reason: ${{ steps.audit.outputs.stop_reason }}
     steps:

@@ -137,6 +137,11 @@ if workflow_file in stage_jobs:
         fail(workflow_file, "make record need every stage job")
     if record.get("if") not in ("always()", "${{ always() }}"):
         fail(workflow_file, "run record with always()")
+    for name, dependency in (("check", "gate"), ("gate", "collect")):
+        if name in stage and dependency in stage:
+            needs = jobs[name].get("needs")
+            if needs != dependency and (not isinstance(needs, list) or dependency not in needs):
+                fail(workflow_file, f"make {name} need {dependency}")
 if workflow_file == reconcile_file:
     jobs = workflow.get("jobs")
     if not isinstance(jobs, dict) or set(jobs) != {"reconcile", "notify"}:
@@ -158,7 +163,7 @@ if workflow_file in stage_jobs or workflow_file == reconcile_file:
     parent = "reconcile" if workflow_file == reconcile_file else "record"
     if notify.get("needs") not in (parent, [parent]):
         fail(workflow_file, f"make notify need {parent}")
-    guard = "${{ always() && needs.record.outputs.stop_set == 'true' }}"
+    guard = "${{ always() && (needs.record.outputs.stop_set == 'true' || needs.record.outputs.stop_present == 'true') }}"
     if parent == "reconcile":
         guard = "${{ always() && (needs.reconcile.outputs.stop_set == 'true' || needs.reconcile.outputs.stop_present == 'true') }}"
     if notify.get("if") != guard:
@@ -273,6 +278,8 @@ for name, job in workflow["jobs"].items():
     job_dir = job.get("defaults", {}).get("run", {}).get("working-directory", default_dir)
     steps_node = mapping_value(mapping_value(jobs_node, name), "steps")
     for index, step in enumerate(job.get("steps", [])):
+        if "continue-on-error" in step and re.search(r"""\baudit["']?\s+record\b""", step.get("run", "").replace("\\\n", "")):
+            fail(workflow_file, f"remove continue-on-error from the audit record step of job {name}")
         run_node = mapping_value(steps_node.value[index], "run")
         run_line = 0 if run_node is None else run_node.start_mark.line + 1 + int(run_node.style in ("|", ">"))
         inputs = step.get("with", {})
@@ -439,6 +446,11 @@ if stage_jobs.key?(workflow_file)
   unless ["always()", "${{ always() }}"].include?(record["if"])
     abort "#{workflow_file}: run record with always()"
   end
+  {"check" => "gate", "gate" => "collect"}.each do |name, dependency|
+    if stage.include?(name) && stage.include?(dependency) && !Array(jobs[name]["needs"]).include?(dependency)
+      abort "#{workflow_file}: make #{name} need #{dependency}"
+    end
+  end
 end
 if workflow_file == reconcile_file
   jobs = workflow["jobs"]
@@ -471,7 +483,7 @@ if stage_jobs.key?(workflow_file) || workflow_file == reconcile_file
   guard = if parent == "reconcile"
             "${{ always() && (needs.reconcile.outputs.stop_set == 'true' || needs.reconcile.outputs.stop_present == 'true') }}"
           else
-            "${{ always() && needs.record.outputs.stop_set == 'true' }}"
+            "${{ always() && (needs.record.outputs.stop_set == 'true' || needs.record.outputs.stop_present == 'true') }}"
           end
   unless notify["if"] == guard
     abort "#{workflow_file}: use the stop outputs from #{parent} to guard notify"
@@ -609,6 +621,9 @@ workflow.fetch("jobs").each do |name, job|
   job_dir = job.dig("defaults", "run", "working-directory") || default_dir
   steps_node = mapping_value(mapping_value(jobs_node, name), "steps")
   job.fetch("steps", []).each_with_index do |step, index|
+    if step.key?("continue-on-error") && step.fetch("run", "").gsub("\\\n", "").match?(/\baudit["']?\s+record\b/)
+      abort "#{workflow_file}: remove continue-on-error from the audit record step of job #{name}"
+    end
     run_node = mapping_value(steps_node.children[index], "run")
     run_line = run_node ? run_node.start_line + 1 : 0
     run_line += 1 if run_node && [Psych::Nodes::Scalar::LITERAL, Psych::Nodes::Scalar::FOLDED].include?(run_node.style)

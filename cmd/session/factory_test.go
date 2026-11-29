@@ -30,6 +30,7 @@ type fakeFactory struct {
 	onCheckOnce  func()
 	record       *factorystate.InProgress
 	generation   int64
+	stopErr      error
 	endErr       error
 	calls        []string
 }
@@ -53,6 +54,9 @@ func (f *fakeFactory) Stopped(context.Context) (*factorystate.StopFlag, error) {
 
 func (f *fakeFactory) Stop(_ context.Context, reason, setBy, workID string) (bool, error) {
 	f.calls = append(f.calls, "Stop")
+	if f.stopErr != nil {
+		return false, f.stopErr
+	}
 	if f.stop != nil {
 		return true, nil
 	}

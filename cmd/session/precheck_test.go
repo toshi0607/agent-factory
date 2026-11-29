@@ -35,6 +35,7 @@ func TestStartAuthPrecheck(t *testing.T) {
 		{"OIDC forbidden", "oidc", 403, exitStateError, false, false},
 		{"unauthorized API", "api", 401, exitStopped, true, false},
 		{"forbidden API", "api", 403, exitStopped, true, false},
+		{"stop write failed", "api", 403, exitStateError, true, false},
 		{"bad API request", "api", 400, exitStateError, false, false},
 		{"rate limited API", "api", 429, exitStateError, false, false},
 		{"API unavailable", "api", 503, exitStateError, false, false},
@@ -46,6 +47,9 @@ func TestStartAuthPrecheck(t *testing.T) {
 				statePath := filepath.Join(t.TempDir(), "state.json")
 				clock := testClock()
 				store := &fakeFactory{}
+				if tc.stop && tc.exit == exitStateError {
+					store.stopErr = errors.New("private stop write error")
+				}
 				if tc.exit == exitInProgress {
 					store.record = &factorystate.InProgress{WorkID: "existing-work"}
 				}
@@ -114,7 +118,11 @@ func TestStartAuthPrecheck(t *testing.T) {
 				}
 				if tc.stop {
 					calls = append(calls, "Stop")
-					if err.Error() != "factory stopped: auth precheck failed" || store.stop == nil ||
+					if store.stopErr != nil {
+						if !strings.Contains(err.Error(), "could not write the stop flag") || store.stop != nil {
+							t.Fatalf("stop = %+v, error = %v", store.stop, err)
+						}
+					} else if err.Error() != "factory stopped: auth precheck failed" || store.stop == nil ||
 						store.stop.Reason != "auth precheck failed" || store.stop.SetBy != "work-start" || store.stop.WorkID != "" {
 						t.Fatalf("stop = %+v, error = %v", store.stop, err)
 					}

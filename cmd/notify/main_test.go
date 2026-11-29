@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 type transportFunc func(*http.Request) (*http.Response, error)
@@ -165,5 +167,35 @@ func TestNotifySanitizesTransportError(t *testing.T) {
 	}), io.Discard)
 	if err == nil || err.Error() != "GitHub request failed" {
 		t.Fatalf("transport error = %v", err)
+	}
+}
+
+func TestNotifyTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		request, budget time.Duration
+	}{
+		{"request", 11 * time.Second, 10 * time.Second},
+		{"overall", 9 * time.Second, 40 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := transportFunc(func(req *http.Request) (*http.Response, error) {
+					select {
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					case <-time.After(tc.request):
+						// Keep making requests by returning a labeled pull request.
+						return &http.Response{StatusCode: http.StatusOK,
+							Body: io.NopCloser(strings.NewReader(`[{"number":8,"pull_request":{}}]`))}, nil
+					}
+				})
+				start := time.Now()
+				err := run(t.Context(), issueArgs(), tokenEnv, transport, io.Discard)
+				if got := time.Since(start); err == nil || got != tc.budget {
+					t.Fatalf("notify returned %v after %s, want a timeout after %s", err, got, tc.budget)
+				}
+			})
+		})
 	}
 }
