@@ -18,7 +18,7 @@ import (
 )
 
 type budgetState interface {
-	gateway.StopSource
+	gateway.StopStore
 	Reserve(context.Context, string, string, map[string]int, map[string]int, factorystate.ReservationMeta) error
 	Settle(context.Context, string, string, map[string]int) (bool, error)
 }

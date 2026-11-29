@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -53,9 +54,12 @@ const (
 var responseBody = []byte("opaque upstream response")
 
 type fakeStop struct {
-	calls atomic.Int32
-	on    atomic.Bool
-	fail  atomic.Bool
+	writes   atomic.Int32
+	writeErr atomic.Bool
+	written  factorystate.StopFlag
+	calls    atomic.Int32
+	on       atomic.Bool
+	fail     atomic.Bool
 }
 
 func (f *fakeStop) Stopped(context.Context) (*factorystate.StopFlag, error) {
@@ -67,6 +71,15 @@ func (f *fakeStop) Stopped(context.Context) (*factorystate.StopFlag, error) {
 		return &factorystate.StopFlag{}, nil
 	}
 	return nil, nil
+}
+
+func (f *fakeStop) Stop(_ context.Context, reason, stage, workID string) (bool, error) {
+	f.writes.Add(1)
+	if f.writeErr.Load() {
+		return false, errors.New("private stop write error")
+	}
+	f.written = factorystate.StopFlag{Reason: reason, SetBy: stage, WorkID: workID}
+	return f.on.Swap(true), nil
 }
 
 type fakeTokens struct {
@@ -105,8 +118,14 @@ type harness struct {
 
 func newHarness(t *testing.T, budget int, reply func(grpc.ServerStream, string) error) *harness {
 	t.Helper()
+	return newHarnessWithDenialLimit(t, budget, 40, reply)
+}
+
+func newHarnessWithDenialLimit(t *testing.T, budget int, limit policy.DenialLimit, reply func(grpc.ServerStream, string) error) *harness {
+	t.Helper()
 	runtime := extpolicy.Runtime{Project: "recording-test", Run: "runtest", TestMember: "test@example.com"}
 	p := policy.Policy{External: &policy.External{
+		StopAfterDenials: limit,
 		ResourcePatterns: map[string]string{"secret": "projects/{project}/secrets/{run}-*"},
 		Budgets: policy.ExternalBudgets{
 			JobCalls: policy.CallLimits{"read": budget}, MonthlyCalls: policy.CallLimits{"read": budget},
@@ -158,7 +177,7 @@ func newHarness(t *testing.T, budget int, reply func(grpc.ServerStream, string) 
 	start := time.Now()
 	h.server, err = newServer(Config{
 		Engine: engine, Runtime: runtime, JobCalls: p.External.Budgets.JobCalls, Stop: &h.stop,
-		Tokens: &h.tokens, AuditPath: h.audit,
+		Tokens: &h.tokens, AuditPath: h.audit, StopAfterDenials: uint64(p.External.StopAfterDenials), WorkID: "work-1",
 	}, func() time.Time { return start.Add(time.Duration(h.offset.Load())) }, []grpc.DialOption{
 		grpc.WithTransportCredentials(clientTLS),
 		grpc.WithResolvers(dns),
@@ -749,5 +768,68 @@ func TestExistingAuditFileIsKept(t *testing.T) {
 	data, err := os.ReadFile(path)
 	if err != nil || strings.TrimSpace(string(data)) != "previous call" {
 		t.Fatalf("existing audit was modified: %q, %v", data, err)
+	}
+}
+
+func TestExternalDenialThreshold(t *testing.T) {
+	for _, writeFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("writeFails=%t", writeFails), func(t *testing.T) {
+			h := newHarnessWithDenialLimit(t, 1, 2, nil)
+			h.stop.writeErr.Store(writeFails)
+			request := wireName(secretName)
+			if _, err := h.call(t.Context(), getSecret, request); err != nil {
+				t.Fatal(err)
+			}
+			for range 4 {
+				_, err := h.call(t.Context(), getSecret, request)
+				assertRefusal(t, err, codes.PermissionDenied, "job-budget:read")
+			}
+			badMethod := "/" + service + "/Disabled"
+			for range 2 {
+				_, err := h.call(t.Context(), badMethod, request)
+				assertRefusal(t, err, codes.PermissionDenied, "method")
+			}
+			if h.stop.writes.Load() != 0 {
+				t.Fatal("gateway wrote stop flag at or below the denial limit")
+			}
+			_, err := h.call(t.Context(), badMethod, request)
+			assertRefusal(t, err, codes.PermissionDenied, "method")
+			for _, method := range []string{getSecret, badMethod, "/" + service + "/" + strings.Repeat("a", maxMethodBytes)} {
+				_, err := h.call(t.Context(), method, request)
+				assertRefusal(t, err, codes.Unavailable, "stopped")
+			}
+			summary, err := h.shutdown()
+			if summary.Denials != 6 || summary.StopSet == writeFails ||
+				(err != nil) != writeFails || h.stop.writes.Load() != 1 || h.tokens.calls.Load() != 1 {
+				t.Fatalf("shutdown = %+v, %v; %d stop writes, %d token requests", summary, err, h.stop.writes.Load(), h.tokens.calls.Load())
+			}
+			if !writeFails && h.stop.written != (factorystate.StopFlag{
+				Reason: "external denials over threshold", SetBy: "external", WorkID: "work-1",
+			}) {
+				t.Fatalf("wrong stop flag: %+v", h.stop.written)
+			}
+			if err != nil && strings.Contains(err.Error(), "private") {
+				t.Fatalf("shutdown leaked stop error: %v", err)
+			}
+		})
+	}
+}
+
+func TestConcurrentDenialsWriteStopOnce(t *testing.T) {
+	h := newHarnessWithDenialLimit(t, 1, 1, nil)
+	badMethod := "/" + service + "/Disabled"
+	var callers sync.WaitGroup
+	for range 12 {
+		callers.Go(func() {
+			_, err := h.call(t.Context(), badMethod, nil)
+			if code := status.Code(err); code != codes.PermissionDenied && code != codes.Unavailable {
+				t.Errorf("call = %v", err)
+			}
+		})
+	}
+	callers.Wait()
+	summary, err := h.shutdown()
+	if err != nil || summary.Denials != 12 || !summary.StopSet || h.stop.writes.Load() != 1 {
+		t.Fatalf("shutdown = %+v, %v; %d stop writes", summary, err, h.stop.writes.Load())
 	}
 }

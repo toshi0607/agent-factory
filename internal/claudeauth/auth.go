@@ -174,7 +174,7 @@ func (f *Federation) refresh(ctx context.Context) error {
 		TokenInfo
 	}
 	start := f.now()
-	if err := f.readJSON(req, "Anthropic federation exchange", &exchange, jwt, f.token); err != nil {
+	if err := f.readJSON(req, exchangeOperation, &exchange, jwt, f.token); err != nil {
 		return err
 	}
 	if !validBearer(exchange.AccessToken) || !strings.EqualFold(exchange.TokenType, "Bearer") ||
@@ -193,6 +193,30 @@ func validBearer(token string) bool {
 	return token != "" && strings.IndexFunc(token, func(r rune) bool { return r <= ' ' || r >= 127 }) == -1
 }
 
+const exchangeOperation = "Anthropic federation exchange"
+
+type httpError struct {
+	operation  string
+	status     int
+	diagnostic string
+}
+
+func (e *httpError) Error() string {
+	message := fmt.Sprintf("%s: HTTP %d", e.operation, e.status)
+	if e.diagnostic != "" {
+		return message + ": " + e.diagnostic
+	}
+	return message
+}
+
+// ExchangeRejected distinguishes Anthropic rejecting an exchange from a
+// GitHub OIDC error or an unavailable service.
+func ExchangeRejected(err error) bool {
+	e, ok := errors.AsType[*httpError](err)
+	return ok && e.operation == exchangeOperation &&
+		(e.status == http.StatusBadRequest || e.status == http.StatusUnauthorized || e.status == http.StatusForbidden)
+}
+
 func (f *Federation) readJSON(req *http.Request, operation string, out any, secrets ...string) error {
 	resp, err := f.client.Do(req)
 	if err != nil {
@@ -202,10 +226,7 @@ func (f *Federation) readJSON(req *http.Request, operation string, out any, secr
 	defer resp.Body.Close()
 	body := io.LimitReader(resp.Body, 64<<10)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if diagnostic := errorDiagnostic(body, append(secrets, f.cfg.OIDCRequestToken)...); diagnostic != "" {
-			return fmt.Errorf("%s: HTTP %d: %s", operation, resp.StatusCode, diagnostic)
-		}
-		return fmt.Errorf("%s: HTTP %d", operation, resp.StatusCode)
+		return &httpError{operation, resp.StatusCode, errorDiagnostic(body, append(secrets, f.cfg.OIDCRequestToken)...)}
 	}
 	if err := json.NewDecoder(body).Decode(out); err != nil {
 		return fmt.Errorf("%s returned invalid JSON", operation)

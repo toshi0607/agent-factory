@@ -31,6 +31,14 @@ func (f *fakeBudgetState) Stopped(context.Context) (*factorystate.StopFlag, erro
 	return f.stop, f.stopErr
 }
 
+func (f *fakeBudgetState) Stop(_ context.Context, reason, stage, workID string) (bool, error) {
+	if f.stop != nil {
+		return true, nil
+	}
+	f.stop = &factorystate.StopFlag{Reason: reason, SetBy: stage, WorkID: workID}
+	return false, nil
+}
+
 func (f *fakeBudgetState) Reserve(_ context.Context, month, workID string, counts, monthly map[string]int, meta factorystate.ReservationMeta) error {
 	f.calls = append(f.calls, "reserve")
 	f.month, f.workID, f.counts, f.monthly, f.meta = month, workID, counts, monthly, meta

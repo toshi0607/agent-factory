@@ -74,5 +74,19 @@ func FromEnv(client *http.Client) (*Store, error) {
 	if err != nil || !ok {
 		return nil, err
 	}
-	return New(cfg, client, claudeauth.ConfigFromEnv())
+	store, err := New(cfg, client, claudeauth.ConfigFromEnv())
+	if err != nil {
+		return nil, err
+	}
+	store.runID = runNumberFromEnv("GITHUB_RUN_ID")
+	store.runAttempt = runNumberFromEnv("GITHUB_RUN_ATTEMPT")
+	return store, nil
+}
+
+func runNumberFromEnv(name string) string {
+	value := os.Getenv(name)
+	if !stopRunNumber.MatchString(value) {
+		return ""
+	}
+	return value
 }

@@ -103,7 +103,7 @@ func TestParseFlags(t *testing.T) {
 func TestRunRejectsInvalidRecordingAccountBeforeListen(t *testing.T) {
 	const badAccount = "private-config-value"
 	var stdout strings.Builder
-	c := testCommands(nil, io.Discard)
+	c := testCommands(&fakeBudgetState{}, io.Discard)
 	c.stdout = &stdout
 	args := slices.Clone(requiredFlags)
 	args[slices.Index(args, "-reservation")+1] = writeReservationForMonth(t, "work-1", "2026-11")
@@ -140,7 +140,7 @@ func TestServeClaimsReservationBeforeListening(t *testing.T) {
 		{"summary write failure", true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := testCommands(nil, io.Discard)
+			c := testCommands(&fakeBudgetState{}, io.Discard)
 			// testCommands uses a local December timestamp that is still November UTC.
 			path := writeReservationForMonth(t, "work-1", "2026-11")
 			marker := path + ".serving"
@@ -179,6 +179,10 @@ func TestServeClaimsReservationBeforeListening(t *testing.T) {
 type unusedSources struct{}
 
 func (unusedSources) Stopped(context.Context) (*factorystate.StopFlag, error) { return nil, nil }
+func (unusedSources) Stop(context.Context, string, string, string) (bool, error) {
+	panic("stop flag unexpectedly set")
+}
+
 func (unusedSources) Token(context.Context) (string, error) {
 	panic("default-denied call requested credentials")
 }

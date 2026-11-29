@@ -89,6 +89,9 @@ func (r runner) start(ctx context.Context, policyPath, roleName, candidate, file
 		}
 	}
 
+	if err := r.authPrecheck(ctx); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
 		return err
 	}

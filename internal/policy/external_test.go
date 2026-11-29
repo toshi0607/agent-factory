@@ -23,6 +23,9 @@ func TestOptionalExternalPolicy(t *testing.T) {
 	if err != nil || p.External == nil {
 		t.Fatalf("policy with external section: external = %+v, err = %v", p.External, err)
 	}
+	if p.External.StopAfterDenials != 40 {
+		t.Fatalf("unexpected external denial limit: %d", p.External.StopAfterDenials)
+	}
 	if p.External.Budgets.MonthlyCalls["sm-write"] != 1_000 || p.External.Budgets.JobCalls["sm-write"] != 20 {
 		t.Fatalf("unexpected external budgets: %+v", p.External.Budgets)
 	}
@@ -36,6 +39,11 @@ func TestInvalidExternalPolicies(t *testing.T) {
 	for _, tt := range []struct {
 		name, old, replacement, want string
 	}{
+		{"missing denial limit", "  stop_after_denials: 40\n", "", "stop_after_denials"},
+		{"zero denial limit", "stop_after_denials: 40", "stop_after_denials: 0", "stop_after_denials"},
+		{"negative denial limit", "stop_after_denials: 40", "stop_after_denials: -2", "stop_after_denials"},
+		{"fractional denial limit", "stop_after_denials: 40", "stop_after_denials: 40.5", "stop_after_denials"},
+		{"string denial limit", "stop_after_denials: 40", "stop_after_denials: '40'", "stop_after_denials"},
 		{"unknown external field", "external:\n", "external:\n  unexpected: true\n", "field unexpected"},
 		{"unknown budget field", "  budgets:\n", "  budgets:\n    hourly_calls: {}\n", "field hourly_calls"},
 		{"unknown method field", "        GetSecret:\n", "        GetSecret:\n          retries: 2\n", "field retries"},

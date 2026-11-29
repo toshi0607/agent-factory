@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/toshi0607/agent-factory/internal/auditlog"
 )
 
 const (
@@ -20,6 +22,9 @@ const (
 )
 
 func objectSizeLimit(name string) int {
+	if auditlog.ValidObjectName(name) {
+		return auditlog.MaxBytes
+	}
 	if suffix, ok := strings.CutPrefix(name, ledgerPrefix); ok {
 		if month, ok := strings.CutSuffix(suffix, ".json"); ok && ValidLedgerMonth(month) {
 			return maxLedgerBytes

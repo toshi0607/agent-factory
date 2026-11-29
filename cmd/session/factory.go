@@ -6,10 +6,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"regexp"
 	"time"
 
+	"github.com/toshi0607/agent-factory/internal/claudeauth"
 	"github.com/toshi0607/agent-factory/internal/factorystate"
 )
 
@@ -117,6 +119,22 @@ func (r runner) checkNotStopped(ctx context.Context) error {
 		return errFactoryStopped
 	}
 	return err
+}
+
+func (r runner) authPrecheck(ctx context.Context) error {
+	const reason = "auth precheck failed"
+	status, err := r.api.CheckAgentsOnce(ctx)
+	if err == nil {
+		return nil
+	}
+	rejected := status == http.StatusUnauthorized || status == http.StatusForbidden || claudeauth.ExchangeRejected(err)
+	if !rejected || r.factory == nil {
+		return &exitError{exitStateError, errors.New(reason)}
+	}
+	if _, err := r.factory.Stop(ctx, reason, "work-start", ""); err != nil {
+		return &exitError{exitStopped, errors.New("factory stopped: auth precheck failed (could not write the stop flag)")}
+	}
+	return &exitError{exitStopped, errors.New("factory stopped: auth precheck failed")}
 }
 
 var runNumberPattern = regexp.MustCompile(`^[0-9]+$`)

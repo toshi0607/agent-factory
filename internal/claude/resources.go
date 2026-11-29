@@ -112,8 +112,17 @@ func (r resourceID) checkID(err error) error {
 	return err
 }
 
+const checkAgentsPath = "/v1/agents?limit=1"
+
 func (c *Client) CheckAgents(ctx context.Context) (int, error) {
-	return c.json(ctx, http.MethodGet, "/v1/agents?limit=1", nil, nil)
+	return c.json(ctx, http.MethodGet, checkAgentsPath, nil, nil)
+}
+
+// CheckAgentsOnce performs the read-only authentication check without retrying.
+func (c *Client) CheckAgentsOnce(ctx context.Context) (int, error) {
+	status, _, _, err := c.requestOnce(ctx, http.MethodGet, checkAgentsPath, "", nil, -1, requestTimeout,
+		func(io.Reader) error { return nil }, nil)
+	return status, err
 }
 
 type MessagesCheck struct {

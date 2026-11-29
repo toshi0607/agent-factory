@@ -854,3 +854,71 @@ func TestAttemptTimeoutIsATransportFailure(t *testing.T) {
 		t.Fatalf("cancelled Stopped = %v, want context.Canceled", err)
 	}
 }
+
+func TestStopFlagStampsRunFromEnv(t *testing.T) {
+	for key, value := range map[string]string{
+		EnvProvider: testProvider, EnvServiceAccount: testServiceAccount, EnvBucket: testBucket,
+		"ACTIONS_ID_TOKEN_REQUEST_URL":   "https://github.example.invalid/oidc",
+		"ACTIONS_ID_TOKEN_REQUEST_TOKEN": testRequestToken, "FACTORY_COMMIT": testCommit,
+		"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2",
+	} {
+		t.Setenv(key, value)
+	}
+	f := newFake(t)
+	f.now = time.Now()
+	s, err := FromEnv(&http.Client{Transport: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GITHUB_RUN_ID", "456")
+	t.Setenv("GITHUB_RUN_ATTEMPT", "3")
+	if already, err := s.Stop(t.Context(), "test", "external", "work-1"); already || err != nil {
+		t.Fatalf("Stop = %v, %v", already, err)
+	}
+	flag, err := s.Stopped(t.Context())
+	if err != nil || flag == nil || flag.RunID != "123" || flag.RunAttempt != "2" {
+		t.Fatalf("Stopped = %+v, %v", flag, err)
+	}
+	f.objects[stopObject] = fakeObject{data: []byte(`{"reason":"old flag","set_by":"external"}`), generation: 1}
+	flag, err = s.Stopped(t.Context())
+	if err != nil || flag == nil || flag.RunID != "" || flag.RunAttempt != "" {
+		t.Fatalf("old flag = %+v, %v", flag, err)
+	}
+}
+
+func TestPutAuditIsCreateOnly(t *testing.T) {
+	f := newFake(t)
+	s := f.store(t)
+	name := "audit/2026-11/123-2-work.jsonl"
+	data := []byte(strings.Repeat("x", 1<<20))
+	for _, invalidName := range []string{stopObject, "audit/2026-11/123-2-notify.jsonl", "audit/2026-13/123-2-work.jsonl"} {
+		if created, err := s.PutAudit(t.Context(), invalidName, nil); created || err == nil {
+			t.Fatalf("accepted %q: %v, %v", invalidName, created, err)
+		}
+	}
+	if created, err := s.PutAudit(t.Context(), name, append(slices.Clone(data), 'x')); created || err == nil {
+		t.Fatalf("accepted oversized log: %v, %v", created, err)
+	}
+	if len(f.requests) != 0 {
+		t.Fatal("invalid upload reached storage")
+	}
+	if created, err := s.PutAudit(t.Context(), name, data); !created || err != nil {
+		t.Fatalf("first upload = %v, %v", created, err)
+	}
+	if created, err := s.PutAudit(t.Context(), name, []byte("changed")); created || err != nil {
+		t.Fatalf("second upload = %v, %v", created, err)
+	}
+	first := f.objects[name]
+	if len(first.data) != len(data) || !strings.Contains(strings.Join(f.requests, "\n"), "ifGenerationMatch=0&name=audit%2F") {
+		t.Fatal("audit was replaced or upload missed the create-only condition")
+	}
+	f.override = func(req *http.Request) *http.Response {
+		if req.URL.Host == "storage.googleapis.com" && req.Method == http.MethodPost {
+			return response(http.StatusForbidden, nil, "")
+		}
+		return nil
+	}
+	if created, err := s.PutAudit(t.Context(), name, nil); created || err != nil {
+		t.Fatalf("forbidden upload with existing object = %v, %v", created, err)
+	}
+}

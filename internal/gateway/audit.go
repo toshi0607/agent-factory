@@ -49,6 +49,8 @@ type Summary struct {
 	FirstSeq      uint64                    `json:"first_seq"`
 	LastSeq       uint64                    `json:"last_seq"`
 	CleanShutdown bool                      `json:"clean_shutdown"`
+	Denials       uint64                    `json:"denials"`
+	StopSet       bool                      `json:"stop_set"`
 	AuditError    bool                      `json:"audit_error,omitzero"`
 }
 

@@ -59,8 +59,14 @@ func clientFor(handler func(*http.Request) (int, string)) *http.Client {
 }
 
 func testRunner(handler func(*http.Request) (int, string), clock *fakeClock) runner {
+	client := clientFor(func(req *http.Request) (int, string) {
+		if req.Method == http.MethodGet && req.URL.RequestURI() == "/v1/agents?limit=1" {
+			return http.StatusOK, `{"data":[]}`
+		}
+		return handler(req)
+	})
 	return runner{
-		api:   claude.New("https://api.example.invalid", clientFor(handler), claudeauth.Static{Header: "X-Test-Auth", Value: "fake-placeholder"}),
+		api:   claude.New("https://api.example.invalid", client, claudeauth.Static{Header: "X-Test-Auth", Value: "fake-placeholder"}),
 		clock: clock, pollInterval: 10 * time.Second, stdout: io.Discard,
 	}
 }

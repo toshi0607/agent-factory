@@ -10,6 +10,7 @@ jobs:
     permissions:
       id-token: write
       contents: read
+      issues: write
     # Replace both FACTORY_SHA placeholders with the same factory commit SHA.
     uses: toshi0607/agent-factory/.github/workflows/p0-external.yml@FACTORY_SHA
     with:

@@ -96,7 +96,7 @@ jobs:
           go-version: '1.26.11'
           check-latest: false
           cache: false
-      - name: Build gateway and client
+      - name: Build gateway, client, and session CLI
         working-directory: factory
         env:
           CGO_ENABLED: '0'
@@ -105,6 +105,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           go build -o "$RUNNER_TEMP/bin/gateway" ./cmd/gateway
           go build -o "$RUNNER_TEMP/bin/extclient" ./cmd/extclient
+          go build -o "$RUNNER_TEMP/bin/session" ./cmd/session
           work_id="$("$RUNNER_TEMP/bin/gateway" work-id)"
           factory_commit="$(git rev-parse HEAD)"
           printf 'WORK_ID=%s\nFACTORY_COMMIT=%s\n' "$work_id" "$factory_commit" >> "$GITHUB_ENV"
@@ -133,6 +134,7 @@ jobs:
           esac
           printf 'reserved=true\n' >> "$GITHUB_OUTPUT"
           chmod 0644 "$reservation"
+          cp -- "$reservation" "$RUNNER_TEMP/external/reservation.json"
           reserved_read="$(jq -er '.reserved["sm-read"]' "$reservation")"
           reserved_write="$(jq -er '.reserved["sm-write"]' "$reservation")"
           if [[ ! "$reserved_read" =~ ^[1-9][0-9]{0,5}$ || ! "$reserved_write" =~ ^[1-9][0-9]{0,5}$ ]]; then
@@ -172,6 +174,7 @@ jobs:
             --mount type=bind,source="$RUNNER_TEMP/gateway-out",target=/out \
             -e FACTORY_GCP_WIF_PROVIDER -e FACTORY_GCP_SERVICE_ACCOUNT -e FACTORY_STATE_BUCKET \
             -e FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT -e FACTORY_COMMIT \
+            -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
             -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN \
             "$CHECK_IMAGE" /opt/factory/gateway serve -listen 0.0.0.0:8443 -listen-any \
             -policy /etc/factory/policy.yaml -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -test-member "$TEST_MEMBER" \
@@ -251,15 +254,24 @@ jobs:
         if: always() && steps.reserve.outputs.reserved == 'true'
         env:
           FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
           FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_record_service_account }}
           RECORD_PROJECT: ${{ inputs.record_project }}
           RECORD_PROJECT_NUMBER: ${{ inputs.record_project_number }}
         run: |
           set -euo pipefail
-          exec "$RUNNER_TEMP/bin/gateway" reconcile -audit "$RUNNER_TEMP/external/audit.jsonl" \
+          status=0
+          "$RUNNER_TEMP/bin/gateway" reconcile -audit "$RUNNER_TEMP/external/audit.jsonl" \
             -summary "$RUNNER_TEMP/external/summary.json" \
             -project "$RECORD_PROJECT" -project-number "$RECORD_PROJECT_NUMBER" -run "$RUN_PREFIX" \
-            -out "$RUNNER_TEMP/external/reconcile.json"
+            -out "$RUNNER_TEMP/external/reconcile.json" || status=$?
+          if [[ $status == 1 ]]; then
+            (
+              exec "$RUNNER_TEMP/bin/session" state stop -reason "external reconcile mismatch" -stage external -work-id "$WORK_ID"
+            )
+          fi
+          exit "$status"
       - name: Check the gateway exit status
         if: always() && steps.reserve.outputs.reserved == 'true'
         run: |
@@ -313,9 +325,118 @@ jobs:
           path: |
             ${{ runner.temp }}/external/audit.jsonl
             ${{ runner.temp }}/external/summary.json
+            ${{ runner.temp }}/external/reservation.json
             ${{ runner.temp }}/external/client.json
             ${{ runner.temp }}/external/reconcile.json
             ${{ runner.temp }}/external/gateway-exit
             ${{ runner.temp }}/external/gateway.log
             ${{ runner.temp }}/external/client.log
+          if-no-files-found: warn
+
+  notify:
+    needs: record
+    if: ${{ always() && needs.record.outputs.stop_set == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Validate factory ref
+        shell: bash
+        env:
+          FACTORY_REF: ${{ inputs.factory_ref }}
+        run: |
+          if [[ ! "$FACTORY_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'factory_ref must be a full lowercase commit SHA\n' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: toshi0607/agent-factory
+          ref: ${{ inputs.factory_ref }}
+          path: factory
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.26.11'
+          check-latest: false
+          cache: false
+      - name: Build notification CLI
+        working-directory: factory
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          go build -o "$RUNNER_TEMP/bin/notify" ./cmd/notify
+      - name: Notify that the factory stopped
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          STAGE: ${{ needs.record.outputs.stop_set_by }}
+          REASON: ${{ needs.record.outputs.stop_reason }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          exec "$RUNNER_TEMP/bin/notify" issue -repo "$REPO" -kind stopped -stage "$STAGE" -reason "$REASON" -run-url "$RUN_URL"
+
+  record:
+    needs: external
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      stop_set: ${{ steps.audit.outputs.stop_set }}
+      stop_set_by: ${{ steps.audit.outputs.stop_set_by }}
+      stop_reason: ${{ steps.audit.outputs.stop_reason }}
+    steps:
+      - name: Validate factory ref
+        shell: bash
+        env:
+          FACTORY_REF: ${{ inputs.factory_ref }}
+        run: |
+          if [[ ! "$FACTORY_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'factory_ref must be a full lowercase commit SHA\n' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: toshi0607/agent-factory
+          ref: ${{ inputs.factory_ref }}
+          path: factory
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.26.11'
+          check-latest: false
+          cache: false
+      - name: Build audit CLI
+        working-directory: factory
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir "$RUNNER_TEMP/bin" "$RUNNER_TEMP/audit-input"
+          go build -o "$RUNNER_TEMP/bin/audit" ./cmd/audit
+      - uses: actions/download-artifact@v8.0.2
+        continue-on-error: true
+        with:
+          name: p0-external
+          path: ${{ runner.temp }}/audit-input/p0-external
+      - name: Record the external stage
+        id: audit
+        env:
+          FACTORY_COMMIT: ${{ inputs.factory_ref }}
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+          RESULT_EXTERNAL: ${{ needs.external.result }}
+        run: |
+          exec "$RUNNER_TEMP/bin/audit" record -stage external -in "$RUNNER_TEMP/audit-input" -out "$RUNNER_TEMP/audit" \
+            -result "external=$RESULT_EXTERNAL"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: ${{ github.run_attempt == '1' && 'p0-audit' || format('{0}-{1}', 'p0-audit', github.run_attempt) }}
+          path: ${{ runner.temp }}/audit
           if-no-files-found: warn

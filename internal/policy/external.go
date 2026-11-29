@@ -10,10 +10,22 @@ import (
 )
 
 type External struct {
+	StopAfterDenials DenialLimit                `yaml:"stop_after_denials"`
 	ResourcePatterns map[string]string          `yaml:"resource_patterns"`
 	Lists            map[string][]string        `yaml:"lists"`
 	Budgets          ExternalBudgets            `yaml:"budgets"`
 	Services         map[string]ExternalService `yaml:"services"`
+}
+
+type DenialLimit int
+
+func (limit *DenialLimit) UnmarshalYAML(node *yaml.Node) error {
+	var count int
+	if node.ShortTag() != "!!int" || node.Decode(&count) != nil || count < 1 {
+		return fmt.Errorf("line %d: external.stop_after_denials must be a positive integer", node.Line)
+	}
+	*limit = DenialLimit(count)
+	return nil
 }
 
 type ExternalBudgets struct {
@@ -74,6 +86,9 @@ var (
 func (p *External) Validate() error {
 	if p == nil {
 		return nil
+	}
+	if p.StopAfterDenials < 1 {
+		return fmt.Errorf("external.stop_after_denials must be a positive integer")
 	}
 	for name, pattern := range p.ResourcePatterns {
 		if strings.TrimSpace(name) == "" {

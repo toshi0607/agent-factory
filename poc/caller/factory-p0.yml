@@ -45,6 +45,7 @@ jobs:
     permissions:
       id-token: write
       contents: read
+      issues: write
     # Replace both FACTORY_SHA placeholders with the same factory commit SHA.
     uses: toshi0607/agent-factory/.github/workflows/p0-run.yml@FACTORY_SHA
     with:
@@ -71,6 +72,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      issues: write
     # Replace both FACTORY_SHA placeholders with the same factory commit SHA.
     uses: toshi0607/agent-factory/.github/workflows/p0-reflect.yml@FACTORY_SHA
     with:
@@ -81,3 +83,4 @@ jobs:
       gcp_wif_provider: ${{ vars.FACTORY_GCP_WIF_PROVIDER }}
       gcp_reflect_service_account: ${{ vars.FACTORY_GCP_REFLECT_SERVICE_ACCOUNT }}
       state_bucket: ${{ vars.FACTORY_STATE_BUCKET }}
+      audit_artifact_name: p0-audit-reflect

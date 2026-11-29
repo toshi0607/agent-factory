@@ -33,3 +33,24 @@ If reflect fails, re-run all jobs to start a new unit of work.
 
 As a last resort, a human who has confirmed the session has stopped can delete
 `in-progress/current.json` directly.
+
+## Stop triggers and audit logs
+
+- `work-start` sets `auth precheck failed` when Anthropic rejects the token
+  exchange or denies the read-only Agents check.
+- `external` sets `external denials over threshold` when non-budget refusals
+  exceed the policy limit.
+- `external` sets `external reconcile mismatch` when reconciliation reports
+  a failed comparison.
+- An operator can set the flag explicitly with `session state stop` and a
+  supplied reason and stage.
+
+The check-only gate checks the stop flag before judging. The work gate checks
+it after collection and before judging. Recovery in `cleanup` or `release`
+mode and the manual `p0-auth-check.yml` workflow run while the flag exists.
+
+The work, check-only, reflect, and external workflows record chained JSON Lines logs in
+`audit/<YYYY-MM>/<run_id>-<run_attempt>-<stage>.jsonl`, using the UTC month.
+The record job writes this object once and keeps a copy with its receipt as a
+workflow artifact. If the flag names the current run, the notification job
+opens or updates an issue labeled `factory:stopped`.

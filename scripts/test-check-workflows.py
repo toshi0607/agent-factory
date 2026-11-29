@@ -52,7 +52,8 @@ def mutations(source):
     for flag in ("-v /var/run/docker.sock:/example.sock", "--network host", "--privileged"):
         yield f"add docker create flag {flag}", replace(source, create, f"{create} {flag}")
     yield "tab in network connect", replace(source, "docker network connect", "docker network\tconnect")
-    yield "step shell override", replace(source, "shell: bash", "shell: bash -x {0}")
+    shell = "      - name: Validate inputs\n        shell: bash"
+    yield "step shell override", replace(source, shell, shell + " -x {0}")
     pull = '        run: docker pull --quiet "$CHECK_IMAGE" >/dev/null'
     for name, command in (
         ("eval", "eval ':'"),
@@ -72,6 +73,16 @@ def mutations(source):
         yield name, replace(source, pull, body)
     yield "remove timeout", replace(source, "timeout --signal=TERM --kill-after=10 300 docker run", "docker run")
     yield "remove stdout limit", replace(source, "| head -c 1048576 > \"$RUNNER_TEMP/external/client.json\"", '> "$RUNNER_TEMP/external/client.json"')
+
+    yield "notify with OIDC", replace(source, "      issues: write\n", "      issues: write\n      id-token: write\n")
+    yield "record without always()", replace(source, "    if: ${{ always() }}\n", "")
+    job = source.index("  notify:\n")
+    yield "issues write in external", source[:job].replace(
+        "      id-token: write\n      contents: read\n",
+        "      id-token: write\n      contents: read\n      issues: write\n",
+        1,
+    ) + source[job:]
+    yield "notify without record", replace(source, "    needs: record\n", "    needs: external\n")
 
 
 def check_parsers(source, temp):
@@ -152,6 +163,26 @@ docker() {
     (external / "gateway-exit").unlink()
     step(EXIT_CHECK, 1)
     assert '-summary "$RUNNER_TEMP/external/summary.json"' in steps[RECONCILE]
+
+    bin_dir = temp / "bin"
+    bin_dir.mkdir()
+    gateway = bin_dir / "gateway"
+    gateway.write_text('#!/bin/bash\n[[ "$1" == reconcile ]] || exit 9\nexit "$RECONCILE_STATUS"\n')
+    gateway.chmod(0o755)
+    session = bin_dir / "session"
+    session.write_text("""#!/bin/bash
+[[ "$FACTORY_GCP_WIF_PROVIDER $FACTORY_GCP_SERVICE_ACCOUNT $FACTORY_STATE_BUCKET" == "provider account bucket" ]] || exit 9
+printf '%s\n' "$@" >> "$RUNNER_TEMP/stop-args"
+""")
+    session.chmod(0o755)
+    stop_args = temp / "stop-args"
+    for result in (0, 1, 2):
+        stop_args.write_text("")
+        step(RECONCILE, result, RECONCILE_STATUS=str(result), WORK_ID="work-1",
+             RECORD_PROJECT="project", RECORD_PROJECT_NUMBER="1", RUN_PREFIX="run",
+             FACTORY_GCP_WIF_PROVIDER="provider", FACTORY_GCP_SERVICE_ACCOUNT="account", FACTORY_STATE_BUCKET="bucket")
+        expected = ["state", "stop", "-reason", "external reconcile mismatch", "-stage", "external", "-work-id", "work-1"]
+        assert stop_args.read_text().splitlines() == (expected if result == 1 else [])
 
     client_stub = r'''
 timeout() {

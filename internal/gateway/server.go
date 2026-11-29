@@ -11,6 +11,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	rpccode "google.golang.org/genproto/googleapis/rpc/code"
@@ -40,17 +41,24 @@ type StopSource interface {
 	Stopped(context.Context) (*factorystate.StopFlag, error)
 }
 
+type StopStore interface {
+	StopSource
+	Stop(ctx context.Context, reason, stage, workID string) (already bool, err error)
+}
+
 type TokenSource interface {
 	Token(context.Context) (string, error)
 }
 
 type Config struct {
-	Engine    *extpolicy.Engine
-	Runtime   extpolicy.Runtime
-	JobCalls  policy.CallLimits
-	Stop      StopSource
-	Tokens    TokenSource
-	AuditPath string
+	Engine           *extpolicy.Engine
+	Runtime          extpolicy.Runtime
+	JobCalls         policy.CallLimits
+	Stop             StopStore
+	StopAfterDenials uint64
+	WorkID           string
+	Tokens           TokenSource
+	AuditPath        string
 }
 
 // Server owns the job's call counters, audit log, and upstream connections.
@@ -64,10 +72,16 @@ type Server struct {
 	upstream upstreamPool
 	slots    chan struct{}
 
-	stop      StopSource
+	stop      StopStore
 	stopGate  chan struct{}
 	stopped   bool
 	stopUntil time.Time
+
+	workID      string
+	denialLimit uint64
+	denials     atomic.Uint64
+	stopSet     atomic.Bool
+	stopFailed  atomic.Bool
 
 	countMu sync.Mutex
 	limits  policy.CallLimits
@@ -83,6 +97,9 @@ func newServer(cfg Config, now func() time.Time, dialOptions []grpc.DialOption) 
 	if cfg.Engine == nil || cfg.Stop == nil || cfg.Tokens == nil {
 		return nil, errors.New("gateway requires a policy, stop source, and token source")
 	}
+	if cfg.StopAfterDenials != 0 && !factorystate.ValidWorkID(cfg.WorkID) {
+		return nil, errors.New("gateway requires a valid work ID to set the stop flag")
+	}
 	audit, err := openAudit(cfg.AuditPath)
 	if err != nil {
 		return nil, err
@@ -92,10 +109,12 @@ func newServer(cfg Config, now func() time.Time, dialOptions []grpc.DialOption) 
 		upstream: upstreamPool{connections: make(map[string]*grpc.ClientConn), dialOptions: dialOptions},
 		slots:    make(chan struct{}, maxConnections),
 		stop:     cfg.Stop, stopGate: make(chan struct{}, 1),
+		workID: cfg.WorkID, denialLimit: cfg.StopAfterDenials,
 		limits: maps.Clone(cfg.JobCalls), calls: make(map[string]int),
 	}
 	s.grpc = grpc.NewServer(
 		grpc.UnknownServiceHandler(s.handle),
+		grpc.WaitForHandlers(true),
 		grpc.InTapHandle(limitCall),
 		grpc.ForceServerCodecV2(rawCodec{}),
 		grpc.MaxRecvMsgSize(maxRequestBytes),
@@ -156,6 +175,10 @@ func (s *Server) Shutdown(ctx context.Context) (Summary, error) {
 		<-done
 	}
 	summary, auditErr := s.audit.close()
+	summary.Denials, summary.StopSet = s.denials.Load(), s.stopSet.Load()
+	if s.stopFailed.Load() {
+		auditErr = errors.Join(auditErr, errors.New("could not set the factory stop flag"))
+	}
 	return summary, errors.Join(auditErr, s.upstream.close())
 }
 
@@ -165,6 +188,9 @@ func (s *Server) handle(_ any, stream grpc.ServerStream) error {
 	defer ctx.Value(callCancelKey{}).(context.CancelFunc)()
 
 	fullMethod, _ := grpc.MethodFromServerStream(stream)
+	if s.overDenialLimit() {
+		return s.refuse(ctx, newRecord(fullMethod[:min(len(fullMethod), maxMethodBytes)]), start, nil, codes.Unavailable, "stopped")
+	}
 	if len(fullMethod) > maxMethodBytes {
 		prefix := fullMethod[:maxMethodBytes]
 		rec := newRecord(prefix)
@@ -172,48 +198,48 @@ func (s *Server) handle(_ any, stream grpc.ServerStream) error {
 			// The cut may fall before the separator or inside the service name.
 			rec.Method = prefix
 		}
-		return s.refuse(rec, start, nil, codes.PermissionDenied, "method")
+		return s.refuse(ctx, rec, start, nil, codes.PermissionDenied, "method")
 	}
 	rec := newRecord(fullMethod)
 	var body []byte
 	if err := stream.RecvMsg(&body); err != nil {
-		return s.refuse(rec, start, nil, framingCode(err), "unary")
+		return s.refuse(ctx, rec, start, nil, framingCode(err), "unary")
 	}
 	var extra []byte
 	if err := stream.RecvMsg(&extra); !errors.Is(err, io.EOF) {
-		return s.refuse(rec, start, body, framingCode(err), "unary")
+		return s.refuse(ctx, rec, start, body, framingCode(err), "unary")
 	}
 
 	// Wait for the unary frame before checking the stop flag so a client
 	// cannot hold a negative result while delaying its half-close.
 	if rule := s.checkStop(ctx); rule != "" {
-		return s.refuse(rec, start, body, codes.Unavailable, rule)
+		return s.refuse(ctx, rec, start, body, codes.Unavailable, rule)
 	}
 	decision := s.engine.Decide(s.runtime, fullMethod, body)
 	rec.Category = decision.Category
 	rec.Resources = append(rec.Resources, decision.Resources...)
 	if !decision.Allowed {
-		return s.refuse(rec, start, body, codes.PermissionDenied, decision.RuleID)
+		return s.refuse(ctx, rec, start, body, codes.PermissionDenied, decision.RuleID)
 	}
 	if !s.takeCall(decision.Category) {
-		return s.refuse(rec, start, body, codes.PermissionDenied, "job-budget:"+decision.Category)
+		return s.recordRefusal(rec, start, body, codes.PermissionDenied, "job-budget:"+decision.Category)
 	}
 
 	// Start with an empty outgoing metadata set and retain the deadline.
 	ctx = metadata.NewOutgoingContext(ctx, nil)
 	token, err := s.tokens.Token(ctx)
 	if err != nil || token == "" {
-		return s.refuse(rec, start, body, codes.Unavailable, "credential")
+		return s.refuse(ctx, rec, start, body, codes.Unavailable, "credential")
 	}
 	conn, err := s.upstream.connection(decision.Upstream)
 	if err != nil {
-		return s.refuse(rec, start, body, codes.PermissionDenied, "upstream")
+		return s.refuse(ctx, rec, start, body, codes.PermissionDenied, "upstream")
 	}
 
 	rec.RequestSHA256, rec.RequestBytes = digest(decision.Forward), len(decision.Forward)
 	rec.Decision = intent
 	if err := s.record(&rec, start); err != nil {
-		return s.refuse(rec, start, body, codes.PermissionDenied, "audit")
+		return s.refuse(ctx, rec, start, body, codes.PermissionDenied, "audit")
 	}
 
 	var response []byte
@@ -224,6 +250,7 @@ func (s *Server) handle(_ any, stream grpc.ServerStream) error {
 		rec.ResponseSHA256, rec.ResponseBytes = digest(response), len(response)
 	}
 	if auditErr := s.record(&rec, start); auditErr != nil {
+		s.countDenial(ctx)
 		return refusal(codes.PermissionDenied, "audit")
 	}
 	if err != nil {
@@ -248,7 +275,29 @@ func (s *Server) record(rec *auditRecord, start time.Time) error {
 	return s.audit.append(rec)
 }
 
-func (s *Server) refuse(rec auditRecord, start time.Time, request []byte, code codes.Code, rule string) error {
+func (s *Server) refuse(ctx context.Context, rec auditRecord, start time.Time, request []byte, code codes.Code, rule string) error {
+	s.countDenial(ctx)
+	return s.recordRefusal(rec, start, request, code, rule)
+}
+
+func (s *Server) overDenialLimit() bool {
+	return s.denialLimit != 0 && s.denials.Load() > s.denialLimit
+}
+
+func (s *Server) countDenial(ctx context.Context) {
+	count := s.denials.Add(1)
+	if s.denialLimit == 0 || count-1 != s.denialLimit {
+		return
+	}
+	// A client canceling its RPC must not cancel the stop flag write.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	already, err := s.stop.Stop(ctx, "external denials over threshold", "external", s.workID)
+	s.stopSet.Store(err == nil && !already)
+	s.stopFailed.Store(err != nil)
+}
+
+func (s *Server) recordRefusal(rec auditRecord, start time.Time, request []byte, code codes.Code, rule string) error {
 	rule = strings.ToValidUTF8(rule[:min(len(rule), maxRuleIDBytes)], "")
 	rec.RequestSHA256, rec.RequestBytes = digest(request), len(request)
 	rec.Decision, rec.RuleID = refused, rule
@@ -269,7 +318,7 @@ func (s *Server) checkStop(ctx context.Context) string {
 	case <-ctx.Done():
 		return "stop-check"
 	}
-	if s.stopped {
+	if s.stopped || s.overDenialLimit() {
 		return "stopped"
 	}
 	if s.now().Before(s.stopUntil) {

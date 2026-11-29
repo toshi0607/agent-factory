@@ -78,6 +78,7 @@ reflect:
   protected:
     - Makefile
 external:
+  stop_after_denials: 40
   resource_patterns:
     project: "projects/{project}"
     location: "projects/{project}/locations/*"

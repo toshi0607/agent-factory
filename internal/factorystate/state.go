@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/toshi0607/agent-factory/internal/auditlog"
 	"github.com/toshi0607/agent-factory/internal/claudeauth"
 )
 
@@ -23,6 +24,7 @@ const (
 
 var (
 	stagePattern  = regexp.MustCompile(`^[a-z][a-z0-9-]{0,40}$`)
+	stopRunNumber = regexp.MustCompile(`^[0-9]*$`)
 	workIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 )
 
@@ -30,10 +32,12 @@ var (
 func ValidWorkID(id string) bool { return workIDPattern.MatchString(id) }
 
 type StopFlag struct {
-	Reason string    `json:"reason"`
-	SetBy  string    `json:"set_by"`
-	WorkID string    `json:"work_id"`
-	SetAt  time.Time `json:"set_at"`
+	Reason     string    `json:"reason"`
+	SetBy      string    `json:"set_by"`
+	WorkID     string    `json:"work_id"`
+	SetAt      time.Time `json:"set_at"`
+	RunID      string    `json:"run_id,omitempty"`
+	RunAttempt string    `json:"run_attempt,omitempty"`
 }
 
 type InProgress struct {
@@ -53,8 +57,9 @@ type InProgress struct {
 // Store reads and writes the shared state. The stop flag can only be
 // created: no method replaces or deletes it.
 type Store struct {
-	objects *objects
-	now     func() time.Time
+	objects           *objects
+	now               func() time.Time
+	runID, runAttempt string
 }
 
 // New builds a store. oidcHTTP is used only for the GitHub Actions OIDC
@@ -90,7 +95,7 @@ func (s *Store) stopped(ctx context.Context, attempts int) (*StopFlag, error) {
 		return nil, err
 	}
 	var flag StopFlag
-	if err := decodeObject(data, &flag); err != nil {
+	if err := decodeObject(data, &flag); err != nil || !stopRunNumber.MatchString(flag.RunID) || !stopRunNumber.MatchString(flag.RunAttempt) {
 		return nil, errors.New("the stop flag exists but is malformed; treat the factory as stopped")
 	}
 	return &flag, nil
@@ -108,12 +113,21 @@ func (s *Store) Stop(ctx context.Context, reason, setBy, workID string) (bool, e
 	if workID != "" && !ValidWorkID(workID) {
 		return false, errors.New("stop work ID must match " + workIDPattern.String())
 	}
-	data, err := json.Marshal(StopFlag{Reason: reason, SetBy: setBy, WorkID: workID, SetAt: s.now().UTC().Truncate(time.Second)})
+	data, err := json.Marshal(StopFlag{Reason: reason, SetBy: setBy, WorkID: workID, SetAt: s.now().UTC().Truncate(time.Second),
+		RunID: s.runID, RunAttempt: s.runAttempt})
 	if err != nil {
 		return false, errors.New("could not encode the stop flag")
 	}
 	created, err := s.objects.Create(ctx, stopObject, data)
 	return !created && err == nil, err
+}
+
+// PutAudit creates an audit object without replacing an existing object.
+func (s *Store) PutAudit(ctx context.Context, name string, data []byte) (bool, error) {
+	if !auditlog.ValidObjectName(name) {
+		return false, errors.New("invalid audit object name")
+	}
+	return s.objects.Create(ctx, name, data)
 }
 
 // Begin creates the in-progress record. When a record already exists it is

@@ -114,11 +114,13 @@ func parseFlags(args []string, getenv func(string) string) (options, error) {
 	return opts, nil
 }
 
+var errStateRequired = errors.New("factory state is required; set " +
+	factorystate.EnvProvider + ", " + factorystate.EnvServiceAccount + ", and " + factorystate.EnvBucket)
+
 func stateConfig(getenv func(string) string) (factorystate.Config, error) {
 	cfg, configured, err := factorystate.ConfigFromEnv(getenv)
 	if err == nil && !configured {
-		err = errors.New("factory state is required; set " +
-			factorystate.EnvProvider + ", " + factorystate.EnvServiceAccount + ", and " + factorystate.EnvBucket)
+		err = errStateRequired
 	}
 	return cfg, err
 }
@@ -132,11 +134,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		client: &http.Client{Transport: transport}, listen: net.Listen,
 	}
 	c.openState = func() (budgetState, error) {
-		cfg, err := stateConfig(getenv)
-		if err != nil {
-			return nil, err
+		store, err := factorystate.FromEnv(c.client)
+		if err == nil && store == nil {
+			err = errStateRequired
 		}
-		return factorystate.New(cfg, c.client, claudeauth.ConfigFromEnv())
+		return store, err
 	}
 	c.openRecord = func() (recordAPI, string, error) {
 		account := getenv(envExternalServiceAccount)
@@ -232,7 +234,7 @@ func (c commands) runServe(ctx context.Context, args []string) (int, error) {
 		return 2, errors.New("could not compile external policy")
 	}
 	oidc := claudeauth.ConfigFromEnv()
-	stop, err := factorystate.New(opts.state, c.client, oidc)
+	stop, err := c.openState()
 	if err != nil {
 		return 2, err
 	}
@@ -261,8 +263,13 @@ func (c commands) runServe(ctx context.Context, args []string) (int, error) {
 	}
 	defer listener.Close()
 
+	var denialLimit uint64
+	if p.External != nil {
+		denialLimit = uint64(p.External.StopAfterDenials)
+	}
 	server, err := gateway.New(gateway.Config{
 		Engine: engine, Runtime: opts.runtime, JobCalls: res.Reserved, Stop: stop, Tokens: tokens, AuditPath: opts.audit,
+		WorkID: res.WorkID, StopAfterDenials: denialLimit,
 	})
 	if err != nil {
 		return 2, errors.New("could not create -audit")
@@ -291,7 +298,7 @@ func serve(ctx context.Context, server *gateway.Server, listener net.Listener, r
 	summary, err := server.Shutdown(drain)
 	summary.WorkID, summary.Month = res.WorkID, res.Month
 	if err != nil {
-		serveErr = errors.Join(serveErr, errors.New("could not finish audit or close upstream connections"))
+		serveErr = errors.Join(serveErr, errors.New("could not finish gateway shutdown"))
 	}
 	if err := delivery.WriteNew(summaryPath, func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(summary)

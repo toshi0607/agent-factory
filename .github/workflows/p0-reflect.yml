@@ -29,6 +29,9 @@ on:
       state_bucket:
         type: string
         default: ''
+      audit_artifact_name:
+        type: string
+        default: p0-audit
 
 permissions: {}
 
@@ -358,3 +361,117 @@ jobs:
             printf '    Target ref: %q\n' "$TARGET_REF"
             printf '    Commit step: %s\n    Push step: %s\n' "$COMMIT_OUTCOME" "$PUSH_OUTCOME"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  notify:
+    needs: record
+    if: ${{ always() && needs.record.outputs.stop_set == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Validate factory ref
+        shell: bash
+        env:
+          FACTORY_REF: ${{ inputs.factory_ref }}
+        run: |
+          if [[ ! "$FACTORY_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'factory_ref must be a full lowercase commit SHA\n' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: toshi0607/agent-factory
+          ref: ${{ inputs.factory_ref }}
+          path: factory
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.26.11'
+          check-latest: false
+          cache: false
+      - name: Build notification CLI
+        working-directory: factory
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          go build -o "$RUNNER_TEMP/bin/notify" ./cmd/notify
+      - name: Notify that the factory stopped
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          STAGE: ${{ needs.record.outputs.stop_set_by }}
+          REASON: ${{ needs.record.outputs.stop_reason }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          exec "$RUNNER_TEMP/bin/notify" issue -repo "$REPO" -kind stopped -stage "$STAGE" -reason "$REASON" -run-url "$RUN_URL"
+
+  record:
+    needs: [gate, reflect]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      stop_set: ${{ steps.audit.outputs.stop_set }}
+      stop_set_by: ${{ steps.audit.outputs.stop_set_by }}
+      stop_reason: ${{ steps.audit.outputs.stop_reason }}
+    steps:
+      - name: Validate factory ref
+        shell: bash
+        env:
+          FACTORY_REF: ${{ inputs.factory_ref }}
+        run: |
+          if [[ ! "$FACTORY_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'factory_ref must be a full lowercase commit SHA\n' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: toshi0607/agent-factory
+          ref: ${{ inputs.factory_ref }}
+          path: factory
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.26.11'
+          check-latest: false
+          cache: false
+      - name: Build audit CLI
+        working-directory: factory
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: |
+          mkdir "$RUNNER_TEMP/bin" "$RUNNER_TEMP/audit-input"
+          go build -o "$RUNNER_TEMP/bin/audit" ./cmd/audit
+      - uses: actions/download-artifact@v8.0.2
+        continue-on-error: true
+        with:
+          name: p0-reflect
+          path: ${{ runner.temp }}/audit-input/p0-reflect
+      - name: Record the reflect stage
+        id: audit
+        env:
+          FACTORY_COMMIT: ${{ inputs.factory_ref }}
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_reflect_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+          RESULT_GATE: ${{ needs.gate.result }}
+          RESULT_REFLECT: ${{ needs.reflect.result }}
+        run: |
+          exec "$RUNNER_TEMP/bin/audit" record -stage reflect -in "$RUNNER_TEMP/audit-input" -out "$RUNNER_TEMP/audit" \
+            -result "gate=$RESULT_GATE" \
+            -result "reflect=$RESULT_REFLECT"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: ${{ github.run_attempt == '1' && inputs.audit_artifact_name || format('{0}-{1}', inputs.audit_artifact_name, github.run_attempt) }}
+          path: ${{ runner.temp }}/audit
+          if-no-files-found: warn

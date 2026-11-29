@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/toshi0607/agent-factory/internal/cfsandbox"
+	"github.com/toshi0607/agent-factory/internal/claude"
 	"github.com/toshi0607/agent-factory/internal/claudeauth"
 	"github.com/toshi0607/agent-factory/internal/delivery"
 	"github.com/toshi0607/agent-factory/poc/record"
@@ -65,6 +66,12 @@ func workerTestRunnerWithTokenLifetime(t *testing.T, clock *fakeClock, expiresIn
 				t.Fatal("Claude exchange received the wrong credential")
 			}
 			fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer","expires_in":%d}`, testAccessToken, expiresIn)
+		case "/v1/agents":
+			if req.Method != http.MethodGet || req.URL.RawQuery != "limit=1" ||
+				req.Header.Get("Authorization") != "Bearer "+testAccessToken {
+				t.Fatal("incorrect authentication precheck")
+			}
+			fmt.Fprint(w, `{"data":[]}`)
 		default:
 			if req.URL.Host != strings.TrimPrefix(testWorkerBase, "https://") ||
 				!strings.HasSuffix(req.Header.Get("Authorization"), "."+testWorkerAudience) {
@@ -85,7 +92,7 @@ func workerTestRunnerWithTokenLifetime(t *testing.T, clock *fakeClock, expiresIn
 	if err != nil {
 		t.Fatal(err)
 	}
-	return runner{worker: client, auth: auth, clock: clock, pollInterval: 10 * time.Second, stdout: io.Discard}
+	return runner{worker: client, api: claude.New(testWorkerBase, httpClient, auth), auth: auth, clock: clock, pollInterval: 10 * time.Second, stdout: io.Discard}
 }
 
 func TestWorkerSessionLifecycle(t *testing.T) {

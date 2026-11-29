@@ -28,6 +28,12 @@ import yaml
 workflow_file, verify_file = sys.argv[1:3]
 reflect_file = ".github/workflows/p0-reflect.yml"
 external_file = ".github/workflows/p0-external.yml"
+stage_jobs = {
+    ".github/workflows/p0-run.yml": {"prepare", "start", "collect", "gate", "check", "record-probe"},
+    ".github/workflows/p0-check-only.yml": {"gate", "check"},
+    reflect_file: {"gate", "reflect"},
+    external_file: {"external"},
+}
 
 def fail(file, message):
     sys.exit(f"{file}: {message}")
@@ -66,9 +72,9 @@ def has_commit(dependency):
     return (isinstance(dependency, dict) and isinstance(dependency.get("commit"), str) and
             re.fullmatch(r"sha1-[0-9a-f]{40}", dependency["commit"]) is not None)
 
-def is_locked(uses):
+def is_locked(uses, allowed=None):
     dependency = dependencies.get(uses)
-    return (uses in references and has_commit(dependency) and
+    return (uses in (references if allowed is None else allowed) and has_commit(dependency) and
             dependency.get("ref") == uses.rpartition("@")[2])
 
 references = None
@@ -104,17 +110,34 @@ if len(sys.argv) > 3:
 try:
     with open(workflow_file, encoding="utf-8") as stream:
         source = stream.read()
-        loader = (StrictLoader if workflow_file in (verify_file, reflect_file) else yaml.SafeLoader)(source)
+        loader = (StrictLoader if workflow_file == verify_file or workflow_file in stage_jobs else yaml.SafeLoader)(source)
         root = loader.get_single_node()
         workflow = loader.construct_document(root) if root is not None else None
 except (OSError, TypeError, ValueError, yaml.YAMLError):
     fail(workflow_file, "could not parse workflow YAML")
 if not isinstance(workflow, dict):
     fail(workflow_file, "define the workflow as a mapping")
-if workflow_file == reflect_file:
+if workflow_file in stage_jobs:
     jobs = workflow.get("jobs")
-    if not isinstance(jobs, dict) or set(jobs) != {"gate", "reflect"}:
-        fail(workflow_file, "define exactly the jobs gate and reflect")
+    stage = stage_jobs[workflow_file]
+    if not isinstance(jobs, dict) or set(jobs) != (stage | {"record", "notify"}):
+        fail(workflow_file, "define the stage jobs and exactly one record and notify job")
+    record, notify = jobs["record"], jobs["notify"]
+    needs = record.get("needs")
+    if isinstance(needs, str):
+        needs = [needs]
+    if not isinstance(needs, list) or len(needs) != len(stage) or set(needs) != stage:
+        fail(workflow_file, "make record need every stage job")
+    if record.get("if") not in ("always()", "${{ always() }}"):
+        fail(workflow_file, "run record with always()")
+    if notify.get("needs") not in ("record", ["record"]):
+        fail(workflow_file, "make notify need record")
+    if notify.get("if") != "${{ always() && needs.record.outputs.stop_set == 'true' }}":
+        fail(workflow_file, "run notify only when record finds this run set the stop flag")
+    notice = [step for step in notify.get("steps", []) if step.get("env", {}).get("GITHUB_TOKEN") == "${{ github.token }}"]
+    if len(notice) != 1 or not re.search(r'^\s*exec "\$RUNNER_TEMP/bin/notify" issue ', notice[0].get("run", ""), re.M):
+        fail(workflow_file, "pass the GitHub token only to the notify issue invocation")
+if workflow_file == reflect_file:
     reflect = jobs["reflect"]
     if "if" in reflect:
         fail(workflow_file, "remove the reflect job's if key")
@@ -130,8 +153,13 @@ if workflow_file == reflect_file:
         if "continue-on-error" in job:
             fail(workflow_file, f"remove continue-on-error from job {name}")
         for index, step in enumerate(job.get("steps", []), 1):
-            if "continue-on-error" in step:
+            if ("continue-on-error" in step and
+                    not (name == "record" and step.get("uses") == "actions/download-artifact@v8.0.2"
+                         and step["continue-on-error"] is True)):
                 fail(workflow_file, f"remove continue-on-error from step {index} of job {name}")
+            if (name == "record" and step.get("uses") == "actions/upload-artifact@v7.0.2"
+                    and step.get("if") == "always()"):
+                continue
             if "if" in step:
                 step_name = step.get("name")
                 # The exempt steps run last, so an exempt name cannot cover the commit or the push.
@@ -144,13 +172,10 @@ if workflow_file == reflect_file:
     token = re.compile(r"""\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\s*(?:\.\s*github_token\b|\[\s*['"]github_token['"]\s*\]))""", re.I)
     if (auth not in ("${{ github.token }}", "${{ secrets.GITHUB_TOKEN }}") or
             not re.search(r'^\s*exec "\$RUNNER_TEMP/bin/reflect" push ', pushes[0].get("run", ""), re.M) or
-            len(token.findall(source)) != 1 or len(token.findall(yaml.safe_dump(workflow))) != 1):
-        fail(workflow_file, "pass the GitHub token exactly once as GITHUB_TOKEN in the reflect push step env")
+            len(token.findall(source)) != 2 or len(token.findall(yaml.safe_dump(workflow))) != 2):
+        fail(workflow_file, "pass the GitHub token only as GITHUB_TOKEN in the reflect push and notify issue steps")
 if workflow_file == external_file:
-    jobs = workflow.get("jobs")
-    if not isinstance(jobs, dict) or len(jobs) != 1:
-        fail(workflow_file, "define exactly one job")
-    name, job = next(iter(jobs.items()))
+    name, job = "external", jobs["external"]
     if not isinstance(job, dict) or job.get("permissions") != {"id-token": "write", "contents": "read"}:
         fail(workflow_file, f"set permissions for job {name} to id-token: write and contents: read only")
     if any(key in job for key in ("if", "continue-on-error", "uses", "services", "container")):
@@ -177,8 +202,8 @@ if workflow_file == external_file:
         if step.get("shell", "bash") != "bash":
             fail(workflow_file, f"use only bash for step {index} of job {name}")
     token = re.compile(r"""\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\b)""", re.I)
-    if token.search(source) or token.search(yaml.safe_dump(workflow)):
-        fail(workflow_file, "remove secrets and GitHub token references")
+    if len(token.findall(source)) != 1 or len(token.findall(yaml.safe_dump(workflow))) != 1:
+        fail(workflow_file, "allow only the notify issue step to access the GitHub token")
 if workflow_file == verify_file:
     # Look up the literal key because YAML 1.1 resolves unquoted 'on' as a boolean.
     events_node = mapping_value(root, "on")
@@ -202,11 +227,14 @@ for name, job in workflow["jobs"].items():
     contents_write = permissions == "write-all" or isinstance(permissions, dict) and permissions.get("contents") == "write"
     actions = permissions in ("read-all", "write-all") or isinstance(permissions, dict) and permissions.get("actions") in ("read", "write")
     recovery_permissions = permissions == {"id-token": "write", "contents": "read", "actions": "read"}
+    issues_write = permissions == "write-all" or isinstance(permissions, dict) and permissions.get("issues") == "write"
     emit("job", name, str(int(oidc)), str(int(permissions == {})),
          str(int(permissions == {"contents": "read"})), str(int(actions)), str(int(recovery_permissions)),
          str(int(contents_write)), str(int(permissions == {"contents": "write"})),
          str(int(permissions == {"id-token": "write", "contents": "read"})),
-         str(int(permissions == {"id-token": "write", "contents": "write"})), job.get("uses", ""))
+         str(int(permissions == {"id-token": "write", "contents": "write", "issues": "write"})),
+         str(int(permissions == {"id-token": "write", "contents": "read", "issues": "write"})),
+         str(int(issues_write)), str(int(permissions == {"issues": "write"})), job.get("uses", ""))
     if references is not None and job.get("uses") in references:
         uses = job["uses"]
         if not is_locked(uses):
@@ -227,7 +255,8 @@ for name, job in workflow["jobs"].items():
         locked = ""
         if references is not None and "uses" in step:
             uses = uses if isinstance(uses, str) else "<non-string>"
-            locked = str(int(is_locked(uses)))
+            locked = is_locked(uses)
+            locked = str(int(locked))
             used.add(uses)
         persist = inputs.get("persist-credentials") is False
         factory = inputs.get("repository") == "toshi0607/agent-factory"
@@ -251,6 +280,13 @@ PY
 workflow_file, verify_file, lock_file, *workflow_files = ARGV
 reflect_file = ".github/workflows/p0-reflect.yml"
 external_file = ".github/workflows/p0-external.yml"
+stage_jobs = {
+  ".github/workflows/p0-run.yml" => %w[prepare start collect gate check record-probe],
+  ".github/workflows/p0-check-only.yml" => %w[gate check],
+  reflect_file => %w[gate reflect],
+  external_file => %w[external]
+}
+
 
 def emit(*values)
   abort "#{ARGV.fetch(0)}: expected string workflow fields" unless values.all? { |value| value.is_a?(String) }
@@ -341,7 +377,7 @@ end
 
 begin
   source = File.read(workflow_file, encoding: "UTF-8")
-  if [verify_file, reflect_file].include?(workflow_file)
+  if workflow_file == verify_file || stage_jobs.key?(workflow_file)
     root, loader = strict_yaml(source)
     workflow = loader.accept(root)
   else
@@ -352,11 +388,31 @@ rescue SystemCallError, Psych::Exception, ArgumentError
   abort "#{workflow_file}: could not parse workflow YAML"
 end
 abort "#{workflow_file}: define the workflow as a mapping" unless workflow.is_a?(Hash)
-if workflow_file == reflect_file
+if stage_jobs.key?(workflow_file)
   jobs = workflow["jobs"]
-  unless jobs.is_a?(Hash) && jobs.keys.sort == ["gate", "reflect"]
-    abort "#{workflow_file}: define exactly the jobs gate and reflect"
+  stage = stage_jobs.fetch(workflow_file)
+  unless jobs.is_a?(Hash) && jobs.keys.sort == (stage + %w[record notify]).sort
+    abort "#{workflow_file}: define the stage jobs and exactly one record and notify job"
   end
+  record, notify = jobs.values_at("record", "notify")
+  unless Array(record["needs"]).sort == stage.sort
+    abort "#{workflow_file}: make record need every stage job"
+  end
+  unless ["always()", "${{ always() }}"].include?(record["if"])
+    abort "#{workflow_file}: run record with always()"
+  end
+  unless ["record", ["record"]].include?(notify["needs"])
+    abort "#{workflow_file}: make notify need record"
+  end
+  unless notify["if"] == "${{ always() && needs.record.outputs.stop_set == 'true' }}"
+    abort "#{workflow_file}: run notify only when record finds this run set the stop flag"
+  end
+  notice = notify.fetch("steps", []).select { |step| step.dig("env", "GITHUB_TOKEN") == "${{ github.token }}" }
+  unless notice.size == 1 && notice.first.fetch("run", "").match?(/^\s*exec "\$RUNNER_TEMP\/bin\/notify" issue /)
+    abort "#{workflow_file}: pass the GitHub token only to the notify issue invocation"
+  end
+end
+if workflow_file == reflect_file
   reflect = jobs["reflect"]
   abort "#{workflow_file}: remove the reflect job's if key" if reflect.key?("if")
   unless ["gate", ["gate"]].include?(reflect["needs"])
@@ -372,7 +428,12 @@ if workflow_file == reflect_file
   jobs.each do |name, job|
     abort "#{workflow_file}: remove continue-on-error from job #{name}" if job.key?("continue-on-error")
     job.fetch("steps", []).each.with_index(1) do |step, index|
-      abort "#{workflow_file}: remove continue-on-error from step #{index} of job #{name}" if step.key?("continue-on-error")
+      if step.key?("continue-on-error") && !(name == "record" && step["uses"] == "actions/download-artifact@v8.0.2" &&
+                                             step["continue-on-error"] == true)
+        abort "#{workflow_file}: remove continue-on-error from step #{index} of job #{name}"
+      end
+      next if name == "record" && step["uses"] == "actions/upload-artifact@v7.0.2" && step["if"] == "always()"
+
       # The exempt steps run last, so an exempt name cannot cover the commit or the push.
       if step.key?("if") && !(name == "reflect" && step["if"] == "always()" && index > job["steps"].length - 2 &&
                               !step.key?("id") && allowed_always.delete(step["name"]))
@@ -385,14 +446,12 @@ if workflow_file == reflect_file
   token = /\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\s*(?:\.\s*github_token\b|\[\s*['"]github_token['"]\s*\]))/i
   unless ["${{ github.token }}", "${{ secrets.GITHUB_TOKEN }}"].include?(auth) &&
          pushes.first.fetch("run", "").match?(/^\s*exec "\$RUNNER_TEMP\/bin\/reflect" push /) &&
-         source.scan(token).size == 1 && workflow.to_yaml.scan(token).size == 1
-    abort "#{workflow_file}: pass the GitHub token exactly once as GITHUB_TOKEN in the reflect push step env"
+         source.scan(token).size == 2 && workflow.to_yaml.scan(token).size == 2
+    abort "#{workflow_file}: pass the GitHub token only as GITHUB_TOKEN in the reflect push and notify issue steps"
   end
 end
 if workflow_file == external_file
-  jobs = workflow["jobs"]
-  abort "#{workflow_file}: define exactly one job" unless jobs.is_a?(Hash) && jobs.size == 1
-  name, job = jobs.first
+  name, job = "external", jobs["external"]
   unless job.is_a?(Hash) && job["permissions"] == {"id-token" => "write", "contents" => "read"}
     abort "#{workflow_file}: set permissions for job #{name} to id-token: write and contents: read only"
   end
@@ -428,8 +487,8 @@ if workflow_file == external_file
     end
   end
   token = /\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\b)/i
-  if source.match?(token) || workflow.to_yaml.match?(token)
-    abort "#{workflow_file}: remove secrets and GitHub token references"
+  unless source.scan(token).size == 1 && workflow.to_yaml.scan(token).size == 1
+    abort "#{workflow_file}: allow only the notify issue step to access the GitHub token"
   end
 end
 if workflow_file == verify_file
@@ -461,12 +520,15 @@ workflow.fetch("jobs").each do |name, job|
   contents_write = permissions == "write-all" || permissions.is_a?(Hash) && permissions["contents"] == "write"
   actions = ["read-all", "write-all"].include?(permissions) || permissions.is_a?(Hash) && ["read", "write"].include?(permissions["actions"])
   recovery_permissions = permissions == {"id-token" => "write", "contents" => "read", "actions" => "read"}
+  issues_write = permissions == "write-all" || permissions.is_a?(Hash) && permissions["issues"] == "write"
   emit("job", name, oidc ? "1" : "0", permissions == {} ? "1" : "0",
        permissions == {"contents" => "read"} ? "1" : "0", actions ? "1" : "0",
        recovery_permissions ? "1" : "0", contents_write ? "1" : "0",
        permissions == {"contents" => "write"} ? "1" : "0",
        permissions == {"id-token" => "write", "contents" => "read"} ? "1" : "0",
-       permissions == {"id-token" => "write", "contents" => "write"} ? "1" : "0", job.fetch("uses", ""))
+       permissions == {"id-token" => "write", "contents" => "write", "issues" => "write"} ? "1" : "0",
+       permissions == {"id-token" => "write", "contents" => "read", "issues" => "write"} ? "1" : "0",
+       issues_write ? "1" : "0", permissions == {"issues" => "write"} ? "1" : "0", job.fetch("uses", ""))
   if references && references.include?(job["uses"])
     uses = job["uses"]
     unless locked?(uses, references, dependencies)
@@ -492,7 +554,8 @@ workflow.fetch("jobs").each do |name, job|
     locked = ""
     if references && step.key?("uses")
       uses = "<non-string>" unless uses.is_a?(String)
-      locked = locked?(uses, references, dependencies) ? "1" : "0"
+      locked = locked?(uses, references, dependencies)
+      locked = locked ? "1" : "0"
       used[uses] = true
     end
     persist = step.dig("with", "persist-credentials") == false
@@ -576,6 +639,7 @@ docker create --name p0-ext-gateway --network bridge \
   --mount type=bind,source="$RUNNER_TEMP/gateway-out",target=/out \
   -e FACTORY_GCP_WIF_PROVIDER -e FACTORY_GCP_SERVICE_ACCOUNT -e FACTORY_STATE_BUCKET \
   -e FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT -e FACTORY_COMMIT \
+  -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
   -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN \
   "$CHECK_IMAGE" /opt/factory/gateway serve -listen 0.0.0.0:8443 -listen-any \
   -policy /etc/factory/policy.yaml -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -test-member "$TEST_MEMBER" \
@@ -751,7 +815,7 @@ validate_external_docker() {
 
 validate_workflow() {
   local record name= oidc empty contents_read actions recovery_permissions uses locked persist repository factory pinned_go
-  local contents_write contents_write_only oidc_contents_read oidc_contents_write
+  local contents_write contents_write_only oidc_contents_read caller_read caller_write issues_write issues_only
   local factory_ref ref_guard checked_ref step_number script run_line directory artifact_path ref_step privileged_forbidden
   local downloads= outputs= commands output match
   local verify_job=0 verify_checkout=0 verify_runs=0
@@ -776,7 +840,10 @@ validate_workflow() {
         IFS= read -r -d '' contents_write
         IFS= read -r -d '' contents_write_only
         IFS= read -r -d '' oidc_contents_read
-        IFS= read -r -d '' oidc_contents_write
+        IFS= read -r -d '' caller_write
+        IFS= read -r -d '' caller_read
+        IFS= read -r -d '' issues_write
+        IFS= read -r -d '' issues_only
         IFS= read -r -d '' uses
         [[ ${uses%%@*} != *[[:upper:]]* ]] || fail "use a lowercase reusable workflow name in job $name"
         if [[ $file == "$verify_lockfile" ]]; then
@@ -784,20 +851,31 @@ validate_workflow() {
           verify_job=1
           [[ $contents_read == 1 ]] || fail "set permissions for job $name to contents: read"
         fi
-        if [[ $file == "$reflect_workflow" && $name == gate ]]; then
-          # The gate reads the stop flag with OIDC; it must not be able to write the repository.
-          [[ $oidc_contents_read == 1 ]] || fail "set permissions for job $name to id-token: write and contents: read only"
-        elif [[ $file == "$reflect_workflow" ]]; then
-          [[ $contents_write_only == 1 ]] || fail "set permissions for job $name to contents: write only"
-        elif [[ $file == poc/caller/factory-p0.yml && $name == reflect ]]; then
-          # A called workflow cannot exceed the caller's grant, and the gate job needs id-token.
-          [[ $oidc_contents_write == 1 ]] || fail "set permissions for job $name to contents: write and id-token: write only"
-        elif [[ $contents_write == 1 ]]; then
-          fail "grant contents: write only to the reflect workflow and its caller"
+        case "$file:$name" in
+          poc/caller/factory-p0.yml:reflect)
+            [[ $caller_write == 1 ]] || fail "grant only contents: write, id-token: write, and issues: write to job $name" ;;
+          poc/caller/factory-p0.yml:run|poc/caller/factory-p0-check.yml:check|"$external_caller":external)
+            [[ $caller_read == 1 ]] || fail "grant only contents: read, id-token: write, and issues: write to job $name" ;;
+          .github/workflows/p0-run.yml:notify|.github/workflows/p0-check-only.yml:notify|          "$reflect_workflow":notify|"$external_workflow":notify)
+            [[ $issues_only == 1 ]] || fail "grant only issues: write to job $name" ;;
+          *)
+            [[ $issues_write == 0 ]] || fail "grant issues: write only to notify and the callers that invoke it" ;;
+        esac
+        if [[ $oidc == 1 ]]; then
+          case "$file:$name" in
+            .github/workflows/p0-run.yml:start|.github/workflows/p0-run.yml:collect|            .github/workflows/p0-auth-check.yml:auth-check|.github/workflows/p0-recover.yml:recover|            "$external_workflow":external|"$external_workflow":record|            .github/workflows/p0-run.yml:gate|.github/workflows/p0-run.yml:record|            .github/workflows/p0-check-only.yml:gate|.github/workflows/p0-check-only.yml:record|            "$reflect_workflow":gate|"$reflect_workflow":record|            poc/caller/factory-p0.yml:run|poc/caller/factory-p0.yml:reflect|            poc/caller/factory-p0-check.yml:check|poc/caller/factory-p0-auth.yml:auth|            poc/caller/factory-p0-recover.yml:recover|"$external_caller":external) ;;
+            *) fail "remove id-token: write from job $name" ;;
+          esac
         fi
-        if [[ $file == "$external_workflow" || $file == "$external_caller" ]]; then
-          [[ $oidc_contents_read == 1 ]] || fail "set permissions for job $name to id-token: write and contents: read only"
-        fi
+        case "$file:$name" in
+          .github/workflows/*:gate|.github/workflows/*:record|"$external_workflow":external)
+            [[ $oidc_contents_read == 1 ]] || fail "set permissions for job $name to id-token: write and contents: read only" ;;
+          "$reflect_workflow":reflect)
+            [[ $contents_write_only == 1 ]] || fail "set permissions for job $name to contents: write only" ;;
+          poc/caller/factory-p0.yml:reflect) ;;
+          *)
+            [[ $contents_write == 0 ]] || fail "grant contents: write only to the reflect workflow and its caller" ;;
+        esac
         step_number=0
         checked_ref=0
         if [[ $file == .github/workflows/p0-recover.yml || $file == poc/caller/factory-p0-recover.yml ]]; then
@@ -805,9 +883,9 @@ validate_workflow() {
         elif [[ $actions == 1 ]]; then
           fail "grant actions access only to the recovery workflow and its caller"
         fi
-        if [[ $file == .github/workflows/p0-check-only.yml || $file == poc/caller/factory-p0-check.yml ]]; then
+        if [[ $file == .github/workflows/p0-check-only.yml && $name == check ]]; then
           [[ $contents_read == 1 ]] || fail "set check-only job permissions to contents: read"
-        elif [[ $name == check && $empty != 1 ]]; then
+        elif [[ $name == check && $file != poc/caller/factory-p0-check.yml && $empty != 1 ]]; then
           fail 'set the check job permissions to {}'
         fi
         if [[ -n $uses && ! $uses =~ $pinned ]]; then
@@ -877,8 +955,8 @@ validate_workflow() {
             esac
           fi
         fi
-        if [[ $oidc == 1 && $uses == actions/checkout@* && $factory != 1 ]]; then
-          fail "only check out toshi0607/agent-factory in OIDC job $name"
+        if [[ ( $oidc == 1 || $issues_only == 1 ) && $uses == actions/checkout@* && $factory != 1 ]]; then
+          fail "only check out toshi0607/agent-factory in privileged job $name"
         fi
         if [[ $file == .github/workflows/* && $uses == actions/checkout@* && $factory == 1 ]]; then
           [[ $factory_ref == 1 ]] || fail "use inputs.factory_ref for the factory checkout in job $name"
@@ -909,10 +987,12 @@ validate_workflow() {
         if [[ $file == "$external_workflow" ]]; then
           validate_external_docker "$script"
         fi
-        if [[ $oidc == 1 || $file == "$reflect_workflow" ]]; then
+        if [[ $oidc == 1 || $issues_only == 1 || $file == "$reflect_workflow" ]]; then
           script=${script//$'\\\n'/}
           privileged_forbidden=$forbidden
-          [[ $file != "$external_workflow" ]] || privileged_forbidden=$forbidden_external
+          if [[ $file == "$external_workflow" && $name == external ]]; then
+            privileged_forbidden=$forbidden_external
+          fi
           if [[ $script =~ $privileged_forbidden || $script =~ (^|[^[:alnum:]_.-])go[[:space:]]+-C ]]; then
             fail "move product build and execution commands out of privileged job $name"
           fi

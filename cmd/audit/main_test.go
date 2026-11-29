@@ -1,0 +1,238 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/toshi0607/agent-factory/internal/auditlog"
+	"github.com/toshi0607/agent-factory/internal/factorystate"
+)
+
+type fakeStore struct {
+	flag    *factorystate.StopFlag
+	created bool
+	object  string
+	data    []byte
+	stopErr error
+}
+
+func (f *fakeStore) Stopped(context.Context) (*factorystate.StopFlag, error) {
+	return f.flag, f.stopErr
+}
+
+func (f *fakeStore) PutAudit(_ context.Context, name string, data []byte) (bool, error) {
+	f.object, f.data = name, data
+	return f.created, nil
+}
+
+func writeFixture(t *testing.T, dir, file, value string) {
+	t.Helper()
+	path := filepath.Join(dir, file)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFixture(t *testing.T, dir, file string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func testCommand() command {
+	env := map[string]string{
+		"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_EVENT_NAME": "workflow_dispatch",
+		"GITHUB_REPOSITORY_ID": "456", "GITHUB_SHA": "abc", "FACTORY_COMMIT": "def",
+	}
+	return command{
+		getenv:    func(key string) string { return env[key] },
+		now:       func() time.Time { return time.Date(2026, 12, 1, 2, 0, 0, 0, time.FixedZone("JST", 9*3600)) },
+		openStore: func() (auditStore, error) { return nil, nil },
+		stderr:    io.Discard,
+	}
+}
+
+func runRecord(t *testing.T, cmd command, stage string, files map[string]string) ([]auditlog.Line, receipt, []byte, error) {
+	t.Helper()
+	in, out := t.TempDir(), t.TempDir()
+	for path, contents := range files {
+		writeFixture(t, in, path, contents)
+	}
+	runErr := cmd.run(t.Context(), []string{"record", "-stage", stage, "-in", in, "-out", out, "-result", "check=skipped"})
+	log := readFixture(t, out, "audit.jsonl")
+	lines, err := auditlog.Verify(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec receipt
+	if err := json.Unmarshal(readFixture(t, out, "record.json"), &rec); err != nil {
+		t.Fatal(err)
+	}
+	return lines, rec, log, runErr
+}
+
+func TestStageArtifacts(t *testing.T) {
+	const result = `{"check_passed":true,"patch_sha256":"patch","regression":{"status":"passed","log_tail":"PRIVATE"},"error":"PRIVATE","failures":[{"message":"PRIVATE"}]}`
+	const decision = `{"work_id":"work-1","role":"fixer","task":"bad task","base_commit":"base","patch_sha256":"patch","gen_patch_sha256":null,"policy_sha256":"policy","reason":"PRIVATE","paths":["PRIVATE"]}`
+	const gatewayAudit = "PRIVATE gateway audit bytes\n"
+	hash := func(data string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(data))) }
+	const job = `{"workflow_stage":"%s","event_name":"workflow_dispatch","repository_id":"456","sha":"abc","factory_commit":"def","results":{"check":"skipped"}}`
+	for _, tc := range []struct {
+		stage, id string
+		files     map[string]string
+		events    []string
+		data      []string
+	}{
+		{"work", "work-1", map[string]string{
+			"p0-state/state.json":              `{"work_id":"work-1","candidate":"managed-agents","role":"fixer","task":"bad task","base_commit":"base","factory_commit":"def","model":"claude","session_id":"session-1","environment_id":"env-1","agent_id":"agent-1","environment_request_sha256":"env-sha","agent_request_sha256":"agent-sha","budget_cents":100,"minutes_limit":10,"started_at":"2026-11-29T00:00:00Z","uploaded_file_ids":["PRIVATE"]}`,
+			"p0-collected/record.partial.json": `{"stop_reason":"unused","notes":"PRIVATE"}`,
+			"p0-record/record.json":            `{"stop_reason":"completed","usage":{"input_tokens":200,"output_tokens":10,"cache_read_input_tokens":8,"cache_creation_5m_input_tokens":5,"cache_creation_1h_input_tokens":2,"reported_cost":{"amount":"12","currency":"USD"},"web_search_requests":5},"patch":{"sha256":"patch","bytes":1024,"paths":["PRIVATE"]},"notes":"PRIVATE"}`,
+			"p0-check/checkresult.json":        result,
+		}, []string{"session_started", "session_collected", "judged"}, []string{
+			`{"work_id":"work-1","candidate":"managed-agents","role":"fixer","task":"invalid","base_commit":"base","factory_commit":"def","model":"claude","session_id":"session-1","environment_id":"env-1","agent_id":"agent-1","environment_request_sha256":"env-sha","agent_request_sha256":"agent-sha","budget_cents":100,"minutes_limit":10,"started_at":"2026-11-29T00:00:00Z"}`,
+			`{"stop_reason":"completed","input_tokens":200,"output_tokens":10,"cache_read_input_tokens":8,"cache_creation_5m_input_tokens":5,"cache_creation_1h_input_tokens":2,"reported_cost_cents":"12","patch_sha256":"patch","patch_bytes":1024}`,
+			fmt.Sprintf(`{"check_passed":true,"patch_sha256":"patch","regression_status":"passed","result_sha256":%q}`, hash(result)),
+		}},
+		{"work", "", map[string]string{
+			"p0-collected/record.partial.json": `{"work_id":"not-the-state-id","stop_reason":"cancelled","notes":"PRIVATE"}`,
+			"p0-collected/probe.log":           "PRIVATE\n",
+		}, []string{"session_collected", "missing", "missing"}, []string{
+			`{"stop_reason":"cancelled"}`, `{"file":"state"}`, `{"file":"check_result"}`,
+		}},
+		{"check", "", map[string]string{"p0-check-result/checkresult.json": result}, []string{"judged"}, []string{
+			fmt.Sprintf(`{"check_passed":true,"patch_sha256":"patch","regression_status":"passed","result_sha256":%q}`, hash(result)),
+		}},
+		{"reflect", "work-1", map[string]string{
+			"p0-reflect/decision.json": decision,
+			"p0-reflect/commit.json":   `{"commit":"head","tree":"tree","parent":"parent","target_ref":"refs/heads/main"}`,
+			"p0-reflect/push.json":     `{"pushed":true,"commit":"head","target_ref":"refs/heads/main","previous":"old","other":"PRIVATE"}`,
+		}, []string{"reflected"}, []string{
+			fmt.Sprintf(`{"work_id":"work-1","role":"fixer","task":"invalid","base_commit":"base","patch_sha256":"patch","gen_patch_sha256":null,"policy_sha256":"policy","commit":"head","tree":"tree","parent":"parent","target_ref":"refs/heads/main","pushed":true,"previous":"old","decision_sha256":%q}`, hash(decision)),
+		}},
+		{"external", "work-1", map[string]string{
+			"p0-external/summary.json":     `{"work_id":"work-1","month":"2026-11","categories":{"read":{"forwarded":2,"refused":1,"note":"PRIVATE"},"bad name":{"forwarded":0}},"first_seq":1,"last_seq":3,"clean_shutdown":true,"rules":{"PRIVATE":1}}`,
+			"p0-external/reservation.json": `{"work_id":"work-1","month":"2026-11","reserved":{"read":3}}`,
+			"p0-external/reconcile.json":   `{"matched":false,"leftover_resources":["PRIVATE"]}`,
+			"p0-external/audit.jsonl":      gatewayAudit,
+		}, []string{"external"}, []string{
+			fmt.Sprintf(`{"work_id":"work-1","month":"2026-11","categories":{"read":{"forwarded":2,"refused":1},"invalid":{"forwarded":0}},"reserved":{"read":3},"first_seq":1,"last_seq":3,"clean_shutdown":true,"reconcile_status":"mismatch","audit_sha256":%q}`, hash(gatewayAudit)),
+		}},
+		{"reflect", "", nil, []string{"missing", "missing", "missing"}, []string{
+			`{"file":"decision"}`, `{"file":"commit"}`, `{"file":"push"}`,
+		}},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			cmd := testCommand()
+			var notices strings.Builder
+			cmd.stderr = &notices
+			lines, rec, log, err := runRecord(t, cmd, tc.stage, tc.files)
+			if err != nil || !strings.Contains(notices.String(), "::notice::") {
+				t.Fatalf("record = %v, notice = %q", err, &notices)
+			}
+			if bytes.Contains(log, []byte("PRIVATE")) || bytes.Contains(log, []byte("bad task")) {
+				t.Fatalf("audit copied a disallowed value: %s", log)
+			}
+			if rec != (receipt{Object: "audit/2026-11/123-2-" + tc.stage + ".jsonl", SHA256: hash(string(log))}) {
+				t.Fatalf("record.json = %+v", rec)
+			}
+			var events []string
+			for _, line := range lines {
+				events = append(events, line.Event)
+				if line.WorkID != tc.id {
+					t.Errorf("work ID = %q, want %q on %s", line.WorkID, tc.id, line.Event)
+				}
+			}
+			wantEvents := append(append([]string{"job"}, tc.events...), "end")
+			if !slices.Equal(events, wantEvents) {
+				t.Fatalf("events = %v, want %v", events, wantEvents)
+			}
+			for i, source := range append([]string{fmt.Sprintf(job, tc.stage)}, tc.data...) {
+				var got, want any
+				if json.Unmarshal(lines[i].Data, &got) != nil || json.Unmarshal([]byte(source), &want) != nil ||
+					!reflect.DeepEqual(got, want) {
+					t.Errorf("%s data = %s, want %s", events[i], lines[i].Data, source)
+				}
+			}
+		})
+	}
+}
+
+func TestUploadAndStopOutputs(t *testing.T) {
+	for _, tc := range []struct {
+		name, runID      string
+		created, stopSet bool
+	}{
+		{"this run", "123", true, true},
+		{"other run", "456", true, false},
+		{"legacy stop", "", true, false},
+		{"already exists", "123", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFixture(t, dir, "outputs", "earlier=value\n")
+			cmd := testCommand()
+			getenv := cmd.getenv
+			cmd.getenv = func(key string) string {
+				if key == "GITHUB_OUTPUT" {
+					return filepath.Join(dir, "outputs")
+				}
+				return getenv(key)
+			}
+			rawReason := "auth%precheck failed\r\n" + strings.Repeat("X", 210)
+			store := &fakeStore{created: tc.created, flag: &factorystate.StopFlag{
+				RunID: tc.runID, RunAttempt: "1", SetBy: "work-start", Reason: rawReason,
+			}}
+			cmd.openStore = func() (auditStore, error) { return store, nil }
+			_, rec, log, err := runRecord(t, cmd, "work", nil)
+			if tc.created && err != nil || !tc.created && (err == nil || !strings.Contains(err.Error(), "already exists")) {
+				t.Fatalf("record: %v", err)
+			}
+			reason := ("authprecheck failed" + strings.Repeat("X", 210))[:200]
+			if rec.Uploaded != tc.created || rec.StopSet != tc.stopSet || rec.StopSetBy != "work-start" || rec.StopReason != reason ||
+				store.object != rec.Object || !bytes.Equal(store.data, log) {
+				t.Fatalf("unexpected upload or receipt: %+v", rec)
+			}
+			want := fmt.Sprintf("earlier=value\nstop_set=%t\nstop_set_by=work-start\nstop_reason=%s\n", tc.stopSet, reason)
+			if got := readFixture(t, dir, "outputs"); string(got) != want {
+				t.Fatalf("GitHub outputs: %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestRecordKeepsAuditOnStateError(t *testing.T) {
+	cmd := testCommand()
+	configErr := errors.New("factory state is partially configured")
+	cmd.openStore = func() (auditStore, error) { return nil, configErr }
+	_, rec, _, err := runRecord(t, cmd, "check", nil)
+	if !errors.Is(err, configErr) || rec.Uploaded {
+		t.Fatalf("receipt = %+v, error = %v", rec, err)
+	}
+}
+
+func TestInvalidJobResult(t *testing.T) {
+	cmd := testCommand()
+	for _, value := range []string{"check=passing", "=success", "bad name=success", "check=failure\nextra=true"} {
+		if err := cmd.run(t.Context(), []string{"record", "-stage", "work", "-in", t.TempDir(), "-out", t.TempDir(), "-result", value}); err == nil {
+			t.Errorf("accepted invalid job result %q", value)
+		}
+	}
+}
