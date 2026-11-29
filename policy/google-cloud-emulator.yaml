@@ -77,3 +77,92 @@ reflect:
   dependency_files: [go.mod, go.sum, go.work, go.work.sum, "**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum"]
   protected:
     - Makefile
+external:
+  resource_patterns:
+    project: "projects/{project}"
+    location: "projects/{project}/locations/*"
+    secret: "projects/{project}/secrets/{run}-*"
+    secret_version: "projects/{project}/secrets/{run}-*/versions/*"
+    queue: "projects/{project}/locations/*/queues/{run}-*"
+    task: "projects/{project}/locations/*/queues/{run}-*/tasks/{run}-*"
+  lists:
+    receiver_urls: []  # Until configured, all HTTP targets are refused.
+    test_members: ["serviceAccount:{test_member}"]
+    iam_roles: ["roles/secretmanager.secretAccessor"]
+  # The owner approved a USD 5 monthly recording budget, and these counts are expected to stay within the free tier.
+  budgets:
+    monthly_calls: {sm-write: 1000, sm-read: 3000, tasks-write: 500}
+    job_calls: {sm-write: 20, sm-read: 60, tasks-write: 10}
+  services:
+    google.cloud.secretmanager.v1.SecretManagerService:
+      upstream: secretmanager.googleapis.com:443
+      methods:
+        CreateSecret:
+          category: sm-write
+          forbidden_fields:
+            - secret.replication.user_managed.replicas.customer_managed_encryption.kms_key_name
+            - secret.replication.automatic.customer_managed_encryption.kms_key_name
+            - secret.customer_managed_encryption.kms_key_name
+            - secret.topics
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: project}
+            - {id: name, expr: 'request.parent + "/secrets/" + request.secret_id', pattern: secret}
+        GetSecret:
+          category: sm-read
+          resources:
+            - {id: name, expr: 'request.name', pattern: secret}
+        ListSecrets:
+          category: sm-read
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: project}
+        DeleteSecret:
+          category: sm-write
+          resources:
+            - {id: name, expr: 'request.name', pattern: secret}
+        AddSecretVersion:
+          category: sm-write
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: secret}
+        AccessSecretVersion:
+          category: sm-read
+          resources:
+            - {id: name, expr: 'request.name', pattern: secret_version}
+        SetIamPolicy:
+          category: sm-write
+          forbidden_fields: [policy.bindings.condition]
+          resources:
+            - {id: resource, expr: 'request.resource', pattern: secret}
+          conditions:
+            - id: iam-roles
+              expr: 'has(request.policy) && request.policy.bindings.all(b, b.role in iam_roles)'
+            - id: iam-members
+              expr: 'request.policy.bindings.all(b, b.members.all(m, m in test_members))'
+    google.cloud.tasks.v2.CloudTasks:
+      upstream: cloudtasks.googleapis.com:443
+      methods:
+        CreateQueue:
+          category: tasks-write
+          forbidden_fields: [queue.app_engine_routing_override, queue.http_target]
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: location}
+            - {id: name, expr: 'request.queue.name', pattern: queue}
+          conditions:
+            - {id: queue-parent, expr: 'request.queue.name.startsWith(request.parent + "/queues/")'}
+        DeleteQueue:
+          category: tasks-write
+          resources:
+            - {id: name, expr: 'request.name', pattern: queue}
+        CreateTask:
+          category: tasks-write
+          forbidden_fields:
+            - task.app_engine_http_request
+            - task.http_request.oidc_token
+            - task.http_request.oauth_token
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: queue}
+            - {id: name, expr: 'has(request.task.name) ? [request.task.name] : []', pattern: task}
+          conditions:
+            - id: task-parent
+              expr: '!has(request.task.name) || request.task.name.startsWith(request.parent + "/tasks/")'
+            - id: task-receiver
+              expr: 'has(request.task.http_request) && request.task.http_request.url in receiver_urls'

@@ -22,6 +22,7 @@ type Policy struct {
 	Roles     map[string]Role   `yaml:"roles"`
 	Pricing   map[string]Prices `yaml:"pricing,omitempty"`
 	Reflect   Reflect           `yaml:"reflect"`
+	External  *External         `yaml:"external,omitempty"`
 }
 
 type Product struct {
@@ -197,7 +198,10 @@ func (p Policy) validate() error {
 			return fmt.Errorf("role %q budget values must be positive", name)
 		}
 	}
-	return p.validateReflect()
+	if err := p.validateReflect(); err != nil {
+		return err
+	}
+	return p.External.Validate()
 }
 
 func validHost(host string) bool {

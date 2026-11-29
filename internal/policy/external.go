@@ -1,0 +1,154 @@
+package policy
+
+import (
+	"fmt"
+	"net"
+	"regexp"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+type External struct {
+	ResourcePatterns map[string]string          `yaml:"resource_patterns"`
+	Lists            map[string][]string        `yaml:"lists"`
+	Budgets          ExternalBudgets            `yaml:"budgets"`
+	Services         map[string]ExternalService `yaml:"services"`
+}
+
+type ExternalBudgets struct {
+	MonthlyCalls CallLimits `yaml:"monthly_calls"`
+	JobCalls     CallLimits `yaml:"job_calls"`
+}
+
+type CallLimits map[string]int
+
+// UnmarshalYAML requires integer scalars. Decoding directly into int also accepts floats.
+func (limits *CallLimits) UnmarshalYAML(node *yaml.Node) error {
+	var values map[string]yaml.Node
+	if err := node.Decode(&values); err != nil {
+		return err
+	}
+	result := make(CallLimits, len(values))
+	for category, value := range values {
+		var count int
+		if value.ShortTag() != "!!int" || value.Decode(&count) != nil || count <= 0 {
+			return fmt.Errorf("line %d: external budget for %q must be a positive integer", value.Line, category)
+		}
+		result[category] = count
+	}
+	*limits = result
+	return nil
+}
+
+type ExternalService struct {
+	Upstream string                    `yaml:"upstream"`
+	Methods  map[string]ExternalMethod `yaml:"methods"`
+}
+
+type ExternalMethod struct {
+	Category        string              `yaml:"category"`
+	Resources       []ExternalResource  `yaml:"resources"`
+	Conditions      []ExternalCondition `yaml:"conditions"`
+	ForbiddenFields []string            `yaml:"forbidden_fields"`
+}
+
+type ExternalResource struct {
+	ID      string `yaml:"id"`
+	Expr    string `yaml:"expr"`
+	Pattern string `yaml:"pattern"`
+}
+
+type ExternalCondition struct {
+	ID   string `yaml:"id"`
+	Expr string `yaml:"expr"`
+}
+
+var (
+	identifier      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	fieldPath       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
+	resourceSegment = regexp.MustCompile(`^(?:[A-Za-z0-9_.~-]|\{project\}|\{run\}|\*)+$`)
+)
+
+// Validate checks the external policy syntax without loading protobuf descriptors.
+func (p *External) Validate() error {
+	if p == nil {
+		return nil
+	}
+	for name, pattern := range p.ResourcePatterns {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("external resource pattern requires a name")
+		}
+		for segment := range strings.SplitSeq(pattern, "/") {
+			if segment == "." || segment == ".." || !resourceSegment.MatchString(segment) || strings.Count(segment, "*") > 1 {
+				return fmt.Errorf("external resource pattern %q has an invalid shape", name)
+			}
+		}
+	}
+	for name := range p.Lists {
+		if !identifier.MatchString(name) || name == "request" || name == "project" || name == "run" {
+			return fmt.Errorf("external list %q has an invalid or reserved CEL variable name", name)
+		}
+	}
+
+	categories := make(map[string]bool)
+	for name, service := range p.Services {
+		host, _, err := net.SplitHostPort(service.Upstream)
+		if err != nil || !validHost(host) || !strings.HasSuffix(host, ".googleapis.com") || service.Upstream != host+":443" {
+			return fmt.Errorf("external service %q upstream must be a .googleapis.com hostname on port 443", name)
+		}
+		for method, rules := range service.Methods {
+			if p.Budgets.MonthlyCalls[rules.Category] <= 0 || p.Budgets.JobCalls[rules.Category] <= 0 {
+				return fmt.Errorf("external service %q method %q category %q requires positive monthly_calls and job_calls", name, method, rules.Category)
+			}
+			categories[rules.Category] = true
+			if err := p.validateMethod(rules); err != nil {
+				return fmt.Errorf("external service %q method %q: %w", name, method, err)
+			}
+		}
+	}
+	for category, monthly := range p.Budgets.MonthlyCalls {
+		job := p.Budgets.JobCalls[category]
+		if strings.TrimSpace(category) == "" || !categories[category] || monthly <= 0 || job <= 0 || job > monthly {
+			return fmt.Errorf("external budget %q must be used by a method and have positive job_calls <= monthly_calls", category)
+		}
+	}
+	for category := range p.Budgets.JobCalls {
+		if !categories[category] {
+			return fmt.Errorf("external job_calls budget %q must be used by a method", category)
+		}
+	}
+	return nil
+}
+
+func (p *External) validateMethod(method ExternalMethod) error {
+	ids := make(map[string]bool)
+	checkRule := func(id, expr string) error {
+		if strings.TrimSpace(id) == "" || ids[id] || strings.TrimSpace(expr) == "" {
+			return fmt.Errorf("rule %q requires a unique id and a non-empty expr", id)
+		}
+		ids[id] = true
+		return nil
+	}
+	for _, rule := range method.Resources {
+		if err := checkRule(rule.ID, rule.Expr); err != nil {
+			return err
+		}
+		if _, ok := p.ResourcePatterns[rule.Pattern]; !ok {
+			return fmt.Errorf("resource rule %q references unknown pattern %q", rule.ID, rule.Pattern)
+		}
+	}
+	for _, rule := range method.Conditions {
+		if err := checkRule(rule.ID, rule.Expr); err != nil {
+			return err
+		}
+	}
+	forbidden := make(map[string]bool)
+	for _, path := range method.ForbiddenFields {
+		if !fieldPath.MatchString(path) || forbidden[path] {
+			return fmt.Errorf("forbidden field %q must be a unique protobuf field path", path)
+		}
+		forbidden[path] = true
+	}
+	return nil
+}
