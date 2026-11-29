@@ -239,9 +239,10 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 func writeReconcileResult(path string, result reconcileResult) (int, error) {
 	exit := 0
 	switch {
-	case result.GatewayUnclean, len(result.UnreconciledForwarded) > 0, len(result.UnfinishedIntents) > 0, len(result.UnexpectedInCloudLogs) > 0:
+	case len(result.UnreconciledForwarded) > 0, len(result.UnfinishedIntents) > 0, len(result.UnexpectedInCloudLogs) > 0:
 		result.Outcome, exit = "mismatch", 1
-	case len(result.MissingInCloudLogs) > 0, len(result.LeftoverResources) > 0:
+	// An unclean gateway alone shows only that the comparison could not run.
+	case result.GatewayUnclean, len(result.MissingInCloudLogs) > 0, len(result.LeftoverResources) > 0:
 		result.Outcome, exit = "incomplete", 4
 	default:
 		result.Outcome = "match"

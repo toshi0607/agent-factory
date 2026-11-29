@@ -463,7 +463,7 @@ func TestReconcileUncleanGateway(t *testing.T) {
 				path = reconcileFixture(t, "summary.json", tc.summary)
 			}
 			run := runReconcile(t, &fakeGoogle{t: t}, "-summary", path)
-			if run.code != 1 || run.err != nil || run.result.Matched || run.result.Outcome != "mismatch" || !run.result.GatewayUnclean {
+			if run.code != 4 || run.err != nil || run.result.Matched || run.result.Outcome != "incomplete" || !run.result.GatewayUnclean {
 				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 			}
 		})
@@ -472,7 +472,7 @@ func TestReconcileUncleanGateway(t *testing.T) {
 		dir := t.TempDir()
 		run := runReconcile(t, &fakeGoogle{t: t}, "-summary", filepath.Join(dir, "summary.json"),
 			"-audit", filepath.Join(dir, "audit.jsonl"))
-		if run.code != 1 || run.err != nil || run.result.Matched || !run.result.GatewayUnclean {
+		if run.code != 4 || run.err != nil || run.result.Matched || run.result.Outcome != "incomplete" || !run.result.GatewayUnclean {
 			t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 		}
 	})
@@ -495,7 +495,7 @@ func TestReconcileAuditSequence(t *testing.T) {
 		summary := reconcileFixture(t, "summary.json", `{"work_id":"test-work","audit_error":true}`)
 		run := runReconcile(t, &fakeGoogle{t: t}, "-audit", audit, "-summary", summary)
 		want := []unfinishedIntent{{1, "GetSecret", "target"}}
-		if run.code != 1 || run.err != nil || run.result.Matched || !run.result.GatewayUnclean ||
+		if run.code != 1 || run.err != nil || run.result.Matched || run.result.Outcome != "mismatch" || !run.result.GatewayUnclean ||
 			!slices.Equal(run.result.UnfinishedIntents, want) {
 			t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 		}
@@ -514,7 +514,7 @@ func TestReconcileAuditSequence(t *testing.T) {
 			}
 			summary := reconcileFixture(t, "summary.json", `{"work_id":"test-work","audit_error":true}`)
 			run = runReconcile(t, &fakeGoogle{t: t}, "-audit", reconcileFixture(t, "audit.jsonl", tc.audit), "-summary", summary)
-			if run.code != 1 || run.err != nil || run.result.Outcome != "mismatch" || !run.result.GatewayUnclean {
+			if run.code != 4 || run.err != nil || run.result.Outcome != "incomplete" || !run.result.GatewayUnclean {
 				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 			}
 		})

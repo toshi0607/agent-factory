@@ -8,20 +8,28 @@ first run. Set the state and Claude repository variables used by the caller.
 
 The workflow runs every six hours and can also be started manually.
 Scheduled runs skip Claude. Manual runs check it by default.
-The workflow provides 14 days of GitHub run metadata and the listing start
-time (`-runs-from`) to the CLI. When `runs_since` is earlier than the
-listing start, the run check is `partial`. The CLI reads audit objects from
-the current and previous UTC months.
+The workflow provides 14 days of GitHub run metadata, the listing start
+time (`-runs-from`), and GitHub's `total_count` for the listing
+(`-runs-total`) to the CLI. When `runs_since` is earlier than the listing
+start, or fewer runs are listed than `total_count`, the run check is
+`partial`. The CLI reads audit objects from the current and previous UTC
+months, and more months for older trailer commits (below).
 
 - Commits after the anchor are checked on main's first-parent history.
   Factory trailers must match a verified reflection record. Other commits
   must stay outside the configured paths. Pushed reflection records must
-  point to commits reachable from main. A trailer commit whose committer
-  time is before the previous UTC month is counted in
-  `commits_outside_window` and makes the commit check `partial`.
+  point to commits reachable from main. Commit IDs are compared without
+  regard to case. For a trailer commit whose committer time is outside the
+  loaded months, the CLI also reads the audit objects of the month the
+  commit time names and the following month, up to 12 extra months per
+  run. A commit that would need more, or whose time names no valid month,
+  is a `commit-without-record` finding.
 - A missing record or commit younger than 15 minutes (committer time, or
   the time on the record's audit line) is listed under `deferred` and does
-  not set the stop flag. Older ones are findings.
+  not set the stop flag. While the listing contains a run of a `work`
+  workflow that has not completed (or the listing is incomplete), the limit
+  is 60 minutes. Older ones, commits with a future committer time, and
+  records more than 15 minutes in the future are findings.
 - Runs and failures consider only `workflow_dispatch` and `schedule` runs
   on the product default branch (`-branch`, default `main`).
 - Each completed, configured run since the policy cutoff needs a verified
@@ -31,13 +39,19 @@ the current and previous UTC months.
   `not_checked`. Unrecorded reconciliation runs are counted in
   `reconcile_runs_without_audit`, and unrecorded `cancelled`, `skipped` or
   `startup_failure` runs in `runs_unrecorded_not_run`. Neither is a finding.
+  An unrecorded `cancelled` run makes the run check `partial`, because it
+  may have done work before it was cancelled.
 - A log whose run is listed under a workflow that does not own its stage
   is the finding `audit-from-wrong-workflow`. A workflow owns its mapped
   stage, and the `work` workflow also owns `reflect`. Session start events
   count only from `work` logs and reflection records only from `reflect`
-  logs. Logs of runs outside the listing are accepted.
-- The newest completed factory runs, excluding reconciliation, are checked
-  for consecutive failures.
+  logs. A log of a run that is not listed is the finding
+  `audit-from-unlisted-run` when Cloud Storage created the object at or
+  after the listing start, and its events are not used. Logs created
+  earlier, logs of the current run, and all logs when the listing is
+  incomplete are accepted.
+- The newest completed factory runs, excluding workflows mapped to
+  `reconcile`, are checked for consecutive failures.
 - The Claude check uses seven days of unarchived sessions. A verified start
   event or the in-progress record accounts for a session. The grace period
   covers sessions created while the record still has no session ID. The
@@ -52,7 +66,7 @@ The comparison excludes assigned agent and environment IDs,
 session resources (file IDs and mounts), and the initial user message.
 
 `result.json` contains the findings, deferred items, check states, counts,
-`complete` (every check `checked`), and stop status. Exit 0 means no
+`complete` (every check `checked` and nothing deferred), and stop status. Exit 0 means no
 findings, exit 1 means a mismatch, and exit 2 means an operational error,
 with `status` set to `error`. Use the exit code and check states with the
 report. A mismatch sets the stop flag. A prior stop flag is kept, and the
@@ -64,12 +78,14 @@ denied. An allowed overwrite is an operational error and sets the stop
 flag. After checks finish without operational errors, the CLI updates
 `reconcile/last-run.json` and writes the configured Cloud Monitoring point
 with status `match`, `mismatch`, or `partial` (no findings, but a check is
-`partial` or `not_checked`, as on scheduled runs that skip Claude).
+`partial` or `not_checked`, as on scheduled runs that skip Claude, or an
+item is deferred).
 
 A human can acknowledge an unrecorded change or a run of failures by
 advancing the anchor or run cutoff in policy and deleting the stop flag.
-The human moves `anchor_commit` forward at least once a month so that
-factory commits after it stay within the loaded audit months.
+Moving `anchor_commit` forward is not needed for correctness. Doing so
+regularly keeps the scanned history short and avoids reading extra audit
+months, and therefore the 12-month limit, for old trailer commits.
 
 Regenerate the action lockfile before running GitHub's lockfile check.
 The offline checker uses the already locked action versions for this workflow.

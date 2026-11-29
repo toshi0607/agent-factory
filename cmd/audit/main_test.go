@@ -274,6 +274,32 @@ func TestUploadAndStopOutputs(t *testing.T) {
 	}
 }
 
+func TestStopSetByUnknown(t *testing.T) {
+	dir := t.TempDir()
+	cmd := testCommand()
+	getenv := cmd.getenv
+	cmd.getenv = func(key string) string {
+		if key == "GITHUB_OUTPUT" {
+			return filepath.Join(dir, "outputs")
+		}
+		return getenv(key)
+	}
+	store := &fakeStore{created: true, flag: &factorystate.StopFlag{RunID: "123", RunAttempt: "2", SetBy: "%\r\n", Reason: "stopped"}}
+	cmd.openStore = func() (auditStore, error) { return store, nil }
+	lines, rec, _, err := runRecord(t, cmd, "work", nil)
+	if err != nil || rec.StopSetBy != "unknown" {
+		t.Fatalf("receipt = %+v, error = %v", rec, err)
+	}
+	if !slices.ContainsFunc(lines, func(line auditlog.Line) bool {
+		return line.Event == "stopped" && string(line.Data) == `{"reason":"stopped","set_by":"unknown"}`
+	}) {
+		t.Fatalf("stopped event = %+v", lines)
+	}
+	if got := readFixture(t, dir, "outputs"); string(got) != "stop_set=true\nstop_present=true\nstop_set_by=unknown\nstop_reason=stopped\n" {
+		t.Fatalf("GitHub outputs: %q", got)
+	}
+}
+
 func TestRecordKeepsAuditOnStateError(t *testing.T) {
 	cmd := testCommand()
 	configErr := errors.New("factory state is partially configured")

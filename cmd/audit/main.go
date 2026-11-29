@@ -167,6 +167,9 @@ func recordStop(ctx context.Context, store auditStore, rec *receipt, log *auditl
 	rec.StopPresent = true
 	rec.StopSet = stop.RunID == runID && (stop.RunAttempt == "" || stop.RunAttempt == attempt)
 	rec.StopSetBy, rec.StopReason = auditlog.SafeOutput(stop.SetBy), auditlog.SafeOutput(stop.Reason)
+	if rec.StopSetBy == "" {
+		rec.StopSetBy = "unknown"
+	}
 	if rec.StopSet {
 		err = errors.Join(err, log.Append("stopped", map[string]any{"set_by": rec.StopSetBy, "reason": rec.StopReason}))
 	}

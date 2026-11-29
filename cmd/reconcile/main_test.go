@@ -32,6 +32,7 @@ var (
 type fakeStore struct {
 	t            *testing.T
 	audits       map[string][]byte
+	created      map[string]time.Time
 	months       []string
 	current      *factorystate.InProgress
 	reread       *factorystate.InProgress
@@ -54,7 +55,7 @@ func (s *fakeStore) ListAudits(_ context.Context, month string) ([]factorystate.
 	var objects []factorystate.AuditObject
 	for name, data := range s.audits {
 		if strings.HasPrefix(name, "audit/"+month+"/") {
-			objects = append(objects, factorystate.AuditObject{Name: name, Size: int64(len(data)), Generation: 1})
+			objects = append(objects, factorystate.AuditObject{Name: name, Size: int64(len(data)), Generation: 1, Created: s.created[name]})
 		}
 	}
 	return objects, s.listErr
@@ -138,17 +139,18 @@ func (c *fakeClaude) GetEnvironment(_ context.Context, id string) (claude.Enviro
 }
 
 type fixture struct {
-	t        *testing.T
-	cmd      command
-	store    *fakeStore
-	claude   *fakeClaude
-	repo     repository
-	anchor   string
-	dir      string
-	mon      []string
-	policy   policy.Policy
-	auditAt  time.Time
-	runsFrom string
+	t         *testing.T
+	cmd       command
+	store     *fakeStore
+	claude    *fakeClaude
+	repo      repository
+	anchor    string
+	dir       string
+	mon       []string
+	policy    policy.Policy
+	auditAt   time.Time
+	runsFrom  string
+	runsTotal string
 }
 
 func (f *fixture) commitAt(at time.Time) {
@@ -159,7 +161,7 @@ func (f *fixture) commitAt(at time.Time) {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	f := &fixture{t: t, dir: t.TempDir(), repo: repository(t.TempDir()), auditAt: testNow.Add(-time.Hour), runsFrom: "2026-11-18T00:00:00Z"}
+	f := &fixture{t: t, dir: t.TempDir(), repo: repository(t.TempDir()), auditAt: testNow.Add(-time.Hour), runsFrom: "2026-11-18T00:00:00Z", runsTotal: "0"}
 	f.commitAt(testNow.Add(-time.Hour))
 	f.git("init", "-b", "main")
 	f.anchor = f.commit("README.md", "baseline")
@@ -173,7 +175,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.policy = p
 	write(t, filepath.Join(f.dir, p.Roles["fixer"].Prompt), privateText)
-	f.store = &fakeStore{t: t, audits: make(map[string][]byte)}
+	f.store = &fakeStore{t: t, audits: make(map[string][]byte), created: make(map[string]time.Time)}
 	f.claude = &fakeClaude{t: t, store: f.store}
 	f.cmd = command{
 		getenv: func(name string) string {
@@ -231,7 +233,7 @@ func (f *fixture) audit(month, id, attempt, stage, event string, data map[string
 func (f *fixture) run(sessions string) (report, bool, error) {
 	f.t.Helper()
 	mismatch, err := f.cmd.run(f.t.Context(), []string{"run", "-policy", filepath.Join(f.dir, "policy.yaml"),
-		"-product", string(f.repo), "-ref", mainTarget, "-runs", filepath.Join(f.dir, "runs.json"), "-runs-from", f.runsFrom,
+		"-product", string(f.repo), "-ref", mainTarget, "-runs", filepath.Join(f.dir, "runs.json"), "-runs-from", f.runsFrom, "-runs-total", f.runsTotal,
 		"-factory", f.dir, "-sessions", sessions, "-monitoring-project", "factory-project", "-out", f.dir})
 	var result report
 	data := read(f.t, filepath.Join(f.dir, "result.json"))

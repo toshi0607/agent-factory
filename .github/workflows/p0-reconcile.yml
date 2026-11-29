@@ -103,10 +103,14 @@ jobs:
           printf 'since=%s\n' "$since" >> "$GITHUB_OUTPUT"
           gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?created=>=${since}&per_page=100" |
             jq -s '
-              if length == 0 or any(.[]; (.workflow_runs | type) != "array")
+              if length == 0 or any(.[]; (.workflow_runs | type) != "array") or
+                (.[0].total_count | type) != "number" or .[0].total_count < 0 or .[0].total_count != (.[0].total_count | floor)
               then error("incomplete workflow run listing")
-              else [.[].workflow_runs[] | {id, run_attempt, path, event, head_branch, status, conclusion, created_at}]
-              end' > "$RUNNER_TEMP/runs.json"
+              else {total: .[0].total_count,
+                runs: [.[].workflow_runs[] | {id, run_attempt, path, event, head_branch, status, conclusion, created_at}]}
+              end' > "$RUNNER_TEMP/runs-listing.json" &&
+            jq '.runs' "$RUNNER_TEMP/runs-listing.json" > "$RUNNER_TEMP/runs.json" &&
+            printf 'total=%s\n' "$(jq '.total' "$RUNNER_TEMP/runs-listing.json")" >> "$GITHUB_OUTPUT"
       - name: Reconcile factory records
         id: reconcile
         working-directory: factory
@@ -123,13 +127,14 @@ jobs:
           MONITORING_PROJECT: ${{ inputs.monitoring_project }}
           CHECK_SESSIONS: ${{ inputs.check_sessions }}
           RUNS_FROM: ${{ steps.workflow-runs.outputs.since }}
+          RUNS_TOTAL: ${{ steps.workflow-runs.outputs.total }}
         run: |
           sessions=skip
           if [[ "$CHECK_SESSIONS" == true ]]; then
             sessions=check
           fi
           exec "$RUNNER_TEMP/bin/reconcile" run -policy policy/google-cloud-emulator.yaml \
-            -product ../product -ref "$PRODUCT_REF" -runs "$RUNNER_TEMP/runs.json" -runs-from "$RUNS_FROM" \
+            -product ../product -ref "$PRODUCT_REF" -runs "$RUNNER_TEMP/runs.json" -runs-from "$RUNS_FROM" -runs-total "$RUNS_TOTAL" \
             -factory . -sessions "$sessions" -monitoring-project "$MONITORING_PROJECT" \
             -out "$RUNNER_TEMP/reconcile"
       - name: Upload reconciliation result

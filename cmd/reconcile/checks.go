@@ -25,8 +25,24 @@ type auditIndex struct {
 	attempts  map[string][]int
 	corrupt   []string
 	wrong     []string
+	unlisted  []string
 	reflected []reflection
 	sessions  map[string]bool
+}
+
+// auditSource reads audit objects and decides which logs may be used.
+type auditSource struct {
+	store  stateStore
+	owners map[string]string
+	// checkListed is true when the run listing is readable and complete, so an
+	// absent run ID is known to be absent.
+	checkListed bool
+	listedFrom  time.Time
+	currentRun  string
+}
+
+func newAuditIndex() auditIndex {
+	return auditIndex{valid: make(map[string]bool), attempts: make(map[string][]int), sessions: make(map[string]bool)}
 }
 
 type reflection struct {
@@ -49,14 +65,15 @@ func owns(workflowStage, logStage string) bool {
 	return workflowStage == logStage || workflowStage == "work" && logStage == "reflect"
 }
 
-// loadAudits indexes verified logs. owners maps every listed run ID to the
-// stage of its workflow ("" when the workflow is not configured).
-func loadAudits(ctx context.Context, store stateStore, now time.Time, owners map[string]string) (auditIndex, int, error) {
-	index := auditIndex{valid: make(map[string]bool), attempts: make(map[string][]int), sessions: make(map[string]bool)}
+// loadAudits indexes verified logs of the previous and current months.
+// src.owners maps every listed run ID to the stage of its workflow ("" when
+// the workflow is not configured).
+func loadAudits(ctx context.Context, src auditSource, now time.Time) (auditIndex, int, error) {
+	index := newAuditIndex()
 	var objects []factorystate.AuditObject
 	for _, offset := range []int{-1, 0} {
 		month := monthStart(now).AddDate(0, offset, 0).Format(monthLayout)
-		listed, err := store.ListAudits(ctx, month)
+		listed, err := src.store.ListAudits(ctx, month)
 		if err != nil {
 			return index, len(objects), errors.New("could not list audit objects")
 		}
@@ -65,15 +82,20 @@ func loadAudits(ctx context.Context, store stateStore, now time.Time, owners map
 	if len(objects) > factorystate.MaxAuditObjects {
 		return index, len(objects), errors.New("audit listing exceeds 5000 objects across both months")
 	}
+	err := index.add(ctx, src, objects)
+	return index, len(objects), err
+}
+
+func (index *auditIndex) add(ctx context.Context, src auditSource, objects []factorystate.AuditObject) error {
 	slices.SortFunc(objects, func(a, b factorystate.AuditObject) int { return cmp.Compare(a.Name, b.Name) })
 	for _, object := range objects {
 		if !auditlog.ValidObjectName(object.Name) {
 			index.corrupt = append(index.corrupt, object.Name)
 			continue
 		}
-		data, err := store.ReadAudit(ctx, object)
+		data, err := src.store.ReadAudit(ctx, object)
 		if err != nil {
-			return index, len(objects), errors.New("could not read an audit object")
+			return errors.New("could not read an audit object")
 		}
 		lines, err := auditlog.Verify(data)
 		if err != nil || !objectMatchesLog(object.Name, lines[0]) {
@@ -86,15 +108,20 @@ func loadAudits(ctx context.Context, store stateStore, now time.Time, owners map
 			key := strings.SplitN(object.Name, "/", 3)[1] + "/" + first.RunID + "/" + first.Stage
 			index.attempts[key] = append(index.attempts[key], attempt)
 		}
-		if owner, listed := owners[first.RunID]; listed && !owns(owner, first.Stage) {
+		owner, listed := src.owners[first.RunID]
+		if listed && !owns(owner, first.Stage) {
 			index.wrong = append(index.wrong, object.Name)
+			continue
+		}
+		if !listed && src.checkListed && first.RunID != src.currentRun && !object.Created.Before(src.listedFrom) {
+			index.unlisted = append(index.unlisted, object.Name)
 			continue
 		}
 		for _, line := range lines {
 			index.addEvent(object.Name, line)
 		}
 	}
-	return index, len(objects), nil
+	return nil
 }
 
 func objectMatchesLog(name string, line auditlog.Line) bool {
@@ -136,34 +163,48 @@ type workflowRun struct {
 	CreatedAt  time.Time       `json:"created_at"`
 }
 
-// readRuns returns the completed factory runs to compare and the stage of the
-// workflow for every listed run ID.
-func readRuns(filename string, cfg policy.Reconcile, currentRun, branch string) ([]workflowRun, map[string]string, error) {
+type runListing struct {
+	// compared holds the completed factory runs to compare.
+	compared []workflowRun
+	// owners maps every listed run ID to the stage of its workflow.
+	owners map[string]string
+	listed int
+	// workActive is true when a run of a workflow mapped to work, which
+	// owns the reflect stage, has not completed.
+	workActive bool
+}
+
+// readRuns reads the workflow run listing.
+func readRuns(filename string, cfg policy.Reconcile, currentRun, branch string) (runListing, error) {
+	var listing runListing
 	f, err := os.Open(filename)
 	if err != nil {
-		return nil, nil, errors.New("could not open workflow runs JSON")
+		return listing, errors.New("could not open workflow runs JSON")
 	}
 	defer f.Close()
 	const limit = 4 << 20
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil || len(data) > limit {
-		return nil, nil, errors.New("could not read workflow runs JSON within the 4 MiB limit")
+		return listing, errors.New("could not read workflow runs JSON within the 4 MiB limit")
 	}
 	var runs []workflowRun
 	if json.Unmarshal(data, &runs) != nil || runs == nil {
-		return nil, nil, errors.New("workflow runs input must be a JSON array")
+		return listing, errors.New("workflow runs input must be a JSON array")
 	}
 	since, _ := time.Parse(time.RFC3339, cfg.RunsSince) // validated by policy.Load
 	for _, run := range runs {
 		var conclusion *string
 		if run.ID <= 0 || run.Attempt <= 0 || run.Path == "" || run.Status == "" || run.Event == "" ||
 			run.CreatedAt.IsZero() || json.Unmarshal(run.Conclusion, &conclusion) != nil {
-			return nil, nil, errors.New("workflow runs input contains an invalid run")
+			return listing, errors.New("workflow runs input contains an invalid run")
 		}
 	}
-	owners := make(map[string]string)
+	listing.listed = len(runs)
+	listing.owners = make(map[string]string)
 	for _, run := range runs {
-		owners[strconv.FormatInt(run.ID, 10)] = cfg.Workflows[path.Base(run.Path)]
+		workflowStage := cfg.Workflows[path.Base(run.Path)]
+		listing.owners[strconv.FormatInt(run.ID, 10)] = workflowStage
+		listing.workActive = listing.workActive || workflowStage == "work" && run.Status != "completed"
 	}
 	runs = slices.DeleteFunc(runs, func(run workflowRun) bool {
 		return run.Status != "completed" || run.CreatedAt.Before(since) || strconv.FormatInt(run.ID, 10) == currentRun ||
@@ -173,7 +214,8 @@ func readRuns(filename string, cfg policy.Reconcile, currentRun, branch string) 
 	slices.SortFunc(runs, func(a, b workflowRun) int {
 		return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), cmp.Compare(b.ID, a.ID), cmp.Compare(b.Attempt, a.Attempt))
 	})
-	return runs, owners, nil
+	listing.compared = runs
+	return listing, nil
 }
 
 func (r *report) addAuditFindings(index auditIndex) {
@@ -182,6 +224,9 @@ func (r *report) addAuditFindings(index auditIndex) {
 	}
 	for _, object := range index.wrong {
 		r.add("audit-from-wrong-workflow", object)
+	}
+	for _, object := range index.unlisted {
+		r.add("audit-from-unlisted-run", object)
 	}
 }
 
@@ -210,6 +255,11 @@ func (r *report) checkRuns(runs []workflowRun, index auditIndex, cfg policy.Reco
 		}
 		if conclusion == "cancelled" || conclusion == "skipped" || conclusion == "startup_failure" {
 			r.Counts["runs_unrecorded_not_run"]++
+			// A run cancelled after it started may have done work without
+			// publishing its audit.
+			if conclusion == "cancelled" {
+				r.degrade("runs", "partial")
+			}
 			continue
 		}
 		if created.Before(monthStart(now).AddDate(0, -1, 0)) || created.After(monthStart(now)) {
@@ -221,12 +271,13 @@ func (r *report) checkRuns(runs []workflowRun, index auditIndex, cfg policy.Reco
 	}
 }
 
-func (r *report) checkFailures(runs []workflowRun, threshold int) {
+func (r *report) checkFailures(runs []workflowRun, cfg policy.Reconcile) {
 	r.Checks["failures"] = "checked"
+	threshold := int(cfg.ConsecutiveFailures)
 	var latest int64
 	failures := 0
 	for _, run := range runs {
-		if path.Base(run.Path) == "factory-reconcile.yml" {
+		if cfg.Workflows[path.Base(run.Path)] == "reconcile" {
 			continue
 		}
 		var conclusion string
@@ -246,27 +297,34 @@ func (r *report) checkFailures(runs []workflowRun, threshold int) {
 }
 
 func (c command) compare(ctx context.Context, store stateStore, p policy.Policy, opt options, runID string, now time.Time, r *report) error {
-	runs, owners, runsErr := readRuns(opt.runs, *p.Reconcile, runID, opt.branch)
-	r.Counts["runs"] = len(runs)
-	index, objectCount, auditErr := loadAudits(ctx, store, now, owners)
+	listing, runsErr := readRuns(opt.runs, *p.Reconcile, runID, opt.branch)
+	r.Counts["runs"] = len(listing.compared)
+	truncated := runsErr == nil && listing.listed < opt.runsTotal
+	src := auditSource{store: store, owners: listing.owners, checkListed: runsErr == nil && !truncated,
+		listedFrom: opt.listedFrom, currentRun: runID}
+	index, objectCount, auditErr := loadAudits(ctx, src, now)
 	r.Counts["audit_objects"] = objectCount
 	var commitsErr, sessionsErr error
 	if auditErr == nil {
-		commitsErr = r.checkCommits(ctx, opt, *p.Reconcile, index.reflected, now)
+		scan := commitScan{now: now, records: index.reflected, src: src,
+			// Without a complete listing, a reflect run may still be in flight.
+			reflectActive: runsErr != nil || truncated || listing.workActive,
+			loaded:        map[string]bool{monthStart(now).AddDate(0, -1, 0).Format(monthLayout): true, monthStart(now).Format(monthLayout): true}}
+		commitsErr = r.checkCommits(ctx, opt, *p.Reconcile, &scan)
 		if opt.sessions == "check" {
 			sessionsErr = r.checkSessions(ctx, store, c.sessions, p, opt.factory, index.sessions, c.now)
 		}
 	}
 	if runsErr == nil && auditErr == nil {
-		r.checkRuns(runs, index, *p.Reconcile, now)
-		if since, _ := time.Parse(time.RFC3339, p.Reconcile.RunsSince); since.Before(opt.listedFrom) {
+		r.checkRuns(listing.compared, index, *p.Reconcile, now)
+		if since, _ := time.Parse(time.RFC3339, p.Reconcile.RunsSince); since.Before(opt.listedFrom) || truncated {
 			r.degrade("runs", "partial")
 		}
 	} else {
 		r.addAuditFindings(index)
 	}
 	if runsErr == nil {
-		r.checkFailures(runs, int(p.Reconcile.ConsecutiveFailures))
+		r.checkFailures(listing.compared, *p.Reconcile)
 	}
 	return errors.Join(runsErr, auditErr, commitsErr, sessionsErr)
 }

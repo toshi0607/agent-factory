@@ -329,7 +329,9 @@ gh() {
             assert [run["id"] for run in runs] == [1, 2]
             assert runs[1]["conclusion"] is None and "body" not in runs[1]
             assert runs[0]["head_branch"] == "main" and runs[1]["head_branch"] is None
-            assert (temp / "listing-outputs").read_text().startswith("since=")
+            outputs = (temp / "listing-outputs").read_text().splitlines()
+            assert outputs[0].startswith("since=") and outputs[1:] == ["total=3"], outputs
+        (temp / "listing-outputs").unlink()
     print("reconciliation run blocks: passed (stubbed GitHub listing)")
 
 

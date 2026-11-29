@@ -52,6 +52,7 @@ type command struct {
 
 type options struct {
 	policy, product, ref, runs, runsFrom, branch, factory, sessions, project, out string
+	runsTotal                                                                     int
 	listedFrom                                                                    time.Time
 }
 
@@ -113,7 +114,11 @@ func (r *report) degrade(check, state string) {
 	}
 }
 
+// complete reports whether every check finished and nothing was deferred.
 func (r *report) complete() bool {
+	if r.Counts["deferred"] > 0 {
+		return false
+	}
 	for _, state := range r.Checks {
 		if state != "checked" {
 			return false
@@ -171,6 +176,7 @@ func (c command) run(ctx context.Context, args []string) (mismatch bool, runErr 
 	flags.StringVar(&opt.ref, "ref", "refs/remotes/origin/main", "product ref")
 	flags.StringVar(&opt.runs, "runs", "", "workflow runs JSON file")
 	flags.StringVar(&opt.runsFrom, "runs-from", "", "RFC3339 start time of the workflow run listing")
+	flags.IntVar(&opt.runsTotal, "runs-total", -1, "total_count GitHub reported for the workflow run listing")
 	flags.StringVar(&opt.branch, "branch", "main", "product default branch name")
 	flags.StringVar(&opt.factory, "factory", "", "factory checkout directory")
 	flags.StringVar(&opt.sessions, "sessions", "check", "check or skip Claude sessions")
@@ -198,7 +204,7 @@ func (c command) run(ctx context.Context, args []string) (mismatch bool, runErr 
 		}()
 	}
 	listedFrom, fromErr := time.Parse(time.RFC3339, opt.runsFrom)
-	if err != nil || fromErr != nil || flags.NArg() != 0 || opt.policy == "" || opt.product == "" || opt.runs == "" || opt.out == "" ||
+	if err != nil || fromErr != nil || opt.runsTotal < 0 || flags.NArg() != 0 || opt.policy == "" || opt.product == "" || opt.runs == "" || opt.out == "" ||
 		opt.factory == "" || opt.branch == "" || !strings.HasPrefix(opt.ref, "refs/") || (opt.sessions != "check" && opt.sessions != "skip") {
 		return false, errors.New("invalid reconcile run arguments")
 	}

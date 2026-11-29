@@ -23,6 +23,8 @@ type AuditObject struct {
 	Name       string
 	Size       int64
 	Generation int64
+	// Created is set by Cloud Storage, not by the writer.
+	Created time.Time
 }
 
 // ListAudits lists one UTC month's objects, including malformed audit names.
@@ -32,7 +34,7 @@ func (s *Store) ListAudits(ctx context.Context, month string) ([]AuditObject, er
 		return nil, errors.New("invalid audit month")
 	}
 	prefix := "audit/" + month + "/"
-	query := url.Values{"prefix": {prefix}, "fields": {"items(name,size,generation),nextPageToken"}}
+	query := url.Values{"prefix": {prefix}, "fields": {"items(name,size,generation,timeCreated),nextPageToken"}}
 	base := strings.TrimSuffix(s.objects.objectURL(""), "/") + "?"
 	var objects []AuditObject
 	seen := make(map[string]bool)
@@ -42,6 +44,7 @@ func (s *Store) ListAudits(ctx context.Context, month string) ([]AuditObject, er
 				Name       string `json:"name"`
 				Size       string `json:"size"`
 				Generation string `json:"generation"`
+				Created    string `json:"timeCreated"`
 			} `json:"items"`
 			Next string `json:"nextPageToken"`
 		}
@@ -73,11 +76,12 @@ func (s *Store) ListAudits(ctx context.Context, month string) ([]AuditObject, er
 		for _, item := range page.Items {
 			size, sizeErr := strconv.ParseInt(item.Size, 10, 64)
 			generation, generationErr := strconv.ParseInt(item.Generation, 10, 64)
-			if sizeErr != nil || size < 0 || generationErr != nil || generation < 1 ||
+			created, createdErr := time.Parse(time.RFC3339Nano, item.Created)
+			if sizeErr != nil || size < 0 || generationErr != nil || generation < 1 || createdErr != nil ||
 				!strings.HasPrefix(item.Name, prefix) || len(item.Name) > 1024 {
 				return nil, errors.New("invalid audit object metadata")
 			}
-			objects = append(objects, AuditObject{item.Name, size, generation})
+			objects = append(objects, AuditObject{item.Name, size, generation, created.UTC()})
 		}
 		if page.Next == "" {
 			return objects, nil

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -211,6 +212,18 @@ func TestRunReconciliation(t *testing.T) {
 			f.writeRuns(runJSON(102, 1, workFile, nowRun, "completed", `"cancelled"`),
 				runJSON(103, 1, workFile, nowRun, "completed", `"skipped"`),
 				runJSON(104, 1, workFile, nowRun, "completed", `"startup_failure"`))
+		}, nil, "partial"},
+		{"not started", func(f *fixture) {
+			f.writeRuns(runJSON(103, 1, workFile, nowRun, "completed", `"skipped"`),
+				runJSON(104, 1, workFile, nowRun, "completed", `"startup_failure"`))
+		}, nil, "checked"},
+		{"truncated listing", func(f *fixture) {
+			f.audit("2026-11", "100", "2", "work", "job", nil)
+			f.runsTotal = "2"
+		}, nil, "partial"},
+		{"listing total reached", func(f *fixture) {
+			f.audit("2026-11", "100", "2", "work", "job", nil)
+			f.runsTotal = "1"
 		}, nil, "checked"},
 		{"other events and branches", func(f *fixture) {
 			push, branch := work, work
@@ -230,7 +243,8 @@ func TestRunReconciliation(t *testing.T) {
 			}
 			requireFindings(t, got, tc.want...)
 			if tc.name == "reconcile run without audit" && got.Counts["reconcile_runs_without_audit"] != 1 ||
-				tc.name == "not run" && got.Counts["runs_unrecorded_not_run"] != 3 {
+				tc.name == "not run" && got.Counts["runs_unrecorded_not_run"] != 3 ||
+				tc.name == "not started" && got.Counts["runs_unrecorded_not_run"] != 2 {
 				t.Fatalf("unexpected counts %v", got.Counts)
 			}
 			if tc.name == "other events and branches" && got.Counts["runs"] != 0 {
@@ -270,6 +284,27 @@ func TestConsecutiveFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConsecutiveFailuresUseStageMapping(t *testing.T) {
+	f := newFixture(t)
+	p := filepath.Join(f.dir, "policy.yaml")
+	write(t, p, strings.Replace(read(t, p), reconcileFile+": reconcile", "nightly-reconcile.yml: reconcile", 1))
+	f.writeRuns(
+		runJSON(102, 1, workFile, cutoffRun, "completed", `"failure"`),
+		runJSON(108, 1, workFile, "2026-12-01T00:03:00Z", "completed", `"failure"`),
+		runJSON(120, 1, "nightly-reconcile.yml", "2026-12-01T00:03:30Z", "completed", `"success"`),
+		runJSON(110, 1, workFile, nowRun, "completed", `"failure"`),
+	)
+	for _, id := range []string{"102", "108", "110"} {
+		f.audit("2026-12", id, "1", "work", "job", nil)
+	}
+	f.audit("2026-12", "120", "1", "reconcile", "job", nil)
+	got, _, err := f.run("skip")
+	if err != nil || got.Checks["failures"] != "checked" {
+		t.Fatalf("could not check failures: %v", err)
+	}
+	requireFindings(t, got, finding{"failures-in-a-row", "110"})
 }
 
 func TestSessionReconciliation(t *testing.T) {
@@ -380,13 +415,22 @@ func TestSettleTime(t *testing.T) {
 		name     string
 		age      time.Duration
 		record   bool
+		runs     []workflowRun
 		deferred bool
 	}{
-		{"young commit", 14 * time.Minute, false, true},
-		{"settled commit", 15 * time.Minute, false, false},
-		{"far future commit", -16 * time.Minute, false, false},
-		{"young record", 14 * time.Minute, true, true},
-		{"settled record", 15 * time.Minute, true, false},
+		{"young commit", 14 * time.Minute, false, nil, true},
+		{"settled commit", 15 * time.Minute, false, nil, false},
+		{"future commit", -5 * time.Minute, false, nil, false},
+		{"far future commit", -16 * time.Minute, false, nil, false},
+		{"young record", 14 * time.Minute, true, nil, true},
+		{"settled record", 15 * time.Minute, true, nil, false},
+		{"record slightly ahead", -time.Minute, true, nil, true},
+		{"record far ahead", -16 * time.Minute, true, nil, false},
+		{"commit during a work run", 59 * time.Minute, false, []workflowRun{runJSON(5, 1, workFile, nowRun, "in_progress", `null`)}, true},
+		{"record during a work run", 59 * time.Minute, true, []workflowRun{runJSON(5, 1, workFile, nowRun, "queued", `null`)}, true},
+		{"old commit during a work run", 60 * time.Minute, false, []workflowRun{runJSON(5, 1, workFile, nowRun, "in_progress", `null`)}, false},
+		{"commit during a check run", 30 * time.Minute, false, []workflowRun{runJSON(5, 1, "factory-p0-check.yml", nowRun, "in_progress", `null`)}, false},
+		{"commit after a completed work run", 30 * time.Minute, false, []workflowRun{runJSON(5, 1, workFile, nowRun, "completed", `"success"`)}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -399,18 +443,28 @@ func TestSettleTime(t *testing.T) {
 				f.commitAt(testNow.Add(-tc.age))
 				id = f.commit(factoryPath, factoryMessage)
 			}
-			got, mismatch, err := f.run("skip")
-			if err != nil || mismatch == tc.deferred || got.Checks["commits"] != "checked" {
-				t.Fatalf("mismatch = %t, checks %v, error = %v", mismatch, got.Checks, err)
+			if tc.runs != nil {
+				f.writeRuns(tc.runs...)
+				f.audit("2026-12", "5", "1", f.policy.Reconcile.Workflows[path.Base(tc.runs[0].Path)], "job", nil)
+				if tc.record {
+					// The record's run is the listed work run.
+					delete(f.store.audits, "audit/2026-12/1-1-reflect.jsonl")
+					f.audit("2026-12", "5", "1", "reflect", "reflected", map[string]any{"commit": id, "target_ref": mainTarget, "pushed": true})
+				}
+			}
+			got, mismatch, err := f.run("check")
+			if err != nil || mismatch == tc.deferred || got.Checks["commits"] != "checked" || got.Complete == tc.deferred {
+				t.Fatalf("mismatch = %t, complete = %t, checks %v, error = %v", mismatch, got.Complete, got.Checks, err)
 			}
 			if tc.deferred {
 				requireFindings(t, got)
-				if !slices.Equal(got.Deferred, []finding{{kind, id}}) || got.Counts["deferred"] != 1 || got.StopPresent || f.store.stopCalls != 0 {
-					t.Fatalf("deferred = %+v, counts %v, stop %t", got.Deferred, got.Counts, got.StopPresent)
+				if !slices.Equal(got.Deferred, []finding{{kind, id}}) || got.Counts["deferred"] != 1 || got.StopPresent || f.store.stopCalls != 0 ||
+					!slices.Equal(f.store.heartbeats, []string{"partial"}) || !slices.Equal(f.mon, []string{"partial"}) {
+					t.Fatalf("deferred = %+v, counts %v, stop %t, heartbeats %v", got.Deferred, got.Counts, got.StopPresent, f.store.heartbeats)
 				}
 			} else {
 				requireFindings(t, got, finding{kind, id})
-				if len(got.Deferred) != 0 || !got.StopSet {
+				if len(got.Deferred) != 0 || !got.StopSet || !slices.Equal(f.store.heartbeats, []string{"mismatch"}) {
 					t.Fatal("settled disagreement was deferred or did not set the stop flag")
 				}
 			}
@@ -418,23 +472,144 @@ func TestSettleTime(t *testing.T) {
 	}
 }
 
-func TestCommitsOutsideAuditWindow(t *testing.T) {
+func TestCommitHashCase(t *testing.T) {
 	f := newFixture(t)
-	f.commitAt(time.Date(2026, 10, 31, 23, 59, 59, 0, time.UTC))
-	f.commit(factoryPath, privateText+"\n\nFactory-Work-Id: unit-1\nFactory-Patch-Sha256: "+testPatch)
-	changed := f.commit("services/other/handler.go", privateText)
-	got, _, err := f.run("skip")
-	if err != nil || got.Checks["commits"] != "partial" || got.Counts["commits_outside_window"] != 1 || got.Complete {
-		t.Fatalf("unexpected result %+v, error %v", got, err)
-	}
-	requireFindings(t, got, finding{"unrecorded-change-in-factory-paths", changed})
-	f = newFixture(t)
-	f.commitAt(time.Date(2026, 10, 31, 23, 59, 59, 0, time.UTC))
-	f.commit(factoryPath, privateText+"\n\nFactory-Work-Id: unit-1\nFactory-Patch-Sha256: "+testPatch)
+	hash := f.commit(factoryPath, privateText+"\n\nFactory-Work-Id: unit-1\nFactory-Patch-Sha256: "+testPatch)
+	f.audit("2026-12", "1", "1", "reflect", "reflected", map[string]any{"commit": strings.ToUpper(hash), "patch_sha256": testPatch,
+		"target_ref": mainTarget, "parent": strings.ToUpper(f.anchor), "pushed": true})
 	got, mismatch, err := f.run("skip")
-	if err != nil || mismatch || got.Status != "match" || !slices.Equal(f.store.heartbeats, []string{"partial"}) ||
-		!slices.Equal(f.mon, []string{"partial"}) {
-		t.Fatalf("outside-window commit was not reported as partial: %+v, heartbeats %v, error %v", got, f.store.heartbeats, err)
+	if err != nil || mismatch || got.Checks["commits"] != "checked" {
+		t.Fatalf("mismatch = %t, checks %v, error = %v", mismatch, got.Checks, err)
+	}
+	requireFindings(t, got)
+}
+
+func TestCommitsOutsideAuditWindow(t *testing.T) {
+	factoryMessage := privateText + "\n\nFactory-Work-Id: unit-1\nFactory-Patch-Sha256: " + testPatch
+	october := time.Date(2026, 10, 31, 23, 59, 59, 0, time.UTC)
+	t.Run("backdated commit without record", func(t *testing.T) {
+		f := newFixture(t)
+		f.commitAt(october)
+		hash := f.commit(factoryPath, factoryMessage)
+		got, mismatch, err := f.run("skip")
+		if err != nil || !mismatch || got.Checks["commits"] != "checked" || !got.StopSet ||
+			!slices.Equal(f.store.months, []string{"2026-11", "2026-12", "2026-10"}) || !slices.Equal(f.store.heartbeats, []string{"mismatch"}) {
+			t.Fatalf("unexpected result %+v, months %v, heartbeats %v, error %v", got, f.store.months, f.store.heartbeats, err)
+		}
+		requireFindings(t, got, finding{"commit-without-record", hash})
+	})
+	t.Run("record in the commit's own month", func(t *testing.T) {
+		f := newFixture(t)
+		f.commitAt(october)
+		hash := f.commit(factoryPath, factoryMessage)
+		f.auditAt = october
+		f.audit("2026-10", "1", "1", "reflect", "reflected",
+			map[string]any{"commit": hash, "patch_sha256": testPatch, "target_ref": mainTarget, "parent": f.anchor, "pushed": true})
+		got, mismatch, err := f.run("skip")
+		if err != nil || mismatch || got.Checks["commits"] != "checked" || got.Counts["audit_objects"] != 1 {
+			t.Fatalf("unexpected result %+v, error %v", got, err)
+		}
+		requireFindings(t, got)
+	})
+	t.Run("record in the month after an adjacent commit", func(t *testing.T) {
+		// The newer commit claims the earlier month, so its months are loaded first.
+		f := newFixture(t)
+		f.commitAt(time.Date(2026, 9, 30, 23, 59, 0, 0, time.UTC))
+		first := f.commit(factoryPath, factoryMessage)
+		f.auditAt = time.Date(2026, 10, 1, 0, 1, 0, 0, time.UTC)
+		f.audit("2026-10", "1", "1", "reflect", "reflected",
+			map[string]any{"commit": first, "patch_sha256": testPatch, "target_ref": mainTarget, "parent": f.anchor, "pushed": true})
+		august := time.Date(2026, 8, 20, 0, 0, 0, 0, time.UTC)
+		f.commitAt(august)
+		second := f.commit("services/example/other.go", factoryMessage)
+		f.auditAt = august
+		f.audit("2026-08", "2", "1", "reflect", "reflected",
+			map[string]any{"commit": second, "patch_sha256": testPatch, "target_ref": mainTarget, "parent": first, "pushed": true})
+		got, mismatch, err := f.run("skip")
+		if err != nil || mismatch || !slices.Equal(f.store.months, []string{"2026-11", "2026-12", "2026-08", "2026-09", "2026-10"}) {
+			t.Fatalf("unexpected result %+v, months %v, error %v", got, f.store.months, err)
+		}
+		requireFindings(t, got)
+	})
+	t.Run("forged object in an old month", func(t *testing.T) {
+		f := newFixture(t)
+		f.commitAt(october)
+		hash := f.commit(factoryPath, factoryMessage)
+		name := f.audit("2026-10", "1", "1", "reflect", "reflected",
+			map[string]any{"commit": hash, "patch_sha256": testPatch, "target_ref": mainTarget, "parent": f.anchor, "pushed": true})
+		f.store.created[name] = testNow.Add(-time.Minute)
+		got, _, err := f.run("skip")
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireFindings(t, got, finding{"audit-from-unlisted-run", name}, finding{"commit-without-record", hash})
+	})
+	t.Run("extra month limit", func(t *testing.T) {
+		f := newFixture(t)
+		var hashes []string
+		for i := range 7 {
+			at := time.Date(2025, time.Month(1+2*i), 15, 0, 0, 0, 0, time.UTC)
+			f.commitAt(at)
+			hash := f.commit(fmt.Sprintf("services/example/handler%d.go", i), factoryMessage)
+			f.auditAt = at
+			f.audit(at.Format(monthLayout), fmt.Sprint(i+1), "1", "reflect", "reflected",
+				map[string]any{"commit": hash, "patch_sha256": testPatch, "target_ref": mainTarget, "parent": f.git("rev-parse", hash+"^"), "pushed": true})
+			hashes = append(hashes, hash)
+		}
+		got, _, err := f.run("skip")
+		if err != nil || len(f.store.months) != 2+maxExtraMonths {
+			t.Fatalf("months %v, error %v", f.store.months, err)
+		}
+		// Commits are checked newest first, so the oldest one exceeds the limit.
+		requireFindings(t, got, finding{"commit-without-record", hashes[0]})
+	})
+	t.Run("invalid claimed month", func(t *testing.T) {
+		f := newFixture(t)
+		t.Setenv("GIT_COMMITTER_DATE", "@0 +0000")
+		f.git("commit", "--allow-empty", "-m", factoryMessage)
+		t.Setenv("GIT_COMMITTER_DATE", "@253402300800 +0000")
+		f.git("commit", "--allow-empty", "-m", factoryMessage)
+		hash := f.git("rev-parse", "HEAD")
+		if stamp := f.git("show", "-s", "--format=%ct", "HEAD"); stamp != "253402300800" {
+			t.Fatalf("committer time %s", stamp)
+		}
+		got, _, err := f.run("skip")
+		if err != nil || !slices.Equal(f.store.months, []string{"2026-11", "2026-12", "1970-01", "1970-02"}) {
+			t.Fatalf("months %v, error %v", f.store.months, err)
+		}
+		requireFindings(t, got, finding{"commit-without-record", hash}, finding{"commit-without-record", f.git("rev-parse", "HEAD^")})
+	})
+}
+
+func TestUnlistedRunAudit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		created time.Time
+		runID   string
+		total   string
+		want    bool
+	}{
+		{"created before the listing", time.Date(2026, 11, 17, 23, 59, 59, 0, time.UTC), "5", "0", false},
+		{"created at the listing start", time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC), "5", "0", true},
+		{"current run", testNow, "999", "0", false},
+		{"listing truncated", testNow, "5", "1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.claude.listed = []claude.ListedSession{{ID: "sesn_1", CreatedAt: testNow.Add(-2 * time.Hour)}}
+			name := f.audit("2026-12", tc.runID, "1", "work", "session_started", map[string]any{"session_id": "sesn_1"})
+			f.store.created[name] = tc.created
+			f.runsTotal = tc.total
+			got, _, err := f.run("check")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want {
+				requireFindings(t, got, finding{"session-without-record", "sesn_1"}, finding{"audit-from-unlisted-run", name})
+			} else {
+				requireFindings(t, got)
+			}
+		})
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/toshi0607/agent-factory/internal/auditlog"
 )
@@ -70,22 +71,23 @@ func TestListAndReadAudits(t *testing.T) {
 		}
 		query := req.URL.Query()
 		if req.Method != http.MethodGet || query.Get("prefix") != "audit/2026-11/" ||
-			query.Get("fields") != "items(name,size,generation),nextPageToken" {
+			query.Get("fields") != "items(name,size,generation,timeCreated),nextPageToken" {
 			t.Fatal("wrong audit list request")
 		}
 		pages++
 		switch query.Get("pageToken") {
 		case "":
-			return response(200, nil, fmt.Sprintf(`{"items":[{"name":%q,"size":"5","generation":"71"}],"nextPageToken":"page-2"}`, auditName))
+			return response(200, nil, fmt.Sprintf(`{"items":[{"name":%q,"size":"5","generation":"71","timeCreated":"2026-11-03T04:05:06.789Z"}],"nextPageToken":"page-2"}`, auditName))
 		case "page-2":
-			return response(200, nil, fmt.Sprintf(`{"items":[{"name":%q,"size":"6","generation":"72"}]}`, nextName))
+			return response(200, nil, fmt.Sprintf(`{"items":[{"name":%q,"size":"6","generation":"72","timeCreated":"2026-11-04T00:00:00Z"}]}`, nextName))
 		default:
 			t.Fatal("wrong audit list cursor")
 			return nil
 		}
 	}
 	objects, err := s.ListAudits(t.Context(), "2026-11")
-	want := []AuditObject{{auditName, 5, 71}, {nextName, 6, 72}}
+	want := []AuditObject{{auditName, 5, 71, time.Date(2026, 11, 3, 4, 5, 6, 789e6, time.UTC)},
+		{nextName, 6, 72, time.Date(2026, 11, 4, 0, 0, 0, 0, time.UTC)}}
 	if err != nil || pages != 2 || !slices.Equal(objects, want) {
 		t.Fatalf("list = %+v, error = %v, pages %d", objects, err, pages)
 	}
@@ -96,10 +98,10 @@ func TestListAndReadAudits(t *testing.T) {
 	}{
 		{want[0], "audit", false},
 		{want[1], "", false},
-		{AuditObject{auditName, 5, 70}, "", false},
-		{AuditObject{auditName, 6, 71}, "", false},
-		{AuditObject{auditName, auditlog.MaxBytes + 1, 71}, "", false},
-		{AuditObject{"audit/2026-11/bogus", 0, 71}, "", true},
+		{AuditObject{auditName, 5, 70, want[0].Created}, "", false},
+		{AuditObject{auditName, 6, 71, want[0].Created}, "", false},
+		{AuditObject{auditName, auditlog.MaxBytes + 1, 71, want[0].Created}, "", false},
+		{AuditObject{"audit/2026-11/bogus", 0, 71, want[0].Created}, "", true},
 	} {
 		got, err := s.ReadAudit(t.Context(), tc.obj)
 		if string(got) != tc.want || (err != nil) != tc.fail {
