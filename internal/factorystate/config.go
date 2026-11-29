@@ -1,7 +1,6 @@
-// Package factorystate keeps the factory's shared state, the stop flag and the
-// in-progress record, as objects in a Cloud Storage bucket. Requests use
-// short-lived credentials from GitHub Actions OIDC through Workload Identity
-// Federation and service-account impersonation; no keys are involved.
+// Package factorystate keeps the factory's shared state as Cloud Storage objects.
+// Requests use short-lived credentials from GitHub Actions OIDC through Workload
+// Identity Federation and service-account impersonation.
 package factorystate
 
 import (

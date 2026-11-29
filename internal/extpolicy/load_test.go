@@ -82,6 +82,7 @@ func TestCELRuntime(t *testing.T) {
 		{"resources list accepted", "[request.parent, request.parent]", "true", "", []string{project, project}},
 		{"resources list empty element", `[request.parent, ""]`, "true", "resource:parent", []string{project, ""}},
 		{"resources list mismatched element", `[request.parent, "projects/other-project"]`, "true", "resource:parent", []string{project, "projects/other-project"}},
+		{"resources list stops at mismatch", `[request.parent, "projects/other-project", request.parent]`, "true", "resource:parent", []string{project, "projects/other-project"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := example(t)

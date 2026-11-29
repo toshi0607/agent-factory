@@ -108,8 +108,19 @@ func TestResourceRefusalReason(t *testing.T) {
 	if !strings.Contains(d.Reason, prefix) || strings.Contains(d.Reason, suffix) {
 		t.Fatalf("Reason = %q, want only the first 200 bytes of the resource name", d.Reason)
 	}
-	if !slices.Equal(d.Resources, []string{prefix + suffix}) {
-		t.Fatalf("Resources = %q, want full resource name", d.Resources)
+	if !slices.Equal(d.Resources, []string{prefix}) {
+		t.Fatalf("Resources = %q, want only the first 200 bytes of the resource name", d.Resources)
+	}
+}
+
+func TestResourceRefusalAuditPreservesUTF8(t *testing.T) {
+	engine := load(t, example(t))
+	prefix := strings.Repeat("a", 199)
+	data := wire(t, &secretmanagerpb.GetSecretRequest{Name: prefix + "あ"})
+	d := engine.Decide(runtime, "/"+sm+"/GetSecret", data)
+	assertRule(t, d, "resource:name")
+	if !slices.Equal(d.Resources, []string{prefix}) {
+		t.Fatalf("Resources = %q, want a complete UTF-8 prefix within 200 bytes", d.Resources)
 	}
 }
 

@@ -143,11 +143,7 @@ func (s *Server) handle(_ any, stream grpc.ServerStream) error {
 	}
 	decision := s.engine.Decide(s.runtime, fullMethod, body)
 	rec.Category = decision.Category
-	// The failing resource rule can include an unchecked string from the
-	// client. Only copy resources when all evaluated names passed validation.
-	if !strings.HasPrefix(decision.RuleID, "resource:") {
-		rec.Resources = append(rec.Resources, decision.Resources...)
-	}
+	rec.Resources = append(rec.Resources, decision.Resources...)
 	if !decision.Allowed {
 		return s.refuse(rec, start, body, codes.PermissionDenied, decision.RuleID)
 	}

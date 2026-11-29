@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -28,6 +29,7 @@ import (
 var requiredFlags = []string{
 	"-listen", "172.18.0.1:50051", "-policy", "../../policy/google-cloud-emulator.yaml", "-project", "recording-test",
 	"-run", "runtest", "-test-member", "test@example.com", "-audit", "audit.jsonl", "-summary", "summary.json",
+	"-work-id", "work-1", "-reservation", "reservation.json",
 }
 
 var gatewayEnv = map[string]string{
@@ -90,7 +92,7 @@ func TestParseFlags(t *testing.T) {
 		name := requiredFlags[i]
 		t.Run("missing "+name, func(t *testing.T) {
 			args := slices.Delete(slices.Clone(requiredFlags), i, i+2)
-			code, err := run(t.Context(), args, func(name string) string { return gatewayEnv[name] }, &strings.Builder{})
+			code, err := run(t.Context(), append([]string{"serve"}, args...), func(name string) string { return gatewayEnv[name] }, io.Discard, io.Discard)
 			if code != 2 || err == nil || !strings.Contains(err.Error(), name) {
 				t.Fatalf("run = %d, %v; want configuration error about %s", code, err, name)
 			}
@@ -101,12 +103,14 @@ func TestParseFlags(t *testing.T) {
 func TestRunRejectsInvalidRecordingAccountBeforeListen(t *testing.T) {
 	const badAccount = "private-config-value"
 	var stdout strings.Builder
-	code, err := run(t.Context(), requiredFlags, func(name string) string {
+	args := slices.Clone(requiredFlags)
+	args[slices.Index(args, "-reservation")+1] = writeReservation(t, "work-1")
+	code, err := run(t.Context(), append([]string{"serve"}, args...), func(name string) string {
 		if name == envExternalServiceAccount {
 			return badAccount
 		}
 		return gatewayEnv[name]
-	}, &stdout)
+	}, &stdout, io.Discard)
 	if code != 2 || err == nil || !strings.Contains(err.Error(), envExternalServiceAccount) ||
 		strings.Contains(err.Error(), badAccount) || stdout.Len() != 0 {
 		t.Fatalf("run = %d, %v, stdout %q", code, err, stdout.String())

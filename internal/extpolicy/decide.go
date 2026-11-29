@@ -1,10 +1,12 @@
 package extpolicy
 
 import (
+	"errors"
 	"fmt"
 	"net/mail"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
@@ -29,7 +31,10 @@ type Decision struct {
 	Forward                             []byte   // Deterministic protobuf encoding, set only when allowed.
 }
 
-const maxRequestBytes = 1 << 20
+const (
+	maxRequestBytes       = 1 << 20
+	maxResourceAuditBytes = 200
+)
 
 var (
 	projectID    = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
@@ -38,13 +43,24 @@ var (
 	nameSegment  = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 )
 
-func (rt Runtime) valid() bool {
-	if !projectID.MatchString(rt.Project) || !runID.MatchString(rt.Run) || len(rt.TestMember) > 254 {
-		return false
+// Validate checks the policy runtime values without including them in errors.
+func (rt Runtime) Validate() error {
+	if !projectID.MatchString(rt.Project) {
+		return errors.New("invalid -project")
+	}
+	if !runID.MatchString(rt.Run) {
+		return errors.New("invalid -run")
+	}
+	invalidMember := errors.New("invalid -test-member")
+	if len(rt.TestMember) > 254 {
+		return invalidMember
 	}
 	local, domain, _ := strings.Cut(rt.TestMember, "@")
 	addr, err := mail.ParseAddress(rt.TestMember)
-	return err == nil && addr.Address == rt.TestMember && len(local) <= 64 && memberDomain.MatchString(domain)
+	if err != nil || addr.Address != rt.TestMember || len(local) > 64 || !memberDomain.MatchString(domain) {
+		return invalidMember
+	}
+	return nil
 }
 
 // Decide evaluates the decoded request and, on success, returns its canonical encoding.
@@ -82,7 +98,7 @@ func (e *Engine) Decide(rt Runtime, fullMethod string, wire []byte) (d Decision)
 		}
 	}
 	d.RuleID = "decode"
-	if !rt.valid() {
+	if rt.Validate() != nil {
 		return d.deny("decode", "invalid policy runtime")
 	}
 
@@ -129,6 +145,15 @@ func (e *Engine) Decide(rt Runtime, fullMethod string, wire []byte) (d Decision)
 func (d Decision) deny(ruleID, reason string) Decision {
 	d.Allowed, d.Forward = false, nil
 	d.RuleID, d.Reason = ruleID, reason
+	if strings.HasPrefix(ruleID, "resource:") {
+		for i, name := range d.Resources {
+			end := min(len(name), maxResourceAuditBytes)
+			for end > 0 && end < len(name) && !utf8.RuneStart(name[end]) {
+				end--
+			}
+			d.Resources[i] = name[:end]
+		}
+	}
 	return d
 }
 
@@ -141,7 +166,7 @@ func (d *Decision) checkResources(value ref.Val, pattern string) string {
 		name := string(resource)
 		d.Resources = append(d.Resources, name)
 		if !matchResource(pattern, name) {
-			return fmt.Sprintf("resource name %q does not match pattern", name[:min(len(name), 200)])
+			return fmt.Sprintf("resource name %q does not match pattern", name[:min(len(name), maxResourceAuditBytes)])
 		}
 		return ""
 	}

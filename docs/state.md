@@ -1,12 +1,18 @@
 # Factory state
 
-When shared state is configured, Cloud Storage holds two objects.
+When shared state is configured, Cloud Storage holds factory state as objects.
 
 - `stop/flag.json` pauses the factory. A stage with create permission can set
   the flag. Only a human removes it.
 - `in-progress/current.json` records the single unit allowed to run.
   The work service account creates it in `start` before creating a session.
   If a record already exists, `start` reports its work ID, run ID, and run attempt.
+- `ledger/external-calls/<YYYY-MM>.json` tracks external calls by work ID for
+  each UTC month. `gateway reserve` and `gateway settle` write it using the
+  stop-flag identity. Reservations count in full until settled. If a job
+  crashes, leave its reservation in place. It counts for the rest of that
+  month. If settlement runs with a missing or unclean summary, it records the
+  full reservation as used.
 
 `start` checks the stop flag before starting work. `collect` checks it before
 collecting and while waiting, and asks an active session to stop when the flag

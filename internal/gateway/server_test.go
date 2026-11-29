@@ -394,8 +394,8 @@ func TestRefusals(t *testing.T) {
 				recs[0].UpstreamCode != "" || recs[0].ResponseSHA256 != "" {
 				t.Fatalf("audit = %+v", recs)
 			}
-			if tc.name == "resource" && len(recs[0].Resources) != 0 {
-				t.Errorf("audit contains an unchecked resource: %v", recs[0].Resources)
+			if tc.name == "resource" && !slices.Equal(recs[0].Resources, []string{tc.resource}) {
+				t.Errorf("audit resources = %q, want %q", recs[0].Resources, tc.resource)
 			}
 			if tc.name != "credential" && h.tokens.calls.Load() != 0 {
 				t.Error("credential was fetched before the earlier check refused")
