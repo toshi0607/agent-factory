@@ -121,21 +121,26 @@ func TestReserveCommand(t *testing.T) {
 }
 
 func TestSettleCommand(t *testing.T) {
-	const clean = `{"clean_shutdown":true,"categories":{"sm-read":{"forwarded":2,"refused":4},"":{"forwarded":0,"refused":3}}}`
+	const identity = `"work_id":"work-1","month":"2026-10"`
+	const clean = `{` + identity + `,"clean_shutdown":true,"categories":{"sm-read":{"forwarded":2,"refused":4},"":{"forwarded":0,"refused":3}}}`
 	for _, tc := range []struct {
 		name, summary, note string
+		wantError           string
 		used                map[string]int
 		found               bool
 		settleErr           error
 		code                int
 	}{
 		{name: "clean summary", summary: clean, used: map[string]int{"sm-read": 2}, found: true},
-		{name: "no calls", summary: `{"clean_shutdown":true,"categories":{}}`, used: map[string]int{}, found: true},
+		{name: "no calls", summary: `{` + identity + `,"clean_shutdown":true,"categories":{}}`, used: map[string]int{}, found: true},
 		{name: "missing summary", note: "Gateway summary is missing.", used: map[string]int{"sm-read": 3}, found: true},
-		{name: "unclean summary", summary: `{"clean_shutdown":false,"categories":{}}`, note: "Gateway did not shut down cleanly.", used: map[string]int{"sm-read": 3}, found: true},
+		{name: "unclean summary", summary: `{` + identity + `,"clean_shutdown":false,"audit_error":true,"categories":{"sm-read":{"forwarded":2}}}`, note: "Gateway did not shut down cleanly.", used: map[string]int{"sm-read": 3}, found: true},
 		{name: "malformed summary", summary: `{`, code: 2},
-		{name: "missing categories", summary: `{"clean_shutdown":true}`, code: 2},
-		{name: "overflowing usage", summary: `{"clean_shutdown":true,"categories":{"sm-read":{"forwarded":18446744073709551615}}}`, code: 2},
+		{name: "missing categories", summary: `{` + identity + `,"clean_shutdown":true}`, code: 2, wantError: "missing categories"},
+		{name: "overflowing usage", summary: `{` + identity + `,"clean_shutdown":true,"categories":{"sm-read":{"forwarded":18446744073709551615}}}`, code: 2, wantError: "invalid forwarded count"},
+		{name: "mismatched work ID", summary: strings.Replace(clean, "work-1", "work-2", 1), code: 2, wantError: "must match -reservation"},
+		{name: "mismatched month", summary: strings.Replace(clean, "2026-10", "2026-11", 1), code: 2, wantError: "must match -reservation"},
+		{name: "missing identity", summary: `{"clean_shutdown":false}`, code: 2, wantError: "must match -reservation"},
 		{name: "unknown work ID", summary: clean, used: map[string]int{"sm-read": 2}, code: 2},
 		{name: "excess usage", summary: clean, used: map[string]int{"sm-read": 2}, found: true, settleErr: &factorystate.ErrOverUsed{Category: "sm-read", Used: 2, Reserved: 1}, code: 2},
 	} {
@@ -151,6 +156,9 @@ func TestSettleCommand(t *testing.T) {
 			code, err := c.run(t.Context(), []string{"settle", "-reservation", res, "-summary", summary})
 			if code != tc.code || (err != nil) != (code == 2) || !strings.HasPrefix(stderr.String(), tc.note) || (tc.note == "" && stderr.Len() != 0) {
 				t.Fatalf("settle = %d, %v, stderr %q", code, err, stderr.String())
+			}
+			if tc.wantError != "" && !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("settle = %v, want %q", err, tc.wantError)
 			}
 			if tc.used == nil {
 				if len(store.calls) != 0 {
@@ -169,6 +177,7 @@ func TestServeRejectsInvalidReservationOrRuntime(t *testing.T) {
 	for _, tc := range []struct{ name, file, flag, value, want string }{
 		{name: "missing file", flag: "-reservation", value: "absent.json", want: "could not read -reservation"},
 		{name: "mismatch", file: "other-work", want: "does not match -reservation"},
+		{name: "old month", file: "work-1", want: "current UTC month"},
 		{name: "invalid work ID", flag: "-work-id", value: "../work", want: "invalid -work-id"},
 		{name: "project", flag: "-project", value: "sensitive/project", want: "invalid -project"},
 		{name: "run", flag: "-run", value: "sensitive/run", want: "invalid -run"},
@@ -183,7 +192,9 @@ func TestServeRejectsInvalidReservationOrRuntime(t *testing.T) {
 				args[slices.Index(args, tc.flag)+1] = tc.value
 			}
 			var stdout strings.Builder
-			code, err := run(t.Context(), append([]string{"serve"}, args...), func(name string) string { return gatewayEnv[name] }, &stdout, io.Discard)
+			c := testCommands(nil, io.Discard)
+			c.stdout = &stdout
+			code, err := c.run(t.Context(), append([]string{"serve"}, args...))
 			if code != 2 || err == nil || !strings.Contains(err.Error(), tc.want) ||
 				(tc.value != "" && strings.Contains(err.Error(), tc.value)) || stdout.Len() != 0 {
 				t.Fatalf("serve = %d, %v, stdout %q", code, err, stdout.String())
@@ -194,8 +205,13 @@ func TestServeRejectsInvalidReservationOrRuntime(t *testing.T) {
 
 func writeReservation(t *testing.T, workID string) string {
 	t.Helper()
+	return writeReservationForMonth(t, workID, "2026-10")
+}
+
+func writeReservationForMonth(t *testing.T, workID, month string) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "reservation.json")
-	writeBudgetFile(t, path, `{"month":"2026-10","work_id":"`+workID+`","reserved":{"sm-read":3}}`)
+	writeBudgetFile(t, path, `{"month":"`+month+`","work_id":"`+workID+`","reserved":{"sm-read":3}}`)
 	return path
 }
 

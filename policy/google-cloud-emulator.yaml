@@ -99,37 +99,50 @@ external:
       methods:
         CreateSecret:
           category: sm-write
-          forbidden_fields:
-            - secret.replication.user_managed.replicas.customer_managed_encryption.kms_key_name
-            - secret.replication.automatic.customer_managed_encryption.kms_key_name
-            - secret.customer_managed_encryption.kms_key_name
-            - secret.topics
+          fields:
+            - parent
+            - secret_id
+            - secret
+            - secret.replication
+            - secret.replication.automatic
+            - secret.labels
+            - secret.annotations
+            - secret.ttl.*
+            - secret.expire_time.*
           resources:
             - {id: parent, expr: 'request.parent', pattern: project}
             - {id: name, expr: 'request.parent + "/secrets/" + request.secret_id', pattern: secret}
         GetSecret:
           category: sm-read
+          fields: [name]
           resources:
             - {id: name, expr: 'request.name', pattern: secret}
         ListSecrets:
           category: sm-read
+          fields: [parent, page_size, page_token, filter]
           resources:
             - {id: parent, expr: 'request.parent', pattern: project}
+          conditions:
+            - {id: list-filter, expr: 'request.filter == "name:" + run + "-"'}
+            - {id: list-page-size, expr: 'request.page_size <= 100'}
         DeleteSecret:
           category: sm-write
+          fields: [name, etag]
           resources:
             - {id: name, expr: 'request.name', pattern: secret}
         AddSecretVersion:
           category: sm-write
+          fields: [parent, payload, payload.data, payload.data_crc32c]
           resources:
             - {id: parent, expr: 'request.parent', pattern: secret}
         AccessSecretVersion:
           category: sm-read
+          fields: [name]
           resources:
             - {id: name, expr: 'request.name', pattern: secret_version}
         SetIamPolicy:
           category: sm-write
-          forbidden_fields: [policy.bindings.condition]
+          fields: [resource, policy, policy.version, policy.etag, policy.bindings, policy.bindings.role, policy.bindings.members]
           resources:
             - {id: resource, expr: 'request.resource', pattern: secret}
           conditions:
@@ -142,7 +155,7 @@ external:
       methods:
         CreateQueue:
           category: tasks-write
-          forbidden_fields: [queue.app_engine_routing_override, queue.http_target]
+          fields: [parent, queue, queue.name]
           resources:
             - {id: parent, expr: 'request.parent', pattern: location}
             - {id: name, expr: 'request.queue.name', pattern: queue}
@@ -150,14 +163,21 @@ external:
             - {id: queue-parent, expr: 'request.queue.name.startsWith(request.parent + "/queues/")'}
         DeleteQueue:
           category: tasks-write
+          fields: [name]
           resources:
             - {id: name, expr: 'request.name', pattern: queue}
         CreateTask:
           category: tasks-write
-          forbidden_fields:
-            - task.app_engine_http_request
-            - task.http_request.oidc_token
-            - task.http_request.oauth_token
+          fields:
+            - parent
+            - task
+            - task.name
+            - task.http_request
+            - task.http_request.url
+            - task.http_request.http_method
+            - task.http_request.headers
+            - task.http_request.body
+            - response_view
           resources:
             - {id: parent, expr: 'request.parent', pattern: queue}
             - {id: name, expr: 'has(request.task.name) ? [request.task.name] : []', pattern: task}

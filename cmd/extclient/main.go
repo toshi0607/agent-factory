@@ -169,7 +169,7 @@ func exercise(ctx context.Context, conn grpc.ClientConnInterface, opts options, 
 	r.add(check("task-url", codes.PermissionDenied, "gateway refused: condition:task-receiver", err))
 	target.AuthorizationHeader = &taskspb.HttpRequest_OidcToken{OidcToken: &taskspb.OidcToken{ServiceAccountEmail: opts.testMember}}
 	_, err = call(ctx, tasks.CreateTask, task)
-	r.add(check("task-oidc", codes.PermissionDenied, "gateway refused: forbidden-field:task.http_request.oidc_token", err))
+	r.add(check("task-oidc", codes.PermissionDenied, "gateway refused: field:task.http_request.oidc_token", err))
 	_, err = call(ctx, sm.SetIamPolicy, &iampb.SetIamPolicyRequest{Resource: secret, Policy: &iampb.Policy{
 		Bindings: []*iampb.Binding{{Role: "roles/secretmanager.secretAccessor", Members: []string{"allUsers"}}},
 	}})
@@ -192,7 +192,7 @@ func exercise(ctx context.Context, conn grpc.ClientConnInterface, opts options, 
 	r.add(check("sm-get", codes.OK, "", err))
 	_, err = call(ctx, sm.GetSecret, missing)
 	r.add(check("sm-get-missing", codes.NotFound, "", err))
-	_, err = call(ctx, sm.ListSecrets, &smpb.ListSecretsRequest{Parent: project})
+	_, err = call(ctx, sm.ListSecrets, &smpb.ListSecretsRequest{Parent: project, Filter: "name:" + opts.run + "-"})
 	r.add(check("sm-list", codes.OK, "", err))
 	_, err = call[smpb.DeleteSecretRequest, emptypb.Empty](ctx, sm.DeleteSecret, &smpb.DeleteSecretRequest{Name: secret})
 	r.add(check("sm-delete", codes.OK, "", err))

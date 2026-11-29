@@ -13,6 +13,9 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/policy"
@@ -124,6 +127,41 @@ func TestResourceRefusalAuditPreservesUTF8(t *testing.T) {
 	}
 }
 
+func TestResourceWildcardAndAuditLimits(t *testing.T) {
+	engine := load(t, example(t))
+	prefix := project + "/secrets/" + run + "-"
+	for _, tc := range []struct {
+		name string
+		size int
+		rule string
+	}{
+		{"maximum", 255, ""},
+		{"too long", 256, "resource:name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := prefix + strings.Repeat("a", tc.size-len(run)-1)
+			d := engine.Decide(runtime, "/"+sm+"/GetSecret", wire(t, &secretmanagerpb.GetSecretRequest{Name: name}))
+			assertRule(t, d, tc.rule)
+			if !slices.Equal(d.Resources, []string{name[:200]}) {
+				t.Fatalf("Resources = %q, want the first 200 bytes", d.Resources)
+			}
+		})
+	}
+
+	p := example(t)
+	spec := p.External.Services[sm].Methods["GetSecret"]
+	id := strings.Repeat("x", 1024)
+	spec.Conditions = []policy.ExternalCondition{{ID: id, Expr: "false"}}
+	p.External.Services[sm].Methods["GetSecret"] = spec
+	engine = load(t, p)
+	name := prefix + strings.Repeat("a", 200)
+	d := engine.Decide(runtime, "/"+sm+"/GetSecret", wire(t, &secretmanagerpb.GetSecretRequest{Name: name}))
+	assertRule(t, d, ("condition:" + id)[:256])
+	if !slices.Equal(d.Resources, []string{name[:200]}) {
+		t.Fatalf("condition refusal Resources = %q, want the first 200 bytes", d.Resources)
+	}
+}
+
 func TestSecretManagerResources(t *testing.T) {
 	engine := load(t, example(t))
 	for _, tt := range []struct {
@@ -134,7 +172,10 @@ func TestSecretManagerResources(t *testing.T) {
 		{"create prefix", "CreateSecret", "resource:name", &secretmanagerpb.CreateSecretRequest{Parent: project, SecretId: "secret"}},
 		{"create project", "CreateSecret", "resource:parent", &secretmanagerpb.CreateSecretRequest{Parent: "projects/other-project", SecretId: run + "-secret"}},
 		{"create traversal", "CreateSecret", "resource:name", &secretmanagerpb.CreateSecretRequest{Parent: project, SecretId: run + "-child/../secret"}},
-		{"list", "ListSecrets", "", &secretmanagerpb.ListSecretsRequest{Parent: project}},
+		{"list", "ListSecrets", "", &secretmanagerpb.ListSecretsRequest{Parent: project, Filter: "name:" + run + "-", PageSize: 100, PageToken: "next"}},
+		{"list wrong filter", "ListSecrets", "condition:list-filter", &secretmanagerpb.ListSecretsRequest{Parent: project, Filter: "name:other-"}},
+		{"list no filter", "ListSecrets", "condition:list-filter", &secretmanagerpb.ListSecretsRequest{Parent: project}},
+		{"list page size", "ListSecrets", "condition:list-page-size", &secretmanagerpb.ListSecretsRequest{Parent: project, Filter: "name:" + run + "-", PageSize: 101}},
 		{"list project", "ListSecrets", "resource:parent", &secretmanagerpb.ListSecretsRequest{Parent: "projects/other-project"}},
 		{"get", "GetSecret", "", &secretmanagerpb.GetSecretRequest{Name: secret}},
 		{"get empty", "GetSecret", "resource:name", &secretmanagerpb.GetSecretRequest{}},
@@ -169,6 +210,52 @@ func TestSecretManagerResources(t *testing.T) {
 	}
 }
 
+func TestAllowlistRejectsKnownFields(t *testing.T) {
+	p := example(t)
+	engine := load(t, p)
+	for _, tc := range []struct {
+		name, method, rule string
+		req                proto.Message
+	}{
+		{"secret tags", "CreateSecret", "field:secret.tags", &secretmanagerpb.CreateSecretRequest{Secret: &secretmanagerpb.Secret{Tags: map[string]string{"example": "value"}}}},
+		{"secret name", "CreateSecret", "field:secret.name", &secretmanagerpb.CreateSecretRequest{Secret: &secretmanagerpb.Secret{Name: secret}}},
+		{"secret audit configs", "SetIamPolicy", "field:policy.audit_configs", &iampb.SetIamPolicyRequest{Policy: &iampb.Policy{AuditConfigs: []*iampb.AuditConfig{{}}}}},
+		{"IAM update mask", "SetIamPolicy", "field:update_mask", &iampb.SetIamPolicyRequest{UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"bindings"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertRule(t, engine.Decide(runtime, "/"+sm+"/"+tc.method, wire(t, tc.req)), tc.rule)
+		})
+	}
+}
+
+func TestReducedAllowlistsRejectKnownFields(t *testing.T) {
+	// The example lists every declared field of these input types. Narrow each
+	// policy to exercise rejection of a known field by the allowlist.
+	for _, tc := range []struct {
+		service, method, path string
+		fields                []string
+		req                   proto.Message
+	}{
+		{sm, "GetSecret", "name", nil, &secretmanagerpb.GetSecretRequest{Name: secret}},
+		{sm, "ListSecrets", "filter", []string{"parent"}, &secretmanagerpb.ListSecretsRequest{Parent: project, Filter: "name:" + run + "-"}},
+		{sm, "DeleteSecret", "etag", []string{"name"}, &secretmanagerpb.DeleteSecretRequest{Name: secret, Etag: "tag"}},
+		{sm, "AddSecretVersion", "payload.data", []string{"parent", "payload"}, &secretmanagerpb.AddSecretVersionRequest{Parent: secret, Payload: &secretmanagerpb.SecretPayload{Data: []byte("payload")}}},
+		{sm, "AccessSecretVersion", "name", nil, &secretmanagerpb.AccessSecretVersionRequest{Name: secret + "/versions/1"}},
+		{tasks, "DeleteQueue", "name", nil, &cloudtaskspb.DeleteQueueRequest{Name: queue}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			p := example(t)
+			resources := p.External.Services[tc.service].Methods[tc.method].Resources
+			if tc.fields == nil {
+				resources = []policy.ExternalResource{{ID: "project", Expr: `"` + project + `"`, Pattern: "project"}}
+			}
+			setOnlyMethod(p, tc.service, tc.method, policy.ExternalMethod{Category: "test", Fields: tc.fields, Resources: resources})
+			d := load(t, p).Decide(runtime, "/"+tc.service+"/"+tc.method, wire(t, tc.req))
+			assertRule(t, d, "field:"+tc.path)
+		})
+	}
+}
+
 func TestIAMPolicy(t *testing.T) {
 	engine := load(t, example(t))
 	allowed := &iampb.Binding{Role: iamRole, Members: []string{"serviceAccount:" + member}}
@@ -180,7 +267,7 @@ func TestIAMPolicy(t *testing.T) {
 		{"public", secret, "condition:iam-members", []*iampb.Binding{allowed, {Role: iamRole, Members: []string{"serviceAccount:" + member, "allUsers"}}}},
 		{"other member", secret, "condition:iam-members", []*iampb.Binding{allowed, {Role: iamRole, Members: []string{"serviceAccount:other@example-project.iam.gserviceaccount.com"}}}},
 		{"other role", secret, "condition:iam-roles", []*iampb.Binding{allowed, {Role: "roles/owner", Members: allowed.Members}}},
-		{"conditional", secret, "forbidden-field:policy.bindings.condition", []*iampb.Binding{allowed, {Role: iamRole, Members: allowed.Members, Condition: &expr.Expr{}}}},
+		{"conditional", secret, "field:policy.bindings.condition", []*iampb.Binding{allowed, {Role: iamRole, Members: allowed.Members, Condition: &expr.Expr{}}}},
 		{"other secret", project + "/secrets/secret", "resource:resource", []*iampb.Binding{allowed}},
 		{"other project", "projects/other-project/secrets/" + run + "-secret", "resource:resource", []*iampb.Binding{allowed}},
 	} {
@@ -210,9 +297,9 @@ func TestCreateTask(t *testing.T) {
 		{name: "other project", parent: "projects/other-project/locations/example-region/queues/" + run + "-queue", url: receiver, rule: "resource:parent"},
 		{name: "wrong task prefix", parent: queue, taskName: queue + "/tasks/task", url: receiver, rule: "resource:name"},
 		{name: "task in other queue", parent: queue, taskName: location + "/queues/" + run + "-other/tasks/" + run + "-task", url: receiver, rule: "condition:task-parent"},
-		{name: "OIDC", parent: queue, url: receiver, auth: "oidc", rule: "forbidden-field:task.http_request.oidc_token"},
-		{name: "OAuth", parent: queue, url: receiver, auth: "oauth", rule: "forbidden-field:task.http_request.oauth_token"},
-		{name: "App Engine", parent: queue, auth: "app-engine", rule: "forbidden-field:task.app_engine_http_request"},
+		{name: "OIDC", parent: queue, url: receiver, auth: "oidc", rule: "field:task.http_request.oidc_token"},
+		{name: "OAuth", parent: queue, url: receiver, auth: "oauth", rule: "field:task.http_request.oauth_token"},
+		{name: "App Engine", parent: queue, auth: "app-engine", rule: "field:task.app_engine_http_request"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			task := &cloudtaskspb.Task{Name: tt.taskName}
@@ -258,8 +345,8 @@ func TestQueueResources(t *testing.T) {
 		{"create", "CreateQueue", "", &cloudtaskspb.CreateQueueRequest{Parent: location, Queue: &cloudtaskspb.Queue{Name: queue}}},
 		{"create wrong prefix", "CreateQueue", "resource:name", &cloudtaskspb.CreateQueueRequest{Parent: location, Queue: &cloudtaskspb.Queue{Name: location + "/queues/queue"}}},
 		{"create other location", "CreateQueue", "condition:queue-parent", &cloudtaskspb.CreateQueueRequest{Parent: project + "/locations/other-region", Queue: &cloudtaskspb.Queue{Name: queue}}},
-		{"create target override", "CreateQueue", "forbidden-field:queue.http_target", &cloudtaskspb.CreateQueueRequest{Parent: location, Queue: &cloudtaskspb.Queue{Name: queue, HttpTarget: &cloudtaskspb.HttpTarget{}}}},
-		{"create App Engine override", "CreateQueue", "forbidden-field:queue.app_engine_routing_override", &cloudtaskspb.CreateQueueRequest{Parent: location, Queue: &cloudtaskspb.Queue{Name: queue, AppEngineRoutingOverride: &cloudtaskspb.AppEngineRouting{}}}},
+		{"create target override", "CreateQueue", "field:queue.http_target", &cloudtaskspb.CreateQueueRequest{Parent: location, Queue: &cloudtaskspb.Queue{Name: queue, HttpTarget: &cloudtaskspb.HttpTarget{}}}},
+		{"create App Engine override", "CreateQueue", "field:queue.app_engine_routing_override", &cloudtaskspb.CreateQueueRequest{Parent: location, Queue: &cloudtaskspb.Queue{Name: queue, AppEngineRoutingOverride: &cloudtaskspb.AppEngineRouting{}}}},
 		{"delete", "DeleteQueue", "", &cloudtaskspb.DeleteQueueRequest{Name: queue}},
 		{"delete wrong prefix", "DeleteQueue", "resource:name", &cloudtaskspb.DeleteQueueRequest{Name: location + "/queues/queue"}},
 	} {
@@ -283,11 +370,13 @@ func TestCMEKAndTopics(t *testing.T) {
 		name, rule string
 		config     *secretmanagerpb.Secret
 	}{
-		{"user managed", "forbidden-field:" + replicaKey, &secretmanagerpb.Secret{Replication: userManaged}},
-		{"automatic", "forbidden-field:secret.replication.automatic.customer_managed_encryption.kms_key_name", &secretmanagerpb.Secret{Replication: &secretmanagerpb.Replication{Replication: &secretmanagerpb.Replication_Automatic_{Automatic: &secretmanagerpb.Replication_Automatic{CustomerManagedEncryption: cmek}}}}},
-		{"regional", "forbidden-field:secret.customer_managed_encryption.kms_key_name", &secretmanagerpb.Secret{CustomerManagedEncryption: cmek}},
-		{"topics", "forbidden-field:secret.topics", &secretmanagerpb.Secret{Topics: []*secretmanagerpb.Topic{{Name: project + "/topics/example-topic"}}}},
+		{"user managed", "field:secret.replication.user_managed", &secretmanagerpb.Secret{Replication: userManaged}},
+		{"automatic", "field:secret.replication.automatic.customer_managed_encryption", &secretmanagerpb.Secret{Replication: &secretmanagerpb.Replication{Replication: &secretmanagerpb.Replication_Automatic_{Automatic: &secretmanagerpb.Replication_Automatic{CustomerManagedEncryption: cmek}}}}},
+		{"regional", "field:secret.customer_managed_encryption", &secretmanagerpb.Secret{CustomerManagedEncryption: cmek}},
+		{"topics", "field:secret.topics", &secretmanagerpb.Secret{Topics: []*secretmanagerpb.Topic{{Name: project + "/topics/example-topic"}}}},
 		{"ordinary secret", "", &secretmanagerpb.Secret{}},
+		{"secret with TTL", "", &secretmanagerpb.Secret{Expiration: &secretmanagerpb.Secret_Ttl{Ttl: &durationpb.Duration{Seconds: 60, Nanos: 1}}}},
+		{"secret with expiration time", "", &secretmanagerpb.Secret{Expiration: &secretmanagerpb.Secret_ExpireTime{ExpireTime: &timestamppb.Timestamp{Seconds: 1, Nanos: 1}}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			req := &secretmanagerpb.CreateSecretRequest{Parent: project, SecretId: run + "-secret", Secret: tt.config}
@@ -297,16 +386,17 @@ func TestCMEKAndTopics(t *testing.T) {
 
 	methods := p.External.Services[sm].Methods
 	spec := methods["CreateSecret"]
-	spec.ForbiddenFields = slices.DeleteFunc(spec.ForbiddenFields, func(path string) bool { return path == replicaKey })
+	spec.Fields = append(spec.Fields, "secret.replication.user_managed", "secret.replication.user_managed.replicas",
+		"secret.replication.user_managed.replicas.location", "secret.replication.user_managed.replicas.customer_managed_encryption", replicaKey)
 	methods["CreateSecret"] = spec
 	if _, err := extpolicy.Load(p, protoregistry.GlobalFiles); err == nil || !strings.Contains(err.Error(), replicaKey) {
-		t.Fatalf("Load without replica key coverage = %v", err)
+		t.Fatalf("Load with unchecked replica key = %v", err)
 	}
 
 	p.External.ResourcePatterns["key"] = "projects/{project}/locations/*/keyRings/*/cryptoKeys/*"
 	spec.Resources = append(spec.Resources, policy.ExternalResource{
 		ID: "key", Pattern: "key",
-		Expr: "request.secret.replication.user_managed.replicas.filter(r, has(r.customer_managed_encryption.kms_key_name)).map(r, r.customer_managed_encryption.kms_key_name)",
+		Expr: "request.secret.replication.user_managed.replicas.filter(r, has(r.customer_managed_encryption)).map(r, r.customer_managed_encryption.kms_key_name)",
 	})
 	methods["CreateSecret"] = spec
 	engine = load(t, p)
@@ -318,6 +408,12 @@ func TestCMEKAndTopics(t *testing.T) {
 	}
 	cmek.KmsKeyName = "projects/other-project/locations/example-region/keyRings/example-ring/cryptoKeys/example-key"
 	assertRule(t, engine.Decide(runtime, "/"+sm+"/CreateSecret", wire(t, req)), "resource:key")
+
+	spec.Fields = slices.DeleteFunc(spec.Fields, func(path string) bool { return path == replicaKey })
+	methods["CreateSecret"] = spec
+	if _, err := extpolicy.Load(p, protoregistry.GlobalFiles); err == nil || !strings.Contains(err.Error(), "references field \""+replicaKey+"\" outside fields") {
+		t.Fatalf("Load with replica key outside fields = %v", err)
+	}
 }
 
 func TestMethodDecodeAndDecisionOrder(t *testing.T) {
@@ -340,9 +436,9 @@ func TestMethodDecodeAndDecisionOrder(t *testing.T) {
 		{"malformed", "/" + sm + "/GetSecret", "decode", bad},
 		{"oversize", "/" + sm + "/GetSecret", "decode", make([]byte, (1<<20)+1)},
 		{"top level unknown", "/" + sm + "/GetSecret", "unknown-field", unknown},
-		{"nested unknown before forbidden", "/" + sm + "/CreateSecret", "unknown-field", wire(t, &secretmanagerpb.CreateSecretRequest{Secret: nested})},
+		{"nested unknown before allowlist", "/" + sm + "/CreateSecret", "unknown-field", wire(t, &secretmanagerpb.CreateSecretRequest{Secret: nested})},
 		{"repeated nested unknown", "/" + sm + "/SetIamPolicy", "unknown-field", wire(t, &iampb.SetIamPolicyRequest{Policy: &iampb.Policy{Bindings: []*iampb.Binding{{}, binding}}})},
-		{"forbidden before resources", "/" + sm + "/CreateSecret", "forbidden-field:secret.topics", wire(t, &secretmanagerpb.CreateSecretRequest{Secret: &secretmanagerpb.Secret{Topics: nested.Topics}})},
+		{"allowlist before resources", "/" + sm + "/CreateSecret", "field:secret.topics", wire(t, &secretmanagerpb.CreateSecretRequest{Secret: &secretmanagerpb.Secret{Topics: nested.Topics}})},
 		{"resources before conditions", "/" + sm + "/SetIamPolicy", "resource:resource", wire(t, &iampb.SetIamPolicyRequest{})},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

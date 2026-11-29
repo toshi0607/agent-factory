@@ -29,6 +29,9 @@ import (
 const (
 	maxRequestBytes  = 1 << 20
 	maxResponseBytes = 4 << 20
+	maxMethodBytes   = 256
+	maxRuleIDBytes   = 256
+	maxConnections   = 8
 	callTimeout      = 30 * time.Second
 	stopCacheTTL     = 10 * time.Second
 )
@@ -59,6 +62,7 @@ type Server struct {
 	audit    *auditLog
 	now      func() time.Time
 	upstream upstreamPool
+	slots    chan struct{}
 
 	stop      StopSource
 	stopGate  chan struct{}
@@ -86,6 +90,7 @@ func newServer(cfg Config, now func() time.Time, dialOptions []grpc.DialOption) 
 	s := &Server{
 		engine: cfg.Engine, runtime: cfg.Runtime, tokens: cfg.Tokens, audit: audit, now: now,
 		upstream: upstreamPool{connections: make(map[string]*grpc.ClientConn), dialOptions: dialOptions},
+		slots:    make(chan struct{}, maxConnections),
 		stop:     cfg.Stop, stopGate: make(chan struct{}, 1),
 		limits: maps.Clone(cfg.JobCalls), calls: make(map[string]int),
 	}
@@ -95,12 +100,46 @@ func newServer(cfg Config, now func() time.Time, dialOptions []grpc.DialOption) 
 		grpc.ForceServerCodecV2(rawCodec{}),
 		grpc.MaxRecvMsgSize(maxRequestBytes),
 		grpc.MaxSendMsgSize(maxResponseBytes),
+		grpc.MaxHeaderListSize(16<<10),
 		grpc.MaxConcurrentStreams(16),
 	)
 	return s, nil
 }
 
-func (s *Server) Serve(l net.Listener) error { return s.grpc.Serve(l) }
+func (s *Server) Serve(l net.Listener) error {
+	return s.grpc.Serve(&limitedListener{Listener: l, slots: s.slots})
+}
+
+type limitedListener struct {
+	net.Listener
+	slots chan struct{}
+}
+
+func (l *limitedListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.slots <- struct{}{}:
+			return &limitedConn{Conn: conn, release: sync.OnceFunc(func() { <-l.slots })}, nil
+		default:
+			conn.Close()
+		}
+	}
+}
+
+type limitedConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *limitedConn) Close() error {
+	err := c.Conn.Close()
+	c.release()
+	return err
+}
 
 // Shutdown is called once. When ctx expires it cancels any remaining calls,
 // then waits for their audit records before closing the log.
@@ -126,6 +165,15 @@ func (s *Server) handle(_ any, stream grpc.ServerStream) error {
 	defer ctx.Value(callCancelKey{}).(context.CancelFunc)()
 
 	fullMethod, _ := grpc.MethodFromServerStream(stream)
+	if len(fullMethod) > maxMethodBytes {
+		prefix := fullMethod[:maxMethodBytes]
+		rec := newRecord(prefix)
+		if rec.Method == "" {
+			// The cut may fall before the separator or inside the service name.
+			rec.Method = prefix
+		}
+		return s.refuse(rec, start, nil, codes.PermissionDenied, "method")
+	}
 	rec := newRecord(fullMethod)
 	var body []byte
 	if err := stream.RecvMsg(&body); err != nil {
@@ -201,6 +249,7 @@ func (s *Server) record(rec *auditRecord, start time.Time) error {
 }
 
 func (s *Server) refuse(rec auditRecord, start time.Time, request []byte, code codes.Code, rule string) error {
+	rule = strings.ToValidUTF8(rule[:min(len(rule), maxRuleIDBytes)], "")
 	rec.RequestSHA256, rec.RequestBytes = digest(request), len(request)
 	rec.Decision, rec.RuleID = refused, rule
 	if err := s.record(&rec, start); err != nil {

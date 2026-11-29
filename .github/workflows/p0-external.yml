@@ -153,13 +153,14 @@ jobs:
             exit 1
           fi
           mkdir -m 0700 "$RUNNER_TEMP/gateway-out"
-          sudo chown 65534:65534 "$RUNNER_TEMP/gateway-out"
+          # The gateway marks the reservation as in use next to the file, so it lives in the writable directory.
+          cp -- "$RUNNER_TEMP/gateway/reservation.json" "$RUNNER_TEMP/gateway-out/reservation.json"
+          sudo chown -R 65534:65534 "$RUNNER_TEMP/gateway-out"
           docker create --name p0-ext-gateway --network bridge \
             --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
             --pids-limit 256 --memory 512m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
             --mount type=bind,source="$RUNNER_TEMP/bin/gateway",target=/opt/factory/gateway,readonly \
             --mount type=bind,source="$GITHUB_WORKSPACE/factory/policy/google-cloud-emulator.yaml",target=/etc/factory/policy.yaml,readonly \
-            --mount type=bind,source="$RUNNER_TEMP/gateway/reservation.json",target=/etc/factory/reservation.json,readonly \
             --mount type=bind,source="$RUNNER_TEMP/gateway-out",target=/out \
             -e FACTORY_GCP_WIF_PROVIDER -e FACTORY_GCP_SERVICE_ACCOUNT -e FACTORY_STATE_BUCKET \
             -e FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT -e FACTORY_COMMIT \
@@ -167,7 +168,7 @@ jobs:
             "$CHECK_IMAGE" /opt/factory/gateway serve -listen 0.0.0.0:8443 -listen-any \
             -policy /etc/factory/policy.yaml -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -test-member "$TEST_MEMBER" \
             -audit /out/audit.jsonl -summary /out/summary.json \
-            -reservation /etc/factory/reservation.json -work-id "$WORK_ID" >/dev/null
+            -reservation /out/reservation.json -work-id "$WORK_ID" >/dev/null
           docker network connect --alias gateway p0-ext-net p0-ext-gateway
           docker start p0-ext-gateway >/dev/null
           for _ in $(seq 60); do

@@ -17,6 +17,8 @@ import (
 const (
 	LedgerMonthLayout = "2006-01"
 	ledgerAttempts    = 5
+	ledgerPrefix      = "ledger/external-calls/"
+	maxLedgerBytes    = 1 << 20
 )
 
 type ledger struct {
@@ -66,7 +68,7 @@ func ValidLedgerMonth(month string) bool {
 	return err == nil
 }
 
-func ledgerObject(month string) string { return "ledger/external-calls/" + month + ".json" }
+func ledgerObject(month string) string { return ledgerPrefix + month + ".json" }
 
 // Reserve commits the requested amounts against the monthly limits.
 func (s *Store) Reserve(ctx context.Context, month, workID string, amounts, monthly map[string]int, meta ReservationMeta) error {

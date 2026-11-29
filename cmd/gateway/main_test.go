@@ -103,17 +103,76 @@ func TestParseFlags(t *testing.T) {
 func TestRunRejectsInvalidRecordingAccountBeforeListen(t *testing.T) {
 	const badAccount = "private-config-value"
 	var stdout strings.Builder
+	c := testCommands(nil, io.Discard)
+	c.stdout = &stdout
 	args := slices.Clone(requiredFlags)
-	args[slices.Index(args, "-reservation")+1] = writeReservation(t, "work-1")
-	code, err := run(t.Context(), append([]string{"serve"}, args...), func(name string) string {
+	args[slices.Index(args, "-reservation")+1] = writeReservationForMonth(t, "work-1", "2026-11")
+	c.getenv = func(name string) string {
 		if name == envExternalServiceAccount {
 			return badAccount
 		}
 		return gatewayEnv[name]
-	}, &stdout, io.Discard)
+	}
+	code, err := c.run(t.Context(), append([]string{"serve"}, args...))
 	if code != 2 || err == nil || !strings.Contains(err.Error(), envExternalServiceAccount) ||
 		strings.Contains(err.Error(), badAccount) || stdout.Len() != 0 {
 		t.Fatalf("run = %d, %v, stdout %q", code, err, stdout.String())
+	}
+}
+
+type readyListener struct {
+	net.Listener
+	ready func()
+}
+
+func (l readyListener) Accept() (net.Conn, error) {
+	l.ready()
+	return l.Listener.Accept()
+}
+
+func TestServeClaimsReservationBeforeListening(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		preexistingSummary bool
+		wantCode           int
+	}{
+		{"clean shutdown", false, 0},
+		{"summary write failure", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testCommands(nil, io.Discard)
+			// testCommands uses a local December timestamp that is still November UTC.
+			path := writeReservationForMonth(t, "work-1", "2026-11")
+			marker := path + ".serving"
+			dir := t.TempDir()
+			summaryPath := filepath.Join(dir, "summary.json")
+			if tc.preexistingSummary {
+				writeBudgetFile(t, summaryPath, "existing")
+			}
+			args := slices.Clone(requiredFlags)
+			args[slices.Index(args, "-reservation")+1] = path
+			args[slices.Index(args, "-audit")+1] = filepath.Join(dir, "audit.jsonl")
+			args[slices.Index(args, "-summary")+1] = summaryPath
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			listens := 0
+			c.listen = func(_, _ string) (net.Listener, error) {
+				listens++
+				if info, err := os.Stat(marker); err != nil || info.Mode().Perm() != 0o600 {
+					t.Fatalf("marker before listen = %v, %v", info, err)
+				}
+				return readyListener{Listener: bufconn.Listen(1 << 10), ready: cancel}, nil
+			}
+			code, err := c.runServe(ctx, args)
+			if code != tc.wantCode || (err != nil) != tc.preexistingSummary || listens != 1 {
+				t.Fatalf("first serve = %d, %v, listens = %d", code, err, listens)
+			}
+			args[slices.Index(args, "-audit")+1] = filepath.Join(dir, "another-audit.jsonl")
+			code, err = c.runServe(t.Context(), args)
+			if code != 2 || err == nil || !strings.Contains(err.Error(), "already been used") || listens != 1 {
+				t.Fatalf("second serve = %d, %v, listens = %d", code, err, listens)
+			}
+		})
 	}
 }
 
@@ -141,7 +200,8 @@ func TestServeWritesSummaryOnShutdown(t *testing.T) {
 	defer cancel()
 	var stdout strings.Builder
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, server, listener, summaryPath, &stdout) }()
+	res := reservation{WorkID: "work-1", Month: "2026-11"}
+	go func() { done <- serve(ctx, server, listener, res, summaryPath, &stdout) }()
 
 	conn, err := grpc.NewClient("passthrough:///gateway", grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
@@ -168,7 +228,8 @@ func TestServeWritesSummaryOnShutdown(t *testing.T) {
 	if err := json.Unmarshal(data, &summary); err != nil {
 		t.Fatal(err)
 	}
-	if !summary.CleanShutdown || summary.FirstSeq != 1 || summary.LastSeq != 1 ||
+	if !summary.CleanShutdown || summary.AuditError || summary.WorkID != res.WorkID || summary.Month != res.Month ||
+		summary.FirstSeq != 1 || summary.LastSeq != 1 ||
 		summary.Categories[""] != (gateway.CategoryCounts{Refused: 1}) || summary.Rules["method"] != 1 {
 		t.Errorf("summary = %+v", summary)
 	}

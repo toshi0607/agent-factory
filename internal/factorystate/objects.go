@@ -19,6 +19,15 @@ const (
 	readAttempts   = 4
 )
 
+func objectSizeLimit(name string) int {
+	if suffix, ok := strings.CutPrefix(name, ledgerPrefix); ok {
+		if month, ok := strings.CutSuffix(suffix, ".json"); ok && ValidLedgerMonth(month) {
+			return maxLedgerBytes
+		}
+	}
+	return maxObjectBytes
+}
+
 type tokenProvider interface {
 	Token(context.Context) (string, error)
 }
@@ -80,6 +89,7 @@ func (o *objects) Get(ctx context.Context, name string) ([]byte, int64, bool, er
 
 func (o *objects) get(ctx context.Context, name string, attempts int) ([]byte, int64, bool, error) {
 	operation := "read " + name
+	limit := objectSizeLimit(name)
 	var data []byte
 	var generation int64
 	var found bool
@@ -100,12 +110,12 @@ func (o *objects) get(ctx context.Context, name string, attempts int) ([]byte, i
 		if err != nil || generation <= 0 {
 			return errors.New(operation + ": response has no valid object generation")
 		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, maxObjectBytes+1))
+		data, err = io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 		if err != nil {
 			return fmt.Errorf("%s: %w", operation, errTransport)
 		}
-		if len(data) > maxObjectBytes {
-			return fmt.Errorf("%s: object exceeds %d bytes", operation, maxObjectBytes)
+		if len(data) > limit {
+			return fmt.Errorf("%s: object exceeds %d bytes", operation, limit)
 		}
 		found = true
 		return nil
@@ -145,8 +155,8 @@ func (o *objects) readNotFound(resp *http.Response, name, operation string) erro
 // the precondition failed and whether a failure leaves the outcome unknown.
 func (o *objects) upload(ctx context.Context, name string, data []byte, ifGeneration int64) (preconditionFailed, ambiguous bool, err error) {
 	operation := "write " + name
-	if len(data) > maxObjectBytes {
-		return false, false, fmt.Errorf("%s: object exceeds %d bytes", operation, maxObjectBytes)
+	if limit := objectSizeLimit(name); len(data) > limit {
+		return false, false, fmt.Errorf("%s: object exceeds %d bytes", operation, limit)
 	}
 	query := url.Values{
 		"uploadType":        {"media"},

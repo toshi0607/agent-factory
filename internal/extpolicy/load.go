@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"cel.dev/cel-go/cel"
 	_ "cloud.google.com/go/cloudtasks/apiv2/cloudtaskspb" // Register service descriptors.
@@ -30,7 +31,7 @@ type Engine struct {
 type method struct {
 	service, name, category, upstream string
 	input                             protoreflect.MessageType
-	forbidden                         []forbiddenField
+	fields                            fieldSet
 	resources                         []resourceRule
 	conditions                        []expression
 }
@@ -43,11 +44,6 @@ type expression struct {
 type resourceRule struct {
 	expression
 	pattern string
-}
-
-type forbiddenField struct {
-	path   string
-	fields []protoreflect.FieldDescriptor
 }
 
 const evaluationCostLimit = 10_000
@@ -98,8 +94,25 @@ func Load(p policy.Policy, files Resolver) (*Engine, error) {
 }
 
 func loadMethod(input protoreflect.MessageDescriptor, spec policy.ExternalMethod, patterns map[string]string, conditionVars []cel.EnvOption) (method, error) {
-	m := method{input: dynamicpb.NewMessageType(input), category: spec.Category}
-	resourcesEnv, err := cel.NewEnv(cel.Types(m.input.New().Interface()), cel.Variable("request", cel.ObjectType(string(input.FullName()))))
+	m := method{input: dynamicpb.NewMessageType(input), category: spec.Category, fields: make(fieldSet, len(spec.Fields))}
+	descriptors := make([]protoreflect.FieldDescriptor, len(spec.Fields))
+	for i, entry := range spec.Fields {
+		path, wildcard := strings.CutSuffix(entry, ".*")
+		field := resolveFieldPath(input, path)
+		if field == nil {
+			return method{}, fmt.Errorf("field %q does not resolve to a protobuf field", entry)
+		}
+		if wildcard && nestedMessage(field) == nil {
+			return method{}, fmt.Errorf("field %q requires a message for its wildcard", entry)
+		}
+		descriptors[i] = field
+		m.fields[entry] = true
+	}
+	resourcesEnv, err := cel.NewEnv(
+		cel.Types(m.input.New().Interface()),
+		cel.Variable("request", cel.ObjectType(string(input.FullName()))),
+		cel.EnableMacroCallTracking(),
+	)
 	if err != nil {
 		return method{}, fmt.Errorf("resource environment: %w", err)
 	}
@@ -109,31 +122,48 @@ func loadMethod(input protoreflect.MessageDescriptor, spec policy.ExternalMethod
 	}
 
 	covered := make(map[string]bool)
-	for _, path := range spec.ForbiddenFields {
-		fields, err := resolveFieldPath(input, path)
-		if err != nil {
-			return method{}, err
-		}
-		m.forbidden = append(m.forbidden, forbiddenField{path: path, fields: fields})
-		covered[path] = true
-	}
+	requestScope := map[string]string{"request": "request"}
 	for _, rule := range spec.Resources {
 		program, tree, err := compile(resourcesEnv, rule.Expr, cel.StringType, cel.ListType(cel.StringType))
 		if err != nil {
 			return method{}, fmt.Errorf("resource rule %q: %w", rule.ID, err)
 		}
+		referenced := make(map[string]bool)
+		markRequestFields(tree.NativeRep(), tree.NativeRep().Expr(), requestScope, referenced)
+		for _, path := range slices.Sorted(maps.Keys(referenced)) {
+			if resolveFieldPath(input, path) == nil {
+				return method{}, fmt.Errorf("resource rule %q references unknown field %q", rule.ID, path)
+			}
+			if !m.fields.allows(path) {
+				return method{}, fmt.Errorf("resource rule %q references field %q outside fields", rule.ID, path)
+			}
+		}
+		maps.Copy(covered, referenced)
 		m.resources = append(m.resources, resourceRule{expression{rule.ID, program}, patterns[rule.Pattern]})
-		markRequestFields(tree.NativeRep(), tree.NativeRep().Expr(), map[string]string{"request": "request"}, covered)
-	}
-	if err := verifyReferenceCoverage(input, covered); err != nil {
-		return method{}, err
 	}
 	for _, rule := range spec.Conditions {
-		program, _, err := compile(conditionsEnv, rule.Expr, cel.BoolType)
+		program, tree, err := compile(conditionsEnv, rule.Expr, cel.BoolType)
 		if err != nil {
 			return method{}, fmt.Errorf("condition rule %q: %w", rule.ID, err)
 		}
 		m.conditions = append(m.conditions, expression{rule.ID, program})
+		markRequestFields(tree.NativeRep(), tree.NativeRep().Expr(), requestScope, covered)
+	}
+	maxCoveredLen := 0
+	for path := range covered {
+		maxCoveredLen = max(maxCoveredLen, len(path))
+	}
+	for i, entry := range spec.Fields {
+		path, wildcard := strings.CutSuffix(entry, ".*")
+		field := descriptors[i]
+		if err := verifyReferenceCoverage(field, path, covered); err != nil {
+			return method{}, err
+		}
+		if wildcard {
+			if err := verifyWildcardCoverage(nestedMessage(field), path+".", covered, maxCoveredLen, make(map[protoreflect.FullName]bool)); err != nil {
+				return method{}, err
+			}
+		}
 	}
 	return m, nil
 }

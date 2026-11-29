@@ -130,7 +130,7 @@ func (c commands) settle(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	used, note, err := settlementUsage(*summaryPath, res.Reserved)
+	used, note, err := settlementUsage(*summaryPath, res)
 	if err != nil {
 		return 2, err
 	}
@@ -151,10 +151,10 @@ func (c commands) settle(ctx context.Context, args []string) (int, error) {
 	return 0, nil
 }
 
-func settlementUsage(path string, reserved map[string]int) (used map[string]int, note string, err error) {
+func settlementUsage(path string, res reservation) (used map[string]int, note string, err error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return reserved, "Gateway summary is missing. Counting the full reservation.", nil
+		return res.Reserved, "Gateway summary is missing. Counting the full reservation.", nil
 	}
 	if err != nil {
 		return nil, "", errors.New("could not read -summary")
@@ -163,8 +163,11 @@ func settlementUsage(path string, reserved map[string]int) (used map[string]int,
 	if json.Unmarshal(data, &summary) != nil {
 		return nil, "", errors.New("invalid -summary")
 	}
+	if summary.WorkID != res.WorkID || summary.Month != res.Month {
+		return nil, "", errors.New("-summary work_id and month must match -reservation")
+	}
 	if !summary.CleanShutdown {
-		return reserved, "Gateway did not shut down cleanly. Counting the full reservation.", nil
+		return res.Reserved, "Gateway did not shut down cleanly. Counting the full reservation.", nil
 	}
 	if summary.Categories == nil {
 		return nil, "", errors.New("invalid -summary: missing categories")

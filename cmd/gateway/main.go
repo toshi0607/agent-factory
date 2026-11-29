@@ -129,7 +129,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	defer transport.CloseIdleConnections()
 	c := commands{
 		getenv: getenv, stdout: stdout, stderr: stderr, now: time.Now, sleep: sleepContext,
-		client: &http.Client{Transport: transport},
+		client: &http.Client{Transport: transport}, listen: net.Listen,
 	}
 	c.openState = func() (budgetState, error) {
 		cfg, err := stateConfig(getenv)
@@ -167,6 +167,7 @@ type commands struct {
 	now            func() time.Time
 	sleep          func(context.Context, time.Duration) error
 	client         *http.Client
+	listen         func(string, string) (net.Listener, error)
 	openState      func() (budgetState, error)
 	// openRecord returns the recording-project API and the principal it acts as.
 	openRecord func() (recordAPI, string, error)
@@ -219,6 +220,9 @@ func (c commands) runServe(ctx context.Context, args []string) (int, error) {
 	if res.WorkID != opts.workID {
 		return 2, errors.New("-work-id does not match -reservation")
 	}
+	if res.Month != c.now().UTC().Format(factorystate.LedgerMonthLayout) {
+		return 2, errors.New("-reservation must be for the current UTC month")
+	}
 	p, err := policy.Load(opts.policy)
 	if err != nil {
 		return 2, errors.New("could not load -policy")
@@ -243,7 +247,15 @@ func (c commands) runServe(ctx context.Context, args []string) (int, error) {
 	if !opts.listenAny && (len(addr.IP) == 0 || addr.IP.IsUnspecified()) {
 		return 2, errors.New("wildcard -listen requires -listen-any")
 	}
-	listener, err := net.ListenTCP("tcp", addr)
+	// Keep the marker after exit so a restart cannot spend the budget again.
+	marker, err := os.OpenFile(opts.reservation+".serving", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return 2, errors.New("-reservation has already been used to start a gateway")
+	}
+	if err != nil || marker.Close() != nil {
+		return 2, errors.New("could not create the -reservation serving marker")
+	}
+	listener, err := c.listen("tcp", addr.String())
 	if err != nil {
 		return 2, errors.New("could not open -listen")
 	}
@@ -255,13 +267,13 @@ func (c commands) runServe(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, errors.New("could not create -audit")
 	}
-	if err := serve(ctx, server, listener, opts.summary, c.stdout); err != nil {
+	if err := serve(ctx, server, listener, res, opts.summary, c.stdout); err != nil {
 		return 1, err
 	}
 	return 0, nil
 }
 
-func serve(ctx context.Context, server *gateway.Server, listener net.Listener, summaryPath string, stdout io.Writer) error {
+func serve(ctx context.Context, server *gateway.Server, listener net.Listener, res reservation, summaryPath string, stdout io.Writer) error {
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	fmt.Fprintln(stdout, "gateway ready")
@@ -277,6 +289,7 @@ func serve(ctx context.Context, server *gateway.Server, listener net.Listener, s
 	drain, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	summary, err := server.Shutdown(drain)
+	summary.WorkID, summary.Month = res.WorkID, res.Month
 	if err != nil {
 		serveErr = errors.Join(serveErr, errors.New("could not finish audit or close upstream connections"))
 	}

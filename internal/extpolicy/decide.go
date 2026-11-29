@@ -34,6 +34,9 @@ type Decision struct {
 const (
 	maxRequestBytes       = 1 << 20
 	maxResourceAuditBytes = 200
+	maxWildcardBytes      = 255
+	maxRuleIDBytes        = 256
+	maxReasonBytes        = 1024
 )
 
 var (
@@ -91,11 +94,9 @@ func (e *Engine) Decide(rt Runtime, fullMethod string, wire []byte) (d Decision)
 	if hasUnknown(msg) {
 		return d.deny("unknown-field", "request contains unknown protobuf fields")
 	}
-	for _, field := range m.forbidden {
-		d.RuleID = "forbidden-field:" + field.path
-		if isSet(msg, field.fields) {
-			return d.deny(d.RuleID, "forbidden field is set")
-		}
+	d.RuleID = "field"
+	if path := m.fields.disallowed(msg, ""); path != "" {
+		return d.deny("field:"+path, "field is not allowed")
 	}
 	d.RuleID = "decode"
 	if rt.Validate() != nil {
@@ -144,17 +145,16 @@ func (e *Engine) Decide(rt Runtime, fullMethod string, wire []byte) (d Decision)
 
 func (d Decision) deny(ruleID, reason string) Decision {
 	d.Allowed, d.Forward = false, nil
-	d.RuleID, d.Reason = ruleID, reason
-	if strings.HasPrefix(ruleID, "resource:") {
-		for i, name := range d.Resources {
-			end := min(len(name), maxResourceAuditBytes)
-			for end > 0 && end < len(name) && !utf8.RuneStart(name[end]) {
-				end--
-			}
-			d.Resources[i] = name[:end]
-		}
-	}
+	d.RuleID, d.Reason = truncateUTF8(ruleID, maxRuleIDBytes), truncateUTF8(reason, maxReasonBytes)
 	return d
+}
+
+func truncateUTF8(value string, limit int) string {
+	end := min(len(value), limit)
+	for end > 0 && end < len(value) && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end]
 }
 
 func (d *Decision) checkResources(value ref.Val, pattern string) string {
@@ -164,9 +164,10 @@ func (d *Decision) checkResources(value ref.Val, pattern string) string {
 			return "resource expression did not yield a string"
 		}
 		name := string(resource)
-		d.Resources = append(d.Resources, name)
+		auditName := truncateUTF8(name, maxResourceAuditBytes)
+		d.Resources = append(d.Resources, auditName)
 		if !matchResource(pattern, name) {
-			return fmt.Sprintf("resource name %q does not match pattern", name[:min(len(name), maxResourceAuditBytes)])
+			return fmt.Sprintf("resource name %q does not match pattern", auditName)
 		}
 		return ""
 	}
@@ -203,6 +204,9 @@ func matchResource(pattern, name string) bool {
 			}
 			continue
 		}
+		if len(segment) > maxWildcardBytes {
+			return false
+		}
 		afterPrefix, ok := strings.CutPrefix(segment, prefix)
 		if !ok {
 			return false
@@ -229,14 +233,26 @@ func hasUnknown(msg protoreflect.Message) bool {
 	return found
 }
 
-func isSet(msg protoreflect.Message, path []protoreflect.FieldDescriptor) bool {
-	field := path[0]
-	if !msg.Has(field) {
-		return false
-	}
-	return len(path) == 1 || anyMessage(field, msg.Get(field), func(nested protoreflect.Message) bool {
-		return isSet(nested, path[1:])
+func (fields fieldSet) disallowed(msg protoreflect.Message, prefix string) string {
+	var denied string
+	msg.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		path := prefix + string(field.Name())
+		if fields[path+".*"] {
+			return true
+		}
+		if !fields[path] {
+			denied = path
+			return false
+		}
+		if nestedMessage(field) != nil {
+			anyMessage(field, value, func(nested protoreflect.Message) bool {
+				denied = fields.disallowed(nested, path+".")
+				return denied != ""
+			})
+		}
+		return denied == ""
 	})
+	return denied
 }
 
 func anyMessage(field protoreflect.FieldDescriptor, value protoreflect.Value, match func(protoreflect.Message) bool) bool {

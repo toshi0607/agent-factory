@@ -42,11 +42,14 @@ type CategoryCounts struct {
 // Summary counts final decisions. An empty category denotes calls refused
 // before the policy identified a category. Intents are not counted twice.
 type Summary struct {
+	WorkID        string                    `json:"work_id"`
+	Month         string                    `json:"month"`
 	Categories    map[string]CategoryCounts `json:"categories"`
 	Rules         map[string]uint64         `json:"rules"`
 	FirstSeq      uint64                    `json:"first_seq"`
 	LastSeq       uint64                    `json:"last_seq"`
 	CleanShutdown bool                      `json:"clean_shutdown"`
+	AuditError    bool                      `json:"audit_error,omitzero"`
 }
 
 type auditLog struct {
@@ -120,7 +123,8 @@ func (a *auditLog) append(rec *auditRecord) error {
 }
 
 func (a *auditLog) close() (Summary, error) {
-	err := errors.Join(a.file.Sync(), a.file.Close())
+	err := errors.Join(a.err, a.file.Sync(), a.file.Close())
 	a.summary.CleanShutdown = err == nil
+	a.summary.AuditError = err != nil
 	return a.summary, err
 }

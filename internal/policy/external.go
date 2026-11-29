@@ -47,10 +47,10 @@ type ExternalService struct {
 }
 
 type ExternalMethod struct {
-	Category        string              `yaml:"category"`
-	Resources       []ExternalResource  `yaml:"resources"`
-	Conditions      []ExternalCondition `yaml:"conditions"`
-	ForbiddenFields []string            `yaml:"forbidden_fields"`
+	Category   string              `yaml:"category"`
+	Fields     []string            `yaml:"fields"`
+	Resources  []ExternalResource  `yaml:"resources"`
+	Conditions []ExternalCondition `yaml:"conditions"`
 }
 
 type ExternalResource struct {
@@ -66,7 +66,7 @@ type ExternalCondition struct {
 
 var (
 	identifier      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	fieldPath       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
+	fieldPath       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*(\.\*)?$`)
 	resourceSegment = regexp.MustCompile(`^(?:[A-Za-z0-9_.~-]|\{project\}|\{run\}|\*)+$`)
 )
 
@@ -122,6 +122,9 @@ func (p *External) Validate() error {
 }
 
 func (p *External) validateMethod(method ExternalMethod) error {
+	if len(method.Resources) == 0 {
+		return fmt.Errorf("at least one resource rule is required")
+	}
 	ids := make(map[string]bool)
 	checkRule := func(id, expr string) error {
 		if strings.TrimSpace(id) == "" || ids[id] || strings.TrimSpace(expr) == "" {
@@ -143,12 +146,12 @@ func (p *External) validateMethod(method ExternalMethod) error {
 			return err
 		}
 	}
-	forbidden := make(map[string]bool)
-	for _, path := range method.ForbiddenFields {
-		if !fieldPath.MatchString(path) || forbidden[path] {
-			return fmt.Errorf("forbidden field %q must be a unique protobuf field path", path)
+	fields := make(map[string]bool)
+	for _, path := range method.Fields {
+		if !fieldPath.MatchString(path) || fields[path] {
+			return fmt.Errorf("field %q must be a unique protobuf field path", path)
 		}
-		forbidden[path] = true
+		fields[path] = true
 	}
 	return nil
 }

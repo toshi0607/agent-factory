@@ -23,7 +23,8 @@ import (
 func TestLoadRejectsInvalidMethods(t *testing.T) {
 	for _, tt := range []struct {
 		name, service, method, resourceExpr, conditionExpr, want string
-		forbidden                                                []string
+		fields                                                   []string
+		noResources                                              bool
 	}{
 		{name: "unknown service", service: "example.cloud.Unknown", method: "GetSecret", want: "unknown"},
 		{name: "message used as service", service: "google.cloud.secretmanager.v1.GetSecretRequest", method: "GetSecret", want: "unknown"},
@@ -38,20 +39,34 @@ func TestLoadRejectsInvalidMethods(t *testing.T) {
 		{name: "wrong condition type", service: sm, method: "GetSecret", conditionExpr: "request.name", want: "condition rule \"check\""},
 		{name: "dynamic condition type", service: sm, method: "GetSecret", conditionExpr: "dyn(request.name)", want: "expected result type [bool], got dyn"},
 		{name: "unknown condition variable", service: sm, method: "GetSecret", conditionExpr: "request.name in missing", want: "condition rule \"check\""},
+		{name: "no resource rule", service: sm, method: "GetSecret", noResources: true, want: "at least one resource rule"},
 		{name: "missing reference", service: sm, method: "GetSecret", resourceExpr: "\"request.name\"", want: "reference field \"name\""},
-		{name: "condition cannot cover reference", service: sm, method: "GetSecret", resourceExpr: "\"constant\"", conditionExpr: "has(request.name)", want: "reference field \"name\""},
+		{name: "resource field outside allowlist", service: sm, method: "GetSecret", fields: []string{}, want: "references field \"name\" outside fields"},
+		{name: "non-reference resource field outside allowlist", service: sm, method: "ListSecrets", fields: []string{"parent"}, resourceExpr: "request.parent + request.filter", want: "references field \"filter\" outside fields"},
+		{name: "dynamic unknown resource field", service: sm, method: "GetSecret", resourceExpr: "string(dyn(request).missing)", want: "references unknown field \"missing\""},
+		{name: "dynamic indexed resource field", service: sm, method: "GetSecret", resourceExpr: "string(dyn(request)[\"missing\"])", want: "references unknown field \"missing\""},
+		{name: "update nested name", service: sm, method: "UpdateSecret", fields: []string{"secret", "secret.name"}, resourceExpr: "\"constant\"", want: "reference field \"secret.name\""},
+		{name: "update nested name through wildcard", service: sm, method: "UpdateSecret", fields: []string{"secret.*"}, resourceExpr: "\"constant\"", want: "reference field \"secret.name\""},
+		{name: "tags map needs a rule", service: sm, method: "CreateSecret", fields: []string{"secret", "secret.tags"}, resourceExpr: "\"constant\"", want: "reference field \"secret.tags\""},
 		{name: "shadowed request cannot cover reference", service: sm, method: "GetSecret", resourceExpr: "[google.cloud.secretmanager.v1.GetSecretRequest{name: \"fake\"}].map(request, request.name)", want: "reference field \"name\""},
-		{name: "forbidden field typo", service: sm, method: "GetSecret", forbidden: []string{"naem"}, want: "forbidden field \"naem\""},
-		{name: "forbidden path through scalar", service: sm, method: "GetSecret", forbidden: []string{"name.inner"}, want: "forbidden field \"name.inner\""},
+		{name: "field typo", service: sm, method: "GetSecret", fields: []string{"naem"}, want: "field \"naem\""},
+		{name: "path through scalar", service: sm, method: "GetSecret", fields: []string{"name.inner"}, want: "field \"name.inner\""},
+		{name: "wildcard on scalar", service: sm, method: "GetSecret", fields: []string{"name.*"}, want: "field \"name.*\" requires a message"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := example(t)
-			spec := policy.ExternalMethod{Category: "test", ForbiddenFields: tt.forbidden}
+			fields := tt.fields
+			if fields == nil {
+				fields = []string{"name"}
+			}
+			spec := policy.ExternalMethod{Category: "test", Fields: fields}
 			source := tt.resourceExpr
 			if source == "" {
 				source = "request.name"
 			}
-			spec.Resources = []policy.ExternalResource{{ID: "target", Expr: source, Pattern: "secret"}}
+			if !tt.noResources {
+				spec.Resources = []policy.ExternalResource{{ID: "target", Expr: source, Pattern: "secret"}}
+			}
 			if tt.conditionExpr != "" {
 				spec.Conditions = []policy.ExternalCondition{{ID: "check", Expr: tt.conditionExpr}}
 			}
@@ -88,6 +103,7 @@ func TestCELRuntime(t *testing.T) {
 			p := example(t)
 			setOnlyMethod(p, sm, "ListSecrets", policy.ExternalMethod{
 				Category:   "test",
+				Fields:     []string{"parent", "page_size"},
 				Resources:  []policy.ExternalResource{{ID: "parent", Expr: tt.resourceExpr, Pattern: "project"}},
 				Conditions: []policy.ExternalCondition{{ID: "check", Expr: tt.conditionExpr}},
 			})
@@ -99,6 +115,19 @@ func TestCELRuntime(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConditionCoversReferenceField(t *testing.T) {
+	p := example(t)
+	setOnlyMethod(p, sm, "GetSecret", policy.ExternalMethod{
+		Category:   "test",
+		Fields:     []string{"name"},
+		Resources:  []policy.ExternalResource{{ID: "project", Expr: `"` + project + `"`, Pattern: "project"}},
+		Conditions: []policy.ExternalCondition{{ID: "name", Expr: `request.name == "` + secret + `"`}},
+	})
+	engine := load(t, p)
+	assertRule(t, engine.Decide(runtime, "/"+sm+"/GetSecret", wire(t, &secretmanagerpb.GetSecretRequest{Name: secret})), "")
+	assertRule(t, engine.Decide(runtime, "/"+sm+"/GetSecret", nil), "condition:name")
 }
 
 func TestCELEvaluationCost(t *testing.T) {
@@ -139,21 +168,28 @@ func TestAnnotatedMapReferenceAndUnknownFields(t *testing.T) {
 
 	for _, tt := range []struct {
 		name, source, wantError, wantRule string
-		forbidden                         []string
+		fields                            []string
 		entry                             *dynamicpb.Message
 	}{
-		{name: "missing annotation coverage", wantError: "entries.ref"},
-		{name: "all targets accepted", source: "request.entries.map(k, request.entries[k].ref)", entry: known},
-		{name: "other target refused", source: "request.entries.map(k, request.entries[k].ref)", entry: bad, wantRule: "resource:targets"},
-		{name: "forbidden target", forbidden: []string{"entries.ref"}, entry: known, wantRule: "forbidden-field:entries.ref"},
-		{name: "absent target", forbidden: []string{"entries.ref"}},
-		{name: "unknown before forbidden in map value", forbidden: []string{"entries.ref"}, entry: unknown, wantRule: "unknown-field"},
+		{name: "missing annotation coverage", fields: []string{"entries", "entries.ref"}, wantError: "entries.ref"},
+		{name: "missing annotation coverage through wildcard", fields: []string{"entries.*"}, wantError: "entries.ref"},
+		{name: "all targets accepted", fields: []string{"entries", "entries.ref"}, source: "request.entries.map(k, request.entries[k].ref)", entry: known},
+		{name: "other target refused", fields: []string{"entries.*"}, source: "request.entries.map(k, request.entries[k].ref)", entry: bad, wantRule: "resource:targets"},
+		{name: "map dot selection", fields: []string{"entries.*"}, source: "request.entries.first.ref", entry: known},
+		{name: "disallowed target", fields: []string{"entries"}, entry: known, wantRule: "field:entries.ref"},
+		{name: "absent target", fields: []string{"entries"}},
+		{name: "unknown before allowlist in map value", fields: []string{"entries"}, entry: unknown, wantRule: "unknown-field"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := example(t)
-			spec := policy.ExternalMethod{Category: "test", ForbiddenFields: tt.forbidden}
-			if tt.source != "" {
-				spec.Resources = []policy.ExternalResource{{ID: "targets", Expr: tt.source, Pattern: "secret"}}
+			source := tt.source
+			if source == "" {
+				source = `"` + secret + `"`
+			}
+			spec := policy.ExternalMethod{
+				Category:  "test",
+				Fields:    tt.fields,
+				Resources: []policy.ExternalResource{{ID: "targets", Expr: source, Pattern: "secret"}},
 			}
 			setOnlyMethod(p, service, "Write", spec)
 			engine, err := extpolicy.Load(p, files)

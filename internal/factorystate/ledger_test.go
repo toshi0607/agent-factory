@@ -202,14 +202,15 @@ func TestLedgerRejectsInvalidObjectsAndSize(t *testing.T) {
 		{"null used count", `{"month":"2026-11","entries":{"work":{"reserved":{"read":3},"used":{"read":null},"reserved_at":"2026-11-28T09:00:00Z","settled_at":"2026-11-28T09:01:00Z","run_id":"","run_attempt":""}}}`},
 		{"null entries", `{"month":"2026-11","entries":null}`},
 		{"null entry", `{"month":"2026-11","entries":{"work":null}}`},
-		{"oversize read", strings.Repeat(" ", maxObjectBytes+1)},
+		{"oversize read", strings.Repeat(" ", maxLedgerBytes+1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFake(t)
 			s := f.store(t)
 			f.objects[novemberLedger] = fakeObject{data: []byte(tc.data), generation: 1}
-			if err := s.Reserve(t.Context(), "2026-11", "work", nil, nil, ReservationMeta{}); err == nil {
-				t.Fatal("Reserve accepted invalid ledger")
+			if err := s.Reserve(t.Context(), "2026-11", "work", nil, nil, ReservationMeta{}); err == nil ||
+				(tc.name == "oversize read" && !strings.Contains(err.Error(), "object exceeds 1048576 bytes")) {
+				t.Fatalf("Reserve accepted invalid ledger or returned an unexpected error: %v", err)
 			}
 			if _, err := s.Settle(t.Context(), "2026-11", "work", nil); err == nil {
 				t.Fatal("Settle accepted invalid ledger")
@@ -222,8 +223,29 @@ func TestLedgerRejectsInvalidObjectsAndSize(t *testing.T) {
 	f := newFake(t)
 	s := f.store(t)
 	ctx := t.Context()
-	if err := s.Reserve(ctx, "2026-11", "work", nil, nil, ReservationMeta{RunID: strings.Repeat("a", maxObjectBytes)}); err == nil || len(f.objects) != 0 {
+	if err := s.Reserve(ctx, "2026-11", "work", nil, nil, ReservationMeta{RunID: strings.Repeat("a", maxLedgerBytes)}); err == nil ||
+		!strings.Contains(err.Error(), "object exceeds 1048576 bytes") || len(f.objects) != 0 {
 		t.Fatalf("oversize write = %v; object count = %d", err, len(f.objects))
+	}
+}
+
+func TestLedgerReadsAndWritesAboveOrdinaryObjectLimit(t *testing.T) {
+	f := newFake(t)
+	s := f.store(t)
+	meta := ReservationMeta{RunID: strings.Repeat("a", 64<<10)}
+	amounts := map[string]int{"read": 1}
+	if err := s.Reserve(t.Context(), "2026-11", "work", amounts, amounts, meta); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(f.objects[novemberLedger].data); got <= 64<<10 {
+		t.Fatalf("ledger has %d bytes, want more than 64 KiB", got)
+	}
+	if found, err := s.Settle(t.Context(), "2026-11", "work", amounts); err != nil || !found {
+		t.Fatalf("settle large ledger = %t, %v", found, err)
+	}
+	entry := readFakeLedger(t, f, novemberLedger).Entries["work"]
+	if entry.SettledAt == nil || entry.RunID != meta.RunID || entry.Used["read"] != 1 {
+		t.Fatal("large ledger did not preserve its entry through settlement")
 	}
 }
 

@@ -115,6 +115,7 @@ func newHarness(t *testing.T, budget int, reply func(grpc.ServerStream, string) 
 			Upstream: upstream,
 			Methods: map[string]policy.ExternalMethod{"GetSecret": {
 				Category:   "read",
+				Fields:     []string{"name"},
 				Resources:  []policy.ExternalResource{{ID: "name", Expr: "request.name", Pattern: "secret"}},
 				Conditions: []policy.ExternalCondition{{ID: "suffix", Expr: `request.name.endsWith("-allowed")`}},
 			}},
@@ -536,6 +537,104 @@ func TestRequestSizeLimit(t *testing.T) {
 	}
 }
 
+func TestOverlongMethodRefusedBeforeReadingRequest(t *testing.T) {
+	h := newHarness(t, 1, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for _, method := range []string{getSecret + strings.Repeat("x", 256), "/" + strings.Repeat("x", 256) + "/Call"} {
+		stream, err := h.client.NewStream(ctx, &grpc.StreamDesc{ClientStreams: true, ServerStreams: true}, method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response []byte
+		assertRefusal(t, stream.RecvMsg(&response), codes.PermissionDenied, "method")
+	}
+	if h.stop.calls.Load() != 0 || h.tokens.calls.Load() != 0 || h.dials.Load() != 0 {
+		t.Fatal("overlong method started request processing")
+	}
+	recs := records(t, h)
+	if len(recs) != 2 || recs[0].RuleID != "method" || recs[0].RequestBytes != 0 ||
+		"/"+recs[0].Service+"/"+recs[0].Method != (getSecret + strings.Repeat("x", 256))[:256] ||
+		recs[1].RuleID != "method" || recs[1].RequestBytes != 0 || recs[1].Method != "/"+strings.Repeat("x", 255) {
+		t.Fatalf("audit = %+v", recs)
+	}
+}
+
+func TestHeaderListSizeLimit(t *testing.T) {
+	h := newHarness(t, 2, nil)
+	data := wireName(secretName)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := h.call(metadata.AppendToOutgoingContext(ctx, "test-header", strings.Repeat("x", 15<<10)), getSecret, data); err != nil {
+		t.Fatalf("header below limit: %v", err)
+	}
+	if _, err := h.call(metadata.AppendToOutgoingContext(ctx, "test-header", strings.Repeat("x", 16<<10)), getSecret, data); err == nil {
+		t.Fatal("oversized header was accepted")
+	}
+	if len(h.requests()) != 1 || len(records(t, h)) != 2 {
+		t.Fatal("oversized header reached the gateway handler")
+	}
+}
+
+func TestConnectionLimit(t *testing.T) {
+	l := &limitedListener{Listener: bufconn.Listen(1 << 10), slots: make(chan struct{}, maxConnections)}
+	defer l.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	next := func() <-chan result {
+		accepted := make(chan result, 1)
+		go func() {
+			conn, err := l.Accept()
+			accepted <- result{conn, err}
+		}()
+		return accepted
+	}
+	dial := func() net.Conn {
+		conn, err := l.Listener.(*bufconn.Listener).DialContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	await := func(accepted <-chan result) net.Conn {
+		select {
+		case r := <-accepted:
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			t.Cleanup(func() { r.conn.Close() })
+			return r.conn
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return nil
+		}
+	}
+	var active []net.Conn
+	for range 8 {
+		accepted := next()
+		dial()
+		active = append(active, await(accepted))
+	}
+	accepted := next()
+	excess := dial()
+	excess.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := excess.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("ninth connection read = %v, want EOF", err)
+	}
+	active[0].Close()
+	active[0].Close()
+	dial()
+	await(accepted)
+	if got := len(l.slots); got != 8 {
+		t.Fatalf("active slots after reusing a connection = %d, want 8", got)
+	}
+}
+
 func TestAuditWriteFailurePreventsForwarding(t *testing.T) {
 	h := newHarness(t, 1, nil)
 	readOnly, err := os.Open(h.audit)
@@ -552,7 +651,8 @@ func TestAuditWriteFailurePreventsForwarding(t *testing.T) {
 		t.Fatal("forwarded without a durable intent")
 	}
 	summary, err := h.shutdown()
-	if err != nil || !summary.CleanShutdown || summary.Categories["read"] != (CategoryCounts{Refused: 1}) || summary.Rules["audit"] != 1 {
+	if err == nil || !errors.Is(err, h.server.audit.err) || summary.CleanShutdown || !summary.AuditError ||
+		summary.Categories["read"] != (CategoryCounts{Refused: 1}) || summary.Rules["audit"] != 1 {
 		t.Errorf("shutdown = %+v, %v", summary, err)
 	}
 }
@@ -586,7 +686,8 @@ func TestFinalAuditFailureLeavesIntent(t *testing.T) {
 		t.Fatalf("want one upstream request and its intent, got %d requests and %+v", len(h.requests()), recs)
 	}
 	summary, err := h.shutdown()
-	if err != nil || !summary.CleanShutdown || summary.Categories["read"] != (CategoryCounts{Forwarded: 1, Refused: 1}) ||
+	if err == nil || !errors.Is(err, h.server.audit.err) || summary.CleanShutdown || !summary.AuditError ||
+		summary.Categories["read"] != (CategoryCounts{Forwarded: 1, Refused: 1}) ||
 		summary.Rules["audit"] != 2 {
 		t.Errorf("shutdown = %+v, %v", summary, err)
 	}
