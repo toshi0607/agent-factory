@@ -162,7 +162,7 @@ func (s Step) request(vars Variables, responses map[string]proto.Message, exampl
 			if response := responses[ref.step]; response != nil {
 				if value, found := ref.value(response.ProtoReflect()); found {
 					last := ref.path[len(ref.path)-1]
-					return jsonValue(last.field, value, last.index >= 0)
+					return JSONValue(last.field, value, last.index >= 0)
 				}
 			}
 		}
@@ -286,7 +286,7 @@ func exampleValue(field protoreflect.FieldDescriptor, indexed bool) (any, error)
 	}
 	switch field.Kind() {
 	case protoreflect.MessageKind, protoreflect.GroupKind:
-		return jsonValue(field, protoreflect.ValueOfMessage(dynamicpb.NewMessage(field.Message())), true)
+		return JSONValue(field, protoreflect.ValueOfMessage(dynamicpb.NewMessage(field.Message())), true)
 	case protoreflect.StringKind:
 		return "placeholder", nil
 	case protoreflect.BytesKind:
@@ -303,12 +303,14 @@ func exampleValue(field protoreflect.FieldDescriptor, indexed bool) (any, error)
 	}
 }
 
-func jsonValue(field protoreflect.FieldDescriptor, value protoreflect.Value, indexed bool) (any, error) {
+// JSONValue converts a protobuf field value to a value that marshals as protojson.
+// Set indexed when the value is a single element of a repeated field.
+func JSONValue(field protoreflect.FieldDescriptor, value protoreflect.Value, indexed bool) (any, error) {
 	if field.IsMap() {
 		result := make(map[string]any)
 		var err error
 		value.Map().Range(func(key protoreflect.MapKey, value protoreflect.Value) bool {
-			result[fmt.Sprint(key.Interface())], err = jsonValue(field.MapValue(), value, true)
+			result[fmt.Sprint(key.Interface())], err = JSONValue(field.MapValue(), value, true)
 			return err == nil
 		})
 		return result, err
@@ -317,7 +319,7 @@ func jsonValue(field protoreflect.FieldDescriptor, value protoreflect.Value, ind
 		list := value.List()
 		result := make([]any, list.Len())
 		for i := range result {
-			item, err := jsonValue(field, list.Get(i), true)
+			item, err := JSONValue(field, list.Get(i), true)
 			if err != nil {
 				return nil, err
 			}

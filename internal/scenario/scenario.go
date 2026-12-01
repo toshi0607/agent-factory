@@ -82,17 +82,35 @@ func Method(rpc string) (protoreflect.MethodDescriptor, error) {
 
 // Load reads YAML files in dir and reports schema, path, and template violations.
 func Load(dir string) ([]Scenario, []Violation, error) {
-	return load(dir, nil)
+	return load(dir, ".", nil)
 }
 
-func load(dir string, checkStep func(Step, func(string, string, string))) ([]Scenario, []Violation, error) {
+// LoadFile reads one scenario from a slash-separated path relative to dir.
+func LoadFile(dir, file string) (Scenario, []Violation, error) {
+	if path.Ext(file) != ".yaml" {
+		return Scenario{}, nil, fmt.Errorf("expected a .yaml scenario file: %q", file)
+	}
+	scenarios, violations, err := load(dir, file, nil)
+	if err != nil {
+		return Scenario{}, nil, err
+	}
+	if len(scenarios) != 1 || scenarios[0].Path != file {
+		return Scenario{}, nil, fmt.Errorf("expected one scenario file: %q", file)
+	}
+	return scenarios[0], violations, nil
+}
+
+func load(dir, start string, checkStep func(Step, func(string, string, string))) ([]Scenario, []Violation, error) {
 	scenarios := []Scenario{}
 	violations := []Violation{}
 	names := make(map[string]string)
 	root := os.DirFS(dir)
-	err := fs.WalkDir(root, ".", func(file string, entry fs.DirEntry, err error) error {
+	visit := func(file string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if start != "." && (entry.IsDir() || !entry.Type().IsRegular()) {
+			return fmt.Errorf("expected a regular scenario file: %q", file)
 		}
 		ext := path.Ext(file)
 		if entry.IsDir() || (!strings.EqualFold(ext, ".yaml") && !strings.EqualFold(ext, ".yml")) {
@@ -148,7 +166,15 @@ func load(dir string, checkStep func(Step, func(string, string, string))) ([]Sce
 		s.validate(service, slug, report, checkStep)
 		scenarios = append(scenarios, s)
 		return nil
-	})
+	}
+	if start == "." {
+		err := fs.WalkDir(root, start, visit)
+		return scenarios, violations, err
+	}
+	info, err := fs.Lstat(root, start)
+	if err == nil {
+		err = visit(start, fs.FileInfoToDirEntry(info), nil)
+	}
 	return scenarios, violations, err
 }
 

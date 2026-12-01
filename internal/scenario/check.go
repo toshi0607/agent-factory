@@ -22,7 +22,7 @@ type Report struct {
 // Check validates the corpus and evaluates sample requests through the gateway policy.
 func Check(dir string, engine *extpolicy.Engine, runtime extpolicy.Runtime, minimum int) (Report, error) {
 	vars := Variables{Project: runtime.Project, Run: runtime.Run, TestMember: runtime.TestMember}
-	scenarios, violations, err := load(dir, func(step Step, report func(string, string, string)) {
+	scenarios, violations, err := load(dir, ".", func(step Step, report func(string, string, string)) {
 		if step.method == nil {
 			return
 		}
