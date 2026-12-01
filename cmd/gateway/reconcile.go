@@ -18,6 +18,7 @@ import (
 	rpccode "google.golang.org/genproto/googleapis/rpc/code"
 
 	"github.com/toshi0607/agent-factory/internal/delivery"
+	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/gateway"
 	"github.com/toshi0607/agent-factory/internal/gcprest"
 )
@@ -81,8 +82,8 @@ var secretManagerLogs = map[string]logMapping{
 	"EnableSecretVersion":  {resource: 0},
 	"DestroySecretVersion": {resource: 0},
 	"GetIamPolicy":         {resource: 0},
-	// Google documents no Cloud Audit Logs entry for this method. Keep the
-	// forwarded call in the comparison, which reports missing entries as incomplete.
+	// Google documents no Cloud Audit Logs entry for this method; splitOptional
+	// accepts its absence.
 	"TestIamPermissions": {resource: 0},
 }
 
@@ -119,6 +120,7 @@ type reconcileResult struct {
 	Actual                int                `json:"actual"`
 	Polls                 int                `json:"polls"`
 	MissingInCloudLogs    []callCount        `json:"missing_in_cloud_logs"`
+	UnloggedOptional      int                `json:"unlogged_optional"`
 	UnexpectedInCloudLogs []callCount        `json:"unexpected_in_cloud_logs"`
 	LeftoverResources     []string           `json:"leftover_resources"`
 	UnreconciledForwarded []unmappedCount    `json:"unreconciled_forwarded"`
@@ -211,7 +213,7 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 		result.Polls++
 		actual := loggedCalls(entries, opts)
 		result.Actual = total(actual)
-		result.MissingInCloudLogs = difference(expected, actual)
+		result.MissingInCloudLogs, result.UnloggedOptional = splitOptional(difference(expected, actual))
 		result.UnexpectedInCloudLogs = difference(actual, expected)
 		if len(result.UnexpectedInCloudLogs) > 0 {
 			// A later poll can fill in missing entries, but cannot resolve this discrepancy.
@@ -383,9 +385,28 @@ func loggedCalls(entries []gcprest.LogEntry, opts reconcileOptions) map[callKey]
 		if mapping, ok := secretManagerLogs[method]; ok && mapping.normalize != nil {
 			resource = mapping.normalize(resource, opts.project)
 		}
+		// The gateway audit shortens long names, so compare both sides in that form.
+		resource = extpolicy.AuditResourceName(resource)
 		actual[callKey{method, resource, rpccode.Code(entry.StatusCode()).String()}]++
 	}
 	return actual
+}
+
+// splitOptional separates missing calls that Cloud Audit Logs does not
+// reliably record: TestIamPermissions (documented as unlogged) and calls the
+// service rejected with INVALID_ARGUMENT (observed 2026-12-01: most are not
+// logged). When such a call is logged, it must still match a forwarded call.
+func splitOptional(missing []callCount) ([]callCount, int) {
+	required := []callCount{}
+	optional := 0
+	for _, call := range missing {
+		if call.Method == "TestIamPermissions" || call.Code == "INVALID_ARGUMENT" {
+			optional += call.Count
+			continue
+		}
+		required = append(required, call)
+	}
+	return required, optional
 }
 
 // difference lists the calls in a beyond their count in b.

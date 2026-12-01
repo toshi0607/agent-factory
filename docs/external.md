@@ -119,9 +119,11 @@ produced recording was uploaded successfully. See [Factory state](state.md)
 for the object layout.
 
 Google documents that Secret Manager's `TestIamPermissions` produces no
-Cloud Audit Logs entry. The gateway compares every forwarded call with the
-cloud logs. If the entry is absent, a run that forwards this method reconciles
-as incomplete when no mismatch is detected.
+Cloud Audit Logs entry, and calls the service rejects with `INVALID_ARGUMENT`
+were mostly absent from the logs (observed 2026-12-01). Reconciliation accepts
+the absence of these entries and reports their number as `unlogged_optional`;
+an entry that is logged must still match a forwarded call. Logged resource
+names are compared in the shortened form the gateway audit uses (200 bytes).
 [Secret Manager audit logging](https://docs.cloud.google.com/secret-manager/docs/audit-logging#methods_that_dont_produce_audit_logs)
 
 ### State bucket IAM for recording

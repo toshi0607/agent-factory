@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/gcprest"
 )
 
@@ -449,7 +450,8 @@ func TestReconcileRecordingMethods(t *testing.T) {
 		outcome string
 	}{
 		{"observed logs", len(entries), 0, "match"},
-		{"missing TestIamPermissions log", len(entries) - 1, 4, "incomplete"},
+		{"missing TestIamPermissions log", len(entries) - 1, 0, "match"},
+		{"missing GetIamPolicy log", len(entries) - 2, 4, "incomplete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any { return [][]map[string]any{entries[:tc.n]} }}
@@ -602,6 +604,28 @@ func TestReconcileUncleanGatewayStillFindsUnexpectedEntry(t *testing.T) {
 	run := runReconcile(t, google, "-summary", summary)
 	if run.code != 1 || run.err != nil || run.result.Matched || run.result.Outcome != "mismatch" ||
 		!run.result.GatewayUnclean || len(run.result.UnexpectedInCloudLogs) != 1 {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}
+
+func TestReconcileLongNamesAndUnloggedRejections(t *testing.T) {
+	const number = "876543210"
+	long := secretName(strings.Repeat("x", 240))
+	audited := extpolicy.AuditResourceName(long)
+	if audited == long {
+		t.Fatal("fixture name is not shortened by the gateway audit")
+	}
+	lines := fmt.Sprintf(
+		`{"seq":1,"time":%[1]q,"decision":"forwarded","service":%[2]q,"method":"GetSecret","resources":[%[3]q],"upstream_code":"OK"}
+{"seq":2,"time":%[1]q,"decision":"forwarded","service":%[2]q,"method":"GetSecret","resources":[%[4]q],"upstream_code":"INVALID_ARGUMENT"}
+`, recStart.Format(time.RFC3339), secretManagerService, audited, secretName("a"))
+	audit := reconcileFixture(t, "audit.jsonl", lines)
+	logged := strings.Replace(long, "projects/"+recProject, "projects/"+number, 1)
+	entries := []map[string]any{entry("1", "GetSecret", logged, 0)}
+	google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any { return [][]map[string]any{entries} }}
+	run := runReconcile(t, google, "-audit", audit, "-project-number", number)
+	if run.code != 0 || run.err != nil || run.result.Outcome != "match" || run.result.UnloggedOptional != 1 ||
+		len(run.result.MissingInCloudLogs) != 0 || len(run.result.UnexpectedInCloudLogs) != 0 {
 		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 	}
 }

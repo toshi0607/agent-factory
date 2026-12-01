@@ -157,6 +157,11 @@ func truncateUTF8(value string, limit int) string {
 	return value[:end]
 }
 
+// AuditResourceName returns a resource name as the gateway audit records it.
+func AuditResourceName(name string) string {
+	return truncateUTF8(name, maxResourceAuditBytes)
+}
+
 func (d *Decision) checkResources(value ref.Val, pattern string) string {
 	check := func(value ref.Val) string {
 		resource, ok := value.(types.String)
