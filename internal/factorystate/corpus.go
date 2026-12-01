@@ -28,6 +28,11 @@ const (
 	// GatewayAuditObject is the object name of the original gateway audit in a
 	// run-attempt recording directory.
 	GatewayAuditObject = "gateway-audit.jsonl"
+	// EvidenceAuditObject and EvidenceReconcileObject are the object names of
+	// the original gateway audit and the full reconcile result in a
+	// run-attempt recording directory. They are kept whatever the outcome.
+	EvidenceAuditObject     = "evidence/gateway-audit.jsonl"
+	EvidenceReconcileObject = "evidence/reconcile.json"
 )
 
 var (
@@ -41,6 +46,7 @@ var (
 	errRecordingFiles = errors.New("invalid recording output directory or files")
 	errReport         = errors.New("invalid recorder report or residual identifiers found")
 	errGatewayAudit   = errors.New("could not read the gateway audit")
+	errEvidence       = errors.New("could not read the gateway evidence")
 )
 
 // HoldoutIndex is the content of corpus/<name>/holdout/scenarios/INDEX.json.
@@ -171,9 +177,9 @@ type corpusObject struct {
 // then a manifest under this run attempt. It returns the number of confirmed
 // creates, including the audit and the manifest.
 func (s *Store) PublishRecordings(ctx context.Context, name, set, pass, dir, gatewayAudit string, report []byte) (int, error) {
-	if !corpusName.MatchString(name) || (set != "training" && set != "holdout") || (pass != "1" && pass != "2") ||
-		!corpusRunNumber.MatchString(s.runID) || !corpusRunNumber.MatchString(s.runAttempt) {
-		return 0, errors.New("invalid corpus recording destination")
+	prefix, err := s.recordingPrefix(name, set, pass)
+	if err != nil {
+		return 0, err
 	}
 	var result struct {
 		Recorded *int `json:"recorded"`
@@ -215,7 +221,6 @@ func (s *Store) PublishRecordings(ctx context.Context, name, set, pass, dir, gat
 		return 0, errGatewayAudit
 	}
 
-	prefix := "corpus/" + name + "/" + set + "/recordings/pass-" + pass + "/" + s.runID + "-" + s.runAttempt + "/"
 	objects := make([]corpusObject, 0, len(files))
 	for _, file := range files {
 		object := prefix + file
@@ -231,7 +236,7 @@ func (s *Store) PublishRecordings(ctx context.Context, name, set, pass, dir, gat
 		return len(objects), errGatewayAudit
 	}
 	defer auditFile.Close()
-	if audit.SHA256, err = s.publishFile(ctx, auditFile, audit.Name); err != nil {
+	if audit.SHA256, err = s.publishFile(ctx, auditFile, audit.Name, "application/x-ndjson"); err != nil {
 		return len(objects), err
 	}
 	manifest, err := json.Marshal(struct {
@@ -248,16 +253,64 @@ func (s *Store) PublishRecordings(ctx context.Context, name, set, pass, dir, gat
 	return len(objects) + 2, nil
 }
 
+// recordingPrefix returns the run-attempt recording directory.
+func (s *Store) recordingPrefix(name, set, pass string) (string, error) {
+	if !corpusName.MatchString(name) || (set != "training" && set != "holdout") || (pass != "1" && pass != "2") ||
+		!corpusRunNumber.MatchString(s.runID) || !corpusRunNumber.MatchString(s.runAttempt) {
+		return "", errors.New("invalid corpus recording destination")
+	}
+	return "corpus/" + name + "/" + set + "/recordings/pass-" + pass + "/" + s.runID + "-" + s.runAttempt + "/", nil
+}
+
+// PublishEvidence creates the original gateway audit and the full reconcile
+// result under this run attempt's evidence directory, whatever the reconcile
+// outcome. A file that does not exist is skipped. It returns the number of
+// confirmed creates.
+func (s *Store) PublishEvidence(ctx context.Context, name, set, pass, gatewayAudit, reconcile string) (int, error) {
+	prefix, err := s.recordingPrefix(name, set, pass)
+	if err != nil {
+		return 0, err
+	}
+	created := 0
+	for _, file := range []struct{ path, object, contentType string }{
+		{gatewayAudit, EvidenceAuditObject, "application/x-ndjson"},
+		{reconcile, EvidenceReconcileObject, "application/json"},
+	} {
+		info, err := os.Lstat(file.path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return created, errEvidence
+		}
+		if err := s.publishEvidence(ctx, file.path, prefix+file.object, file.contentType); err != nil {
+			return created, err
+		}
+		created++
+	}
+	return created, nil
+}
+
+func (s *Store) publishEvidence(ctx context.Context, path, object, contentType string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return errEvidence
+	}
+	defer f.Close()
+	_, err = s.publishFile(ctx, f, object, contentType)
+	return err
+}
+
 func (s *Store) publishRecording(ctx context.Context, root *os.Root, file, object string) (string, error) {
 	f, err := root.Open(file)
 	if err != nil {
 		return "", errRecordingFiles
 	}
 	defer f.Close()
-	return s.publishFile(ctx, f, object)
+	return s.publishFile(ctx, f, object, "application/x-ndjson")
 }
 
-func (s *Store) publishFile(ctx context.Context, f *os.File, object string) (string, error) {
+func (s *Store) publishFile(ctx context.Context, f *os.File, object, contentType string) (string, error) {
 	sum, size, err := delivery.Digest(f)
 	if err != nil {
 		return "", errRecordingFiles
@@ -265,7 +318,7 @@ func (s *Store) publishFile(ctx context.Context, f *os.File, object string) (str
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return "", errRecordingFiles
 	}
-	return sum, s.createCorpusObject(ctx, object, f, size, "application/x-ndjson")
+	return sum, s.createCorpusObject(ctx, object, f, size, contentType)
 }
 
 // An upload failure can leave an object behind. With create-only access the

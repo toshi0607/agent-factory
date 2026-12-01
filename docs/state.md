@@ -67,6 +67,11 @@ if recorded. For any other existing flag, it opens an issue only if none is open
 - `gateway-audit.jsonl` in the same run-attempt directory is the original
   gateway audit that reconciliation read. The workflow creates it with
   `ifGenerationMatch=0` after the recordings.
+- `evidence/gateway-audit.jsonl` and `evidence/reconcile.json` in the same
+  run-attempt directory are the original gateway audit and the full reconcile
+  result. The workflow creates them with `ifGenerationMatch=0` after
+  reconciliation on every record run, whatever its outcome, and skips a file
+  that does not exist. They are separate from the manifest.
 - `MANIFEST.json` in the same run-attempt directory is created last. The
   `objects` array contains each recording's full object name and SHA-256.
   `gateway_audit` contains the audit object's name and SHA-256.

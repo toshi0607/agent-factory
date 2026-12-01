@@ -145,6 +145,9 @@ func TestResourceWildcardAndAuditLimits(t *testing.T) {
 			if !slices.Equal(d.Resources, []string{name[:200]}) {
 				t.Fatalf("Resources = %q, want the first 200 bytes", d.Resources)
 			}
+			if !slices.Equal(d.ResourceSHA256, []string{extpolicy.ResourceDigest(name)}) || len(d.ResourceSHA256[0]) != 64 {
+				t.Fatalf("ResourceSHA256 = %q, want the digest of the full name", d.ResourceSHA256)
+			}
 		})
 	}
 

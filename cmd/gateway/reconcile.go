@@ -48,6 +48,7 @@ var (
 	projectNumber = regexp.MustCompile(`^[0-9]{1,20}$`)
 	runPrefix     = regexp.MustCompile(`^[a-z][a-z0-9]{5,20}$`)
 	projectIDFlag = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+	resourceHash  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 	errAuditSequence = errors.New("non-increasing -audit sequence or duplicate final record")
 )
@@ -96,6 +97,14 @@ type callKey struct {
 type callCount struct {
 	callKey
 	Count int `json:"count"`
+}
+
+// callIdentity tells calls apart by the SHA-256 of the full resource name.
+// Reports show only the shortened name in callKey. The digest is empty for
+// audit records written before the gateway recorded it.
+type callIdentity struct {
+	callKey
+	digest string
 }
 
 type unmappedCall struct {
@@ -211,7 +220,7 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 			return 2, err
 		}
 		result.Polls++
-		actual := loggedCalls(entries, opts)
+		actual := loggedCalls(entries, opts, expected)
 		result.Actual = total(actual)
 		result.MissingInCloudLogs, result.UnloggedOptional = splitOptional(difference(expected, actual))
 		result.UnexpectedInCloudLogs = difference(actual, expected)
@@ -287,8 +296,8 @@ func cleanGatewaySummary(path string) bool {
 
 // readForwarded returns the forwarded Secret Manager calls as a multiset and
 // the time of the earliest audit record. It records calls it cannot reconcile.
-func readForwarded(r io.Reader, result *reconcileResult) (map[callKey]int, time.Time, error) {
-	expected := make(map[callKey]int)
+func readForwarded(r io.Reader, result *reconcileResult) (map[callIdentity]int, time.Time, error) {
+	expected := make(map[callIdentity]int)
 	unmapped := make(map[unmappedCall]int)
 	pending := make(map[uint64]unfinishedIntent)
 	var first time.Time
@@ -299,13 +308,14 @@ func readForwarded(r io.Reader, result *reconcileResult) (map[callKey]int, time.
 	invalid := errors.New("invalid -audit record")
 	for scanner.Scan() {
 		var rec struct {
-			Seq          uint64    `json:"seq"`
-			Time         time.Time `json:"time"`
-			Service      string    `json:"service"`
-			Method       string    `json:"method"`
-			Resources    []string  `json:"resources"`
-			Decision     string    `json:"decision"`
-			UpstreamCode string    `json:"upstream_code"`
+			Seq            uint64    `json:"seq"`
+			Time           time.Time `json:"time"`
+			Service        string    `json:"service"`
+			Method         string    `json:"method"`
+			Resources      []string  `json:"resources"`
+			ResourceSHA256 []string  `json:"resource_sha256"`
+			Decision       string    `json:"decision"`
+			UpstreamCode   string    `json:"upstream_code"`
 		}
 		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil || rec.Time.IsZero() ||
 			(rec.Decision != "intent" && rec.Decision != "forwarded" && rec.Decision != "refused") {
@@ -345,7 +355,15 @@ func readForwarded(r io.Reader, result *reconcileResult) (map[callKey]int, time.
 			readErr = invalid
 			break
 		}
-		expected[callKey{rec.Method, rec.Resources[mapping.resource], rec.UpstreamCode}]++
+		call := callIdentity{callKey: callKey{rec.Method, rec.Resources[mapping.resource], rec.UpstreamCode}}
+		if rec.ResourceSHA256 != nil {
+			if len(rec.ResourceSHA256) != len(rec.Resources) || !resourceHash.MatchString(rec.ResourceSHA256[mapping.resource]) {
+				readErr = invalid
+				break
+			}
+			call.digest = rec.ResourceSHA256[mapping.resource]
+		}
+		expected[call]++
 	}
 	if err := scanner.Err(); err != nil {
 		readErr = errors.New("could not read -audit")
@@ -363,8 +381,10 @@ func readForwarded(r io.Reader, result *reconcileResult) (map[callKey]int, time.
 	return expected, first, readErr
 }
 
-func loggedCalls(entries []gcprest.LogEntry, opts reconcileOptions) map[callKey]int {
-	actual := make(map[callKey]int)
+// loggedCalls keys each entry by the digest of its full resource name. It uses
+// the shortened name alone only where an older audit record has no digest.
+func loggedCalls(entries []gcprest.LogEntry, opts reconcileOptions, expected map[callIdentity]int) map[callIdentity]int {
+	actual := make(map[callIdentity]int)
 	seen := make(map[[2]string]bool)
 	for _, entry := range entries {
 		if entry.InsertID != "" {
@@ -385,9 +405,12 @@ func loggedCalls(entries []gcprest.LogEntry, opts reconcileOptions) map[callKey]
 		if mapping, ok := secretManagerLogs[method]; ok && mapping.normalize != nil {
 			resource = mapping.normalize(resource, opts.project)
 		}
-		// The gateway audit shortens long names, so compare both sides in that form.
-		resource = extpolicy.AuditResourceName(resource)
-		actual[callKey{method, resource, rpccode.Code(entry.StatusCode()).String()}]++
+		// The gateway audit shortens long names; reports show that form.
+		call := callIdentity{callKey: callKey{method, extpolicy.AuditResourceName(resource), rpccode.Code(entry.StatusCode()).String()}}
+		if expected[call] == 0 {
+			call.digest = extpolicy.ResourceDigest(resource)
+		}
+		actual[call]++
 	}
 	return actual
 }
@@ -410,20 +433,28 @@ func splitOptional(missing []callCount) ([]callCount, int) {
 }
 
 // difference lists the calls in a beyond their count in b.
-func difference(a, b map[callKey]int) []callCount {
-	out := []callCount{}
+func difference(a, b map[callIdentity]int) []callCount {
+	type extra struct {
+		callIdentity
+		count int
+	}
+	var extras []extra
 	for key, count := range a {
-		if extra := count - b[key]; extra > 0 {
-			out = append(out, callCount{key, extra})
+		if n := count - b[key]; n > 0 {
+			extras = append(extras, extra{key, n})
 		}
 	}
-	slices.SortFunc(out, func(x, y callCount) int {
-		return strings.Compare(x.Method+"\x00"+x.Resource+"\x00"+x.Code, y.Method+"\x00"+y.Resource+"\x00"+y.Code)
+	slices.SortFunc(extras, func(x, y extra) int {
+		return strings.Compare(x.Method+"\x00"+x.Resource+"\x00"+x.Code+"\x00"+x.digest, y.Method+"\x00"+y.Resource+"\x00"+y.Code+"\x00"+y.digest)
 	})
+	out := []callCount{}
+	for _, e := range extras {
+		out = append(out, callCount{e.callKey, e.count})
+	}
 	return out
 }
 
-func total(calls map[callKey]int) int {
+func total(calls map[callIdentity]int) int {
 	n := 0
 	for _, count := range calls {
 		n += count

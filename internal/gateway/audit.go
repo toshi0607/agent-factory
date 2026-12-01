@@ -24,6 +24,7 @@ type auditRecord struct {
 	Method         string    `json:"method"`
 	Category       string    `json:"category"`
 	Resources      []string  `json:"resources"`
+	ResourceSHA256 []string  `json:"resource_sha256"`
 	Decision       string    `json:"decision"`
 	RuleID         string    `json:"rule_id"`
 	UpstreamCode   string    `json:"upstream_code"`

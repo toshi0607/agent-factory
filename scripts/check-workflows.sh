@@ -237,6 +237,7 @@ if workflow_file == external_file:
         "Stop and remove the containers": always,
         "Settle the reservation": always,
         "Reconcile with Cloud Audit Logs": always,
+        "Store the gateway evidence": always + " && " + record,
         "Check the gateway exit status": always,
         "Publish corpus recordings": always + " && " + record,
         "Summarize the external calls": always,
@@ -260,6 +261,46 @@ if workflow_file == external_file:
         "GITHUB_TOKEN": "${{ github.token }}", "CALLER_REPOSITORY": "${{ github.repository }}", "CALLER_SHA": "${{ github.sha }}",
     }:
         fail(workflow_file, "scope caller checkout credentials to the training checkout")
+    # These steps write the artifact directory or read private results. Their
+    # fields other than name, if, and run are compared here, their run text in bash.
+    selection = {"MODE": "${{ inputs.mode }}", "SCENARIO_SET": "${{ inputs.scenario_set }}"}
+    state = {"FACTORY_GCP_WIF_PROVIDER": "${{ inputs.gcp_wif_provider }}",
+             "FACTORY_GCP_SERVICE_ACCOUNT": "${{ inputs.gcp_ext_state_service_account }}",
+             "FACTORY_STATE_BUCKET": "${{ inputs.state_bucket }}"}
+    corpus = {"CORPUS_NAME": "${{ inputs.corpus_name }}", "SCENARIO_SET": selection["SCENARIO_SET"], "PASS": "${{ inputs.pass }}", **state}
+    pinned = {
+        "Reserve the job's external calls": {
+            "id": "reserve", "working-directory": "factory", "env": {"MODE": selection["MODE"], **state},
+        },
+        "Stop and remove the containers": {"env": selection},
+        "Settle the reservation": {"env": state},
+        "Reconcile with Cloud Audit Logs": {"env": {
+            **selection, **state, "FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT": "${{ inputs.gcp_ext_record_service_account }}",
+            "RECORD_PROJECT": "${{ inputs.record_project }}", "RECORD_PROJECT_NUMBER": "${{ inputs.record_project_number }}",
+        }},
+        "Store the gateway evidence": {"env": corpus},
+        "Check the gateway exit status": {},
+        "Publish corpus recordings": {"env": corpus},
+        "Summarize the external calls": {"env": {"MODE": selection["MODE"]}},
+    }
+    artifact_dir = re.compile(r"runner\.temp|runner_temp|external", re.I)
+    for index, step in enumerate(steps, 1):
+        env = step.get("env", {})
+        if step.get("name") in pinned:
+            fields = {key: value for key, value in step.items() if key not in ("name", "if", "run")}
+            if fields != pinned[step["name"]] or not isinstance(step.get("run"), str):
+                fail(workflow_file, f"pin the keys and env of step {index} of job {name}")
+        elif not isinstance(env, dict) or any(env.get(key, value) != value for key, value in selection.items()):
+            fail(workflow_file, f"set MODE and SCENARIO_SET only from inputs in step {index} of job {name}")
+        if any(artifact_dir.search(str(value)) for value in [*env.values(), step.get("working-directory", "")]):
+            fail(workflow_file, f"keep the artifact directory out of env and working-directory in step {index} of job {name}")
+    for scope in (job, workflow):
+        env = scope.get("env", {})
+        if not isinstance(env, dict) or set(env) & set(selection):
+            fail(workflow_file, f"set MODE and SCENARIO_SET only in step env of job {name}")
+        directory = scope.get("defaults", {}).get("run", {}).get("working-directory", "")
+        if any(artifact_dir.search(str(value)) for value in [*env.values(), directory]):
+            fail(workflow_file, f"keep the artifact directory out of env and working-directory in job {name}")
     artifact = final_steps[-1]
     path = artifact.get("with", {}).get("path", "").splitlines()
     names = ("audit.jsonl", "audit-digest.json", "summary.json", "reservation.json", "client.json", "reconcile.json",
@@ -339,7 +380,8 @@ for name, job in workflow["jobs"].items():
         emit("step", uses, locked, str(int(persist)), str(int("repository" in inputs)),
              str(int(factory)), str(int(pinned_go)), str(int(factory_ref)), str(int(ref_guard)),
              step.get("run", ""), str(run_line), step.get("working-directory", job_dir),
-             artifact_path if isinstance(artifact_path, str) else "")
+             artifact_path if isinstance(artifact_path, str) else "",
+             step["name"] if isinstance(step.get("name"), str) else "")
 if references is not None:
     for reference in references:
         if reference not in used:
@@ -597,6 +639,7 @@ if workflow_file == external_file
     "Stop and remove the containers" => always,
     "Settle the reservation" => always,
     "Reconcile with Cloud Audit Logs" => always,
+    "Store the gateway evidence" => always + " && " + record,
     "Check the gateway exit status" => always,
     "Publish corpus recordings" => always + " && " + record,
     "Summarize the external calls" => always
@@ -624,6 +667,54 @@ if workflow_file == external_file
     "GITHUB_TOKEN" => "${{ github.token }}", "CALLER_REPOSITORY" => "${{ github.repository }}", "CALLER_SHA" => "${{ github.sha }}"
   }
     abort "#{workflow_file}: scope caller checkout credentials to the training checkout"
+  end
+  # These steps write the artifact directory or read private results. Their
+  # fields other than name, if, and run are compared here, their run text in bash.
+  selection = {"MODE" => "${{ inputs.mode }}", "SCENARIO_SET" => "${{ inputs.scenario_set }}"}
+  state = {"FACTORY_GCP_WIF_PROVIDER" => "${{ inputs.gcp_wif_provider }}",
+           "FACTORY_GCP_SERVICE_ACCOUNT" => "${{ inputs.gcp_ext_state_service_account }}",
+           "FACTORY_STATE_BUCKET" => "${{ inputs.state_bucket }}"}
+  corpus = {"CORPUS_NAME" => "${{ inputs.corpus_name }}", "SCENARIO_SET" => selection["SCENARIO_SET"],
+            "PASS" => "${{ inputs.pass }}"}.merge(state)
+  pinned = {
+    "Reserve the job's external calls" => {
+      "id" => "reserve", "working-directory" => "factory", "env" => {"MODE" => selection["MODE"]}.merge(state)
+    },
+    "Stop and remove the containers" => {"env" => selection},
+    "Settle the reservation" => {"env" => state},
+    "Reconcile with Cloud Audit Logs" => {"env" => selection.merge(state).merge(
+      "FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT" => "${{ inputs.gcp_ext_record_service_account }}",
+      "RECORD_PROJECT" => "${{ inputs.record_project }}", "RECORD_PROJECT_NUMBER" => "${{ inputs.record_project_number }}"
+    )},
+    "Store the gateway evidence" => {"env" => corpus},
+    "Check the gateway exit status" => {},
+    "Publish corpus recordings" => {"env" => corpus},
+    "Summarize the external calls" => {"env" => {"MODE" => selection["MODE"]}}
+  }
+  artifact_dir = /runner\.temp|runner_temp|external/i
+  steps.each.with_index(1) do |step, index|
+    env = step.fetch("env", {})
+    if pinned.key?(step["name"])
+      fields = step.reject { |key, _| %w[name if run].include?(key) }
+      unless fields == pinned[step["name"]] && step["run"].is_a?(String)
+        abort "#{workflow_file}: pin the keys and env of step #{index} of job #{name}"
+      end
+    elsif !env.is_a?(Hash) || selection.any? { |key, value| env.fetch(key, value) != value }
+      abort "#{workflow_file}: set MODE and SCENARIO_SET only from inputs in step #{index} of job #{name}"
+    end
+    if [*env.values, step.fetch("working-directory", "")].any? { |value| value.to_s.match?(artifact_dir) }
+      abort "#{workflow_file}: keep the artifact directory out of env and working-directory in step #{index} of job #{name}"
+    end
+  end
+  [job, workflow].each do |scope|
+    env = scope.fetch("env", {})
+    unless env.is_a?(Hash) && (env.keys & selection.keys).empty?
+      abort "#{workflow_file}: set MODE and SCENARIO_SET only in step env of job #{name}"
+    end
+    directory = scope.dig("defaults", "run", "working-directory") || ""
+    if [*env.values, directory].any? { |value| value.to_s.match?(artifact_dir) }
+      abort "#{workflow_file}: keep the artifact directory out of env and working-directory in job #{name}"
+    end
   end
   artifact = final_steps.last
   names = %w[audit.jsonl audit-digest.json summary.json reservation.json client.json reconcile.json gateway-exit gateway.log client.log training-recordings/**/*.jsonl]
@@ -719,7 +810,8 @@ workflow.fetch("jobs").each do |name, job|
          factory ? "1" : "0", pinned_go ? "1" : "0",
          factory_ref ? "1" : "0", ref_guard ? "1" : "0",
          step.fetch("run", ""), run_line.to_s, step.fetch("working-directory", job_dir),
-         artifact_path.is_a?(String) ? artifact_path : "")
+         artifact_path.is_a?(String) ? artifact_path : "",
+         step["name"].is_a?(String) ? step["name"] : "")
   end
 end
 if references
@@ -814,12 +906,265 @@ if [[ "$MODE" != record ]]; then
 cp -- "$audit" "$RUNNER_TEMP/external/audit.jsonl"
 elif [[ "$SCENARIO_SET" == training ]]; then
 # Reconcile and publication use the original. Holdout artifacts get no per-call audit.
-jq -Rc 'fromjson? | del(.resources)' "$audit" > "$RUNNER_TEMP/external/audit.jsonl" 2>/dev/null
+jq -Rc 'fromjson? | del(.resources, .resource_sha256)' "$audit" > "$RUNNER_TEMP/external/audit.jsonl" 2>/dev/null
 fi
 fi
 BASH
 )
 external_audit_read='audit="$RUNNER_TEMP/external/audit.jsonl"'
+# The steps that write the artifact directory, read the full reconcile result,
+# or publish recordings, compared as whole run blocks.
+IFS= read -r -d '' external_stop_step <<'BASH' || true
+set -euo pipefail
+if [[ "$MODE" == record ]]; then
+  docker rm --force p0-ext-client >/dev/null 2>&1 || true
+fi
+killed=false
+if ! docker stop --time 15 p0-ext-gateway >/dev/null 2>&1; then
+  killed=true
+  docker kill p0-ext-gateway >/dev/null 2>&1 || true
+fi
+gateway_exit="$(docker inspect --format '{{.State.ExitCode}}' p0-ext-gateway 2>/dev/null || true)"
+# Docker stop sends SIGKILL if the gateway does not exit in time.
+if [[ "$gateway_exit" == 137 ]]; then
+  killed=true
+fi
+printf '%s %s\n' "$gateway_exit" "$killed" > "$RUNNER_TEMP/external/gateway-exit"
+names=(gateway client)
+if [[ "$MODE" == record ]]; then
+  names=(gateway)
+fi
+for name in "${names[@]}"; do
+  { docker logs "p0-ext-$name" 2>&1 || true; } | head -c 1048576 > "$RUNNER_TEMP/external/$name.log" || true
+done
+docker rm --force p0-ext-client p0-ext-gateway >/dev/null 2>&1 || true
+docker network rm p0-ext-net >/dev/null 2>&1 || true
+out="$RUNNER_TEMP/gateway-out"
+if [[ -d "$out" && ! -L "$out" ]]; then
+  sudo chown -R "$(id -u):$(id -g)" "$out"
+  if [[ -f "$out/summary.json" && ! -L "$out/summary.json" ]]; then
+    cp -- "$out/summary.json" "$RUNNER_TEMP/external/summary.json"
+  fi
+  audit="$out/audit.jsonl"
+  if [[ -f "$audit" && ! -L "$audit" ]]; then
+    if [[ "$MODE" != record ]]; then
+      cp -- "$audit" "$RUNNER_TEMP/external/audit.jsonl"
+    elif [[ "$SCENARIO_SET" == training ]]; then
+      # Reconcile and publication use the original. Holdout artifacts get no per-call audit.
+      jq -Rc 'fromjson? | del(.resources, .resource_sha256)' "$audit" > "$RUNNER_TEMP/external/audit.jsonl" 2>/dev/null
+    fi
+  fi
+  if [[ "$MODE" == record && -f "$audit" && ! -L "$audit" ]]; then
+    # The audit event records the hash of the original that reconcile reads.
+    sum="$(sha256sum -- "$audit")"
+    lines="$(wc -l < "$audit")"
+    jq -n --arg sha256 "${sum%% *}" --argjson lines "$lines" '{sha256: $sha256, lines: $lines}' \
+      > "$RUNNER_TEMP/external/audit-digest.json"
+  fi
+fi
+BASH
+IFS= read -r -d '' external_reconcile_step <<'BASH' || true
+set -euo pipefail
+audit="$RUNNER_TEMP/external/audit.jsonl"
+result="$RUNNER_TEMP/external/reconcile.json"
+if [[ "$MODE" == record ]]; then
+  audit="$RUNNER_TEMP/gateway-out/audit.jsonl"
+  result="$RUNNER_TEMP/recorder-private/reconcile.json"
+fi
+status=0
+"$RUNNER_TEMP/bin/gateway" reconcile -audit "$audit" \
+  -summary "$RUNNER_TEMP/external/summary.json" \
+  -project "$RECORD_PROJECT" -project-number "$RECORD_PROJECT_NUMBER" -run "$RUN_PREFIX" \
+  -out "$result" || status=$?
+if [[ $status == 1 ]]; then
+  (
+    exec "$RUNNER_TEMP/bin/session" state stop -reason "external reconcile mismatch" -stage external -work-id "$WORK_ID"
+  )
+fi
+staged=0
+if [[ "$MODE" == record && "$SCENARIO_SET" == holdout && -f "$result" ]]; then
+  # Holdout artifacts keep only the outcome and counts.
+  jq '
+    def number: if type == "number" then . else null end;
+    def size: if type == "array" then length else null end;
+    {
+      outcome: (.outcome | if type == "string" then . else null end),
+      expected: (.expected | number), actual: (.actual | number), polls: (.polls | number),
+      missing_in_cloud_logs: (.missing_in_cloud_logs | size),
+      unexpected_in_cloud_logs: (.unexpected_in_cloud_logs | size),
+      leftover_resources: (.leftover_resources | size),
+      unreconciled_forwarded: (.unreconciled_forwarded | size),
+      unfinished_intents: (.unfinished_intents | size)
+    }
+  ' "$result" > "$RUNNER_TEMP/external/reconcile.json" 2>/dev/null || staged=$?
+elif [[ "$MODE" == record && -f "$result" ]]; then
+  jq '
+    .missing_in_cloud_logs |= ((. // []) | map(del(.resource))) |
+    .unexpected_in_cloud_logs |= ((. // []) | map(del(.resource))) |
+    .leftover_resources |= ((. // []) | map(null)) |
+    .unreconciled_forwarded |= ((. // []) | map(del(.resource))) |
+    .unfinished_intents |= ((. // []) | map(del(.resource)))
+  ' "$result" > "$RUNNER_TEMP/external/reconcile.json" 2>/dev/null || staged=$?
+fi
+# A staging failure leaves no partial result and keeps the reconcile status.
+if [[ "$staged" != 0 ]]; then
+  rm -f -- "$RUNNER_TEMP/external/reconcile.json"
+  printf 'Could not stage the reconcile result\n' >&2
+fi
+exit "$status"
+BASH
+IFS= read -r -d '' external_evidence_step <<'BASH' || true
+set -euo pipefail
+# Keep the original audit and the full reconcile result whatever the outcome.
+if ! "$RUNNER_TEMP/bin/corpus" publish-evidence -corpus-name "$CORPUS_NAME" -scenario-set "$SCENARIO_SET" \
+    -pass "$PASS" -gateway-audit "$RUNNER_TEMP/gateway-out/audit.jsonl" \
+    -reconcile "$RUNNER_TEMP/recorder-private/reconcile.json" >/dev/null 2>&1; then
+  printf 'Could not store the gateway evidence\n' >&2
+  exit 1
+fi
+printf 'Stored the gateway evidence\n'
+BASH
+IFS= read -r -d '' external_publish_step <<'BASH' || true
+set -euo pipefail
+private="$RUNNER_TEMP/recorder-private"
+dir="$RUNNER_TEMP/external"
+printf '0\n' > "$dir/uploaded.json"
+if ! jq -es '
+  def count: type == "number" and . >= 0 and floor == .;
+  select(length == 1) | .[0] |
+  select((.scenarios | count) and (.recorded | count) and (.residual | count) and
+         (.swept | count) and (.incomplete | type == "boolean") and (.refused | type == "array") and
+         (.transient | type == "array") and (.invalid | type == "array")) |
+  {scenarios, recorded, residual, swept, incomplete, refused: (.refused | length),
+   transient: (.transient | length), invalid: (.invalid | length)}
+' "$private/report.json" > "$private/counts.json" 2>/dev/null; then
+  printf '%s\n' '{"recorded":0,"refused":0,"transient":0,"invalid":0,"residual":0,"swept":0,"incomplete":true}' > "$dir/client.json"
+  printf 'Recorder report unavailable\n' >&2
+  exit 1
+fi
+if [[ "$SCENARIO_SET" == holdout ]]; then
+  cp -- "$private/counts.json" "$dir/client.json"
+else
+  cp -- "$private/report.json" "$dir/client.json"
+fi
+if ! jq -e '.residual == 0' "$private/counts.json" >/dev/null ||
+   ! jq -e '.outcome == "match" or .outcome == "incomplete"' "$private/reconcile.json" >/dev/null 2>&1; then
+  exit 0
+fi
+recordings="$private/recordings"
+[[ -d "$recordings" && ! -L "$recordings" ]]
+sudo chown -R -P "$(id -u):$(id -g)" "$recordings"
+if [[ "$SCENARIO_SET" == training ]]; then
+  # Stage regular files only, without following links out of the client output.
+  find -P "$recordings" -type f -name '*.jsonl' -print0 | while IFS= read -r -d '' file; do
+    relative="${file#"$recordings/"}"
+    [[ "$relative" =~ ^[a-z0-9-]{1,64}/[a-z0-9-]{3,60}\.jsonl$ ]] || exit 1
+    target="$dir/training-recordings/$relative"
+    mkdir -p "${target%/*}"
+    cp -- "$file" "$target"
+  done
+fi
+"$RUNNER_TEMP/bin/corpus" publish-recordings -corpus-name "$CORPUS_NAME" -scenario-set "$SCENARIO_SET" \
+  -pass "$PASS" -dir "$recordings" -report "$private/report.json" \
+  -gateway-audit "$RUNNER_TEMP/gateway-out/audit.jsonl" > "$dir/uploaded.json"
+BASH
+IFS= read -r -d '' external_summary_step <<'BASH' || true
+set -euo pipefail
+dir="$RUNNER_TEMP/external"
+count() {
+  local value
+  if [[ -f "$dir/$2" && ! -L "$dir/$2" ]] &&
+     value="$(jq -er "($3) | numbers" "$dir/$2" 2>/dev/null)" &&
+     [[ "$value" =~ ^[0-9]+$ ]]; then
+    printf -- '- %s: %s\n' "$1" "$value"
+  fi
+}
+if [[ "$MODE" == record ]]; then
+  {
+    printf '### P0 external recordings\n\n'
+    count 'recorded' client.json '.recorded'
+    count 'refused' client.json '.refused | if type == "array" then length else . end'
+    count 'transient' client.json '.transient | if type == "array" then length else . end'
+    count 'invalid' client.json '.invalid | if type == "array" then length else . end'
+    count 'residual' client.json '.residual'
+    count 'swept' client.json '.swept'
+    count 'incomplete' client.json 'if .incomplete == false then 0 else 1 end'
+    count 'uploaded objects' uploaded.json '.'
+  } >> "$GITHUB_STEP_SUMMARY"
+  exit 0
+fi
+{
+  printf '### P0 external calls\n\n'
+  if [[ -f "$dir/client.json" && ! -L "$dir/client.json" ]] &&
+     jq -es 'length == 1 and .[0].ok == true' "$dir/client.json" >/dev/null 2>&1; then
+    printf -- '- client: passed\n'
+  else
+    printf -- '- client: failed\n'
+  fi
+  if [[ -f "$dir/reconcile.json" && ! -L "$dir/reconcile.json" ]] &&
+     outcome="$(jq -ers 'select(length == 1) | .[0].outcome | select(IN("match", "mismatch", "incomplete"))' "$dir/reconcile.json" 2>/dev/null)"; then
+    printf -- '- reconcile: %s\n' "$outcome"
+  else
+    printf -- '- reconcile: unavailable\n'
+  fi
+  count 'client cases passed' client.json '[.cases[] | select(.ok == true)] | length'
+  count 'client cases total' client.json '.cases | length'
+  count 'gateway forwarded calls' summary.json '[.categories[].forwarded] | add // 0'
+  count 'gateway refused calls' summary.json '[.categories[].refused] | add // 0'
+  count 'audit log entries expected' reconcile.json '.expected'
+  count 'audit log entries found' reconcile.json '.actual'
+  count 'missing audit log entries' reconcile.json '.missing_in_cloud_logs | length'
+  count 'unexpected audit log entries' reconcile.json '.unexpected_in_cloud_logs | length'
+  count 'leftover resources' reconcile.json '.leftover_resources | length'
+} >> "$GITHUB_STEP_SUMMARY"
+BASH
+IFS= read -r -d '' external_reserve_step <<'BASH' || true
+set -euo pipefail
+mkdir -m 0700 "$RUNNER_TEMP/gateway" "$RUNNER_TEMP/external"
+reservation="$RUNNER_TEMP/gateway/reservation.json"
+args=()
+if [[ "$MODE" == record ]]; then
+  args=(-job-budget record_job_calls)
+fi
+status=0
+"$RUNNER_TEMP/bin/gateway" reserve -policy policy/google-cloud-emulator.yaml \
+  -work-id "$WORK_ID" -out "$reservation" "${args[@]}" || status=$?
+case "$status" in
+  0) ;;
+  5)
+    printf '::notice::monthly budget exhausted; the external-call stage did not start\n'
+    printf 'reserved=false\n' >> "$GITHUB_OUTPUT"
+    exit 0
+    ;;
+  *) exit "$status" ;;
+esac
+printf 'reserved=true\n' >> "$GITHUB_OUTPUT"
+chmod 0644 "$reservation"
+cp -- "$reservation" "$RUNNER_TEMP/external/reservation.json"
+reserved_read="$(jq -er '.reserved["sm-read"]' "$reservation")"
+reserved_write="$(jq -er '.reserved["sm-write"]' "$reservation")"
+if [[ ! "$reserved_read" =~ ^[1-9][0-9]{0,5}$ || ! "$reserved_write" =~ ^[1-9][0-9]{0,5}$ ]]; then
+  printf 'The reservation has no Secret Manager read and write counts\n' >&2
+  exit 1
+fi
+printf 'RESERVED_READ=%s\nRESERVED_WRITE=%s\n' "$reserved_read" "$reserved_write" >> "$GITHUB_ENV"
+BASH
+IFS= read -r -d '' external_settle_step <<'BASH' || true
+set -euo pipefail
+exec "$RUNNER_TEMP/bin/gateway" settle -reservation "$RUNNER_TEMP/gateway/reservation.json" \
+  -summary "$RUNNER_TEMP/external/summary.json"
+BASH
+IFS= read -r -d '' external_exit_step <<'BASH' || true
+set -euo pipefail
+status="$RUNNER_TEMP/external/gateway-exit"
+if [[ ! -f "$status" || $(<"$status") != '0 false' ]]; then
+  printf 'The gateway did not exit cleanly\n' >&2
+  exit 1
+fi
+BASH
+# The only line outside the pinned steps that may name the artifact directory,
+# in the acceptance client step whose command is pinned above.
+external_artifact_line='Run the acceptance client|| head -c 1048576 > "$RUNNER_TEMP/external/client.json"'
 external_gateway_create=$(cat <<'BASH'
 docker create --name p0-ext-gateway --network bridge \
   --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
@@ -1021,14 +1366,45 @@ validate_external_audit() {
     fail "stage the gateway audit only with the pinned block that skips holdout runs in job $name"
 }
 
+# Compare the pinned steps in full. Other steps may name the artifact directory
+# only on the acceptance client's output line and may read MODE and SCENARIO_SET only.
+validate_external_staging() {
+  local step=$1 script=${2//$'\\\n'/} pinned= line
+  local artifact_word='(^|[^[:alnum:]_-])external([^[:alnum:]_-]|$)'
+  local selection_word='(^|[^[:alnum:]_${])(MODE|SCENARIO_SET)([^[:alnum:]_]|$)|\{(MODE|SCENARIO_SET)([^}]|$)'
+  case $step in
+    "Reserve the job's external calls") pinned=$external_reserve_step ;;
+    'Settle the reservation') pinned=$external_settle_step ;;
+    'Check the gateway exit status') pinned=$external_exit_step ;;
+    'Stop and remove the containers') pinned=$external_stop_step ;;
+    'Reconcile with Cloud Audit Logs') pinned=$external_reconcile_step ;;
+    'Store the gateway evidence') pinned=$external_evidence_step ;;
+    'Publish corpus recordings') pinned=$external_publish_step ;;
+    'Summarize the external calls') pinned=$external_summary_step ;;
+  esac
+  if [[ -n $pinned ]]; then
+    pinned=${pinned//$'\\\n'/}
+    [[ $script == "$pinned" ]] || fail "use the pinned run text for the step '$step' in job $name"
+    ((++external_pinned))
+    return
+  fi
+  while IFS= read -r line; do
+    line=${line#"${line%%[![:blank:]]*}"}
+    if [[ $line =~ $artifact_word && "$step|$line" != "$external_artifact_line" ]]; then
+      fail "write artifact files only in the pinned steps of job $name"
+    fi
+    [[ ! $line =~ $selection_word ]] || fail "assign MODE and SCENARIO_SET only through step env in job $name"
+  done <<< "$2"
+}
+
 validate_workflow() {
   local record name= oidc empty contents_read actions recovery_permissions reconcile_caller_permissions uses locked persist repository factory pinned_go
   local contents_write contents_write_only oidc_contents_read caller_read caller_write issues_write issues_only
-  local factory_ref ref_guard checked_ref step_number script run_line directory artifact_path ref_step privileged_forbidden
+  local factory_ref ref_guard checked_ref step_number script run_line directory artifact_path step_name ref_step privileged_forbidden
   local downloads= outputs= commands output match
   local verify_job=0 verify_checkout=0 verify_runs=0
   local external_clients=0 external_recorders=0 external_creates=0 external_connects=0
-  local external_network_creates=0 external_network_inspects=0 external_audit_copies=0
+  local external_network_creates=0 external_network_inspects=0 external_audit_copies=0 external_pinned=0
   while IFS= read -r -d '' record; do
     case $record in
       workflow)
@@ -1123,6 +1499,7 @@ validate_workflow() {
         IFS= read -r -d '' run_line
         IFS= read -r -d '' directory
         IFS= read -r -d '' artifact_path
+        IFS= read -r -d '' step_name
         [[ ${uses%%@*} != *[[:upper:]]* ]] || fail "use a lowercase action name in job $name"
         ((++step_number))
         if [[ $file == .github/workflows/* && $run_line != 0 ]]; then
@@ -1204,6 +1581,9 @@ validate_workflow() {
         if [[ $file == "$external_workflow" ]]; then
           validate_external_docker "$script"
           validate_external_audit "$script"
+          if [[ $name == external ]]; then
+            validate_external_staging "$step_name" "$script"
+          fi
         fi
         if [[ $oidc == 1 || $issues_only == 1 || $file == "$reflect_workflow" ]]; then
           script=${script//$'\\\n'/}
@@ -1239,6 +1619,8 @@ validate_workflow() {
       fail "create and inspect exactly one internal network in job $name"
     [[ $external_audit_copies == 1 ]] ||
       fail "stage the gateway audit exactly once with the pinned block in job $name"
+    [[ $external_pinned == 8 ]] ||
+      fail "define each pinned artifact, reconciliation, evidence, and publication step once in job external"
   fi
   if [[ $file == "$verify_lockfile" ]]; then
     [[ $verify_job == 1 ]] || fail 'define exactly one job'

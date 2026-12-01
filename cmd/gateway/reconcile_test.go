@@ -629,3 +629,93 @@ func TestReconcileLongNamesAndUnloggedRejections(t *testing.T) {
 		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 	}
 }
+
+// digestAudit writes forwarded records in the current audit format, with the
+// SHA-256 of each full resource name.
+func digestAudit(t *testing.T, calls ...[3]string) string {
+	t.Helper()
+	var b strings.Builder
+	for i, call := range calls {
+		method, full, code := call[0], call[1], call[2]
+		data, err := json.Marshal(map[string]any{
+			"seq": i + 1, "time": recStart, "decision": "forwarded", "service": secretManagerService, "method": method,
+			"resources": []string{extpolicy.AuditResourceName(full)}, "resource_sha256": []string{extpolicy.ResourceDigest(full)},
+			"upstream_code": code,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(append(data, '\n'))
+	}
+	return reconcileFixture(t, "audit.jsonl", b.String())
+}
+
+func TestReconcileDistinguishesLongNamesByDigest(t *testing.T) {
+	// Both names are 255 bytes and share their first 254, so the audit shortens them alike.
+	id := strings.Repeat("x", 255-len(secretName(""))-1)
+	audited, outside := secretName(id+"a"), secretName(id+"b")
+	if len(audited) != 255 || extpolicy.AuditResourceName(audited) != extpolicy.AuditResourceName(outside) {
+		t.Fatal("fixture names are not shortened to the same audit name")
+	}
+	audit := digestAudit(t, [3]string{"GetSecret", audited, "OK"})
+	for _, tc := range []struct {
+		name, logged string
+		code         int
+		outcome      string
+	}{
+		{"same name", audited, 0, "match"},
+		{"other name", outside, 1, "mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := []map[string]any{entry("1", "GetSecret", tc.logged, 0)}
+			google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any { return [][]map[string]any{entries} }}
+			run := runReconcile(t, google, "-audit", audit)
+			if run.code != tc.code || run.err != nil || run.result.Outcome != tc.outcome {
+				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+			}
+			if tc.outcome == "mismatch" {
+				want := []callCount{{callKey{"GetSecret", extpolicy.AuditResourceName(outside), "OK"}, 1}}
+				if !slices.Equal(run.result.UnexpectedInCloudLogs, want) {
+					t.Fatalf("unexpected = %+v, want %+v", run.result.UnexpectedInCloudLogs, want)
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileDigestsNormalizedLoggedNames(t *testing.T) {
+	const number = "876543210"
+	secret := secretName("a")
+	audit := digestAudit(t,
+		[3]string{"AddSecretVersion", secret, "OK"},
+		[3]string{"ListSecrets", "projects/" + recProject, "OK"},
+		[3]string{"GetSecret", secret, "OK"},
+	)
+	numbered := "projects/" + number + "/secrets/" + recRun + "-a"
+	entries := []map[string]any{
+		entry("1", "AddSecretVersion", numbered+"/versions/1", 0),
+		entry("2", "ListSecrets", "", 0),
+		entry("3", "GetSecret", numbered, 0),
+	}
+	google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any { return [][]map[string]any{entries} }}
+	run := runReconcile(t, google, "-audit", audit, "-project-number", number)
+	if run.code != 0 || run.err != nil || run.result.Outcome != "match" || run.result.Expected != 3 || run.result.Actual != 3 {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}
+
+func TestReconcileRejectsInvalidResourceDigests(t *testing.T) {
+	line := `{"seq":1,"time":%q,"decision":"forwarded","service":%q,"method":"GetSecret","resources":[%q],"resource_sha256":%s,"upstream_code":"OK"}` + "\n"
+	for name, digests := range map[string]string{
+		"short":   `["abc"]`,
+		"missing": `[]`,
+		"upper":   fmt.Sprintf("[%q]", strings.ToUpper(extpolicy.ResourceDigest(secretName("a")))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			audit := reconcileFixture(t, "audit.jsonl", fmt.Sprintf(line, recStart.Format(time.RFC3339), secretManagerService, secretName("a"), digests))
+			if run := runReconcile(t, &fakeGoogle{t: t}, "-audit", audit); run.code != 2 || run.err == nil {
+				t.Fatalf("exit %d, err %v", run.code, run.err)
+			}
+		})
+	}
+}

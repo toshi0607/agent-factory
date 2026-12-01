@@ -80,7 +80,10 @@ sweep through the gateway for secrets with the run prefix.
 
 The recorder counts its calls by policy category. Before it starts a
 scenario, the remaining reservation must cover every step and cleanup call
-plus a sweep reserve of one read and one write per CreateSecret step.
+plus a sweep reserve: two reads (a list before and after the sweep's
+deletes), one more read while the run is not yet cancelled (a cancellation
+during the sweep repeats it on a fresh context), and one write per
+CreateSecret step.
 Otherwise the run stops as incomplete without starting that scenario. A
 gateway budget refusal, any other gateway refusal that is not a policy denial,
 or a sweep that cannot verify an empty prefix also ends the run as incomplete.
@@ -92,8 +95,10 @@ The recorder report has these lists. Each entry names the scenario and step.
 
 - `refused`: gateway refusals, with the refusal reason.
 - `transient`: steps that got `UNAVAILABLE`, `DEADLINE_EXCEEDED`,
-  `RESOURCE_EXHAUSTED`, or `CANCELLED`, or no gRPC status from the server,
-  with the code only. The scenario is not recorded and the run is
+  `RESOURCE_EXHAUSTED`, `CANCELLED`, `UNAUTHENTICATED`, `INTERNAL`, or
+  `UNKNOWN`, or no gRPC status from the server, with the code only. The
+  recorder sends no credentials, so the last three can only come from the
+  gateway or the transport. The scenario is not recorded and the run is
   incomplete, but later scenarios still run.
 - `invalid`: scenarios whose request or result could not be encoded, with a
   fixed reason. Only that scenario is skipped, and the run is not marked
@@ -103,12 +108,19 @@ Reconciliation and publication use the original gateway audit. The artifact
 holds `audit-digest.json` with the SHA-256 and line count of that original,
 and the stage's audit event records this hash as `audit_sha256`. For training,
 the artifact also holds the gateway audit and reconciliation result without
-resource names. For holdout, it holds no per-call audit or reconciliation
+resource names or their digests. For holdout, it holds no per-call audit or reconciliation
 detail: `reconcile.json` has only the outcome and numeric counts. The holdout
 recorder report contains counts only in the artifact, and the job summary
 contains counts for both scenario sets. Holdout scenarios and recordings stay
 out of workflow artifacts. Training recordings are staged for the artifact
 after reconciliation and the residual check.
+
+Whatever the reconcile outcome, including a mismatch, a nonzero residual
+count, or a missing recorder report, the runner then creates the original
+gateway audit and the full reconcile result in the state bucket as
+`evidence/gateway-audit.jsonl` and `evidence/reconcile.json` under the
+run-attempt recording directory. It skips a file that does not exist, such as
+the result of a reconcile tool error, and prints only fixed status lines.
 
 A reconcile mismatch or a nonzero residual count blocks publication. When
 the runner has both a valid recorder report and a `match` or `incomplete`
@@ -122,8 +134,13 @@ Google documents that Secret Manager's `TestIamPermissions` produces no
 Cloud Audit Logs entry, and calls the service rejects with `INVALID_ARGUMENT`
 were mostly absent from the logs (observed 2026-12-01). Reconciliation accepts
 the absence of these entries and reports their number as `unlogged_optional`;
-an entry that is logged must still match a forwarded call. Logged resource
-names are compared in the shortened form the gateway audit uses (200 bytes).
+an entry that is logged must still match a forwarded call. The gateway audit
+shortens resource names to 200 bytes in `resources` and records the SHA-256
+of each full name in the parallel `resource_sha256` list. Reconciliation
+compares a logged resource name by the SHA-256 of the full name, after the
+project number substitution and per-method normalisation. It compares
+shortened names only for audit records written before `resource_sha256`
+existed. Reports show the shortened names.
 [Secret Manager audit logging](https://docs.cloud.google.com/secret-manager/docs/audit-logging#methods_that_dont_produce_audit_logs)
 
 ### State bucket IAM for recording

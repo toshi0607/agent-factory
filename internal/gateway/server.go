@@ -218,6 +218,7 @@ func (s *Server) handle(_ any, stream grpc.ServerStream) error {
 	decision := s.engine.Decide(s.runtime, fullMethod, body)
 	rec.Category = decision.Category
 	rec.Resources = append(rec.Resources, decision.Resources...)
+	rec.ResourceSHA256 = append(rec.ResourceSHA256, decision.ResourceSHA256...)
 	if !decision.Allowed {
 		return s.refuse(ctx, rec, start, body, codes.PermissionDenied, decision.RuleID)
 	}
@@ -259,7 +260,7 @@ func (s *Server) handle(_ any, stream grpc.ServerStream) error {
 }
 
 func newRecord(fullMethod string) auditRecord {
-	rec := auditRecord{Resources: []string{}}
+	rec := auditRecord{Resources: []string{}, ResourceSHA256: []string{}}
 	service, method, _ := strings.Cut(strings.TrimPrefix(fullMethod, "/"), "/")
 	if protoreflect.FullName(service).IsValid() && protoreflect.Name(method).IsValid() {
 		rec.Service, rec.Method = service, method

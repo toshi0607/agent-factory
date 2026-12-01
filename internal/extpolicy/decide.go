@@ -1,6 +1,8 @@
 package extpolicy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/mail"
@@ -28,6 +30,7 @@ type Decision struct {
 	Reason                              string
 	Service, Method, Category, Upstream string
 	Resources                           []string // Resource names checked, in evaluation order.
+	ResourceSHA256                      []string // Hex SHA-256 of each full resource name, parallel to Resources.
 	Forward                             []byte   // Deterministic protobuf encoding, set only when allowed.
 }
 
@@ -162,6 +165,12 @@ func AuditResourceName(name string) string {
 	return truncateUTF8(name, maxResourceAuditBytes)
 }
 
+// ResourceDigest returns the hex SHA-256 of a full resource name.
+func ResourceDigest(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return hex.EncodeToString(sum[:])
+}
+
 func (d *Decision) checkResources(value ref.Val, pattern string) string {
 	check := func(value ref.Val) string {
 		resource, ok := value.(types.String)
@@ -171,6 +180,7 @@ func (d *Decision) checkResources(value ref.Val, pattern string) string {
 		name := string(resource)
 		auditName := truncateUTF8(name, maxResourceAuditBytes)
 		d.Resources = append(d.Resources, auditName)
+		d.ResourceSHA256 = append(d.ResourceSHA256, ResourceDigest(name))
 		if !matchResource(pattern, name) {
 			return fmt.Sprintf("resource name %q does not match pattern", auditName)
 		}

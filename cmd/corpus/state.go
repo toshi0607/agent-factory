@@ -16,15 +16,25 @@ import (
 
 func stateCommand(command string, flags *flag.FlagSet, args []string, stdout io.Writer) error {
 	name := flags.String("corpus-name", "", "corpus name in the state bucket")
-	dir := flags.String("dir", "", "local scenario or recording directory")
-	var set, pass, reportPath, auditPath *string
-	required := []*string{name, dir}
-	if command == "publish-recordings" {
+	var dir, set, pass, reportPath, auditPath, reconcilePath *string
+	required := []*string{name}
+	if command != "publish-evidence" {
+		dir = flags.String("dir", "", "local scenario or recording directory")
+		required = append(required, dir)
+	}
+	if command != "fetch-holdout" {
 		set = flags.String("scenario-set", "", "training or holdout")
 		pass = flags.String("pass", "", "recording pass")
-		reportPath = flags.String("report", "", "recorder report JSON file")
 		auditPath = flags.String("gateway-audit", "", "original gateway audit file")
-		required = append(required, set, pass, reportPath, auditPath)
+		required = append(required, set, pass, auditPath)
+	}
+	switch command {
+	case "publish-recordings":
+		reportPath = flags.String("report", "", "recorder report JSON file")
+		required = append(required, reportPath)
+	case "publish-evidence":
+		reconcilePath = flags.String("reconcile", "", "full reconcile result JSON file")
+		required = append(required, reconcilePath)
 	}
 	flags.SetOutput(io.Discard)
 	if err := parse(flags, args, required...); err != nil {
@@ -39,14 +49,19 @@ func stateCommand(command string, flags *flag.FlagSet, args []string, stdout io.
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if command == "fetch-holdout" {
+	var n int
+	switch command {
+	case "fetch-holdout":
 		return store.DownloadHoldout(ctx, *name, *dir)
+	case "publish-evidence":
+		n, err = store.PublishEvidence(ctx, *name, *set, *pass, *auditPath, *reconcilePath)
+	default:
+		var report []byte
+		if report, err = readReport(*reportPath); err != nil {
+			return err
+		}
+		n, err = store.PublishRecordings(ctx, *name, *set, *pass, *dir, *auditPath, report)
 	}
-	report, err := readReport(*reportPath)
-	if err != nil {
-		return err
-	}
-	n, err := store.PublishRecordings(ctx, *name, *set, *pass, *dir, *auditPath, report)
 	_, printErr := fmt.Fprintln(stdout, n)
 	return errors.Join(err, printErr)
 }

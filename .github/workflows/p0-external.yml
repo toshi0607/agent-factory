@@ -383,7 +383,7 @@ jobs:
                 cp -- "$audit" "$RUNNER_TEMP/external/audit.jsonl"
               elif [[ "$SCENARIO_SET" == training ]]; then
                 # Reconcile and publication use the original. Holdout artifacts get no per-call audit.
-                jq -Rc 'fromjson? | del(.resources)' "$audit" > "$RUNNER_TEMP/external/audit.jsonl" 2>/dev/null
+                jq -Rc 'fromjson? | del(.resources, .resource_sha256)' "$audit" > "$RUNNER_TEMP/external/audit.jsonl" 2>/dev/null
               fi
             fi
             if [[ "$MODE" == record && -f "$audit" && ! -L "$audit" ]]; then
@@ -433,6 +433,7 @@ jobs:
               exec "$RUNNER_TEMP/bin/session" state stop -reason "external reconcile mismatch" -stage external -work-id "$WORK_ID"
             )
           fi
+          staged=0
           if [[ "$MODE" == record && "$SCENARIO_SET" == holdout && -f "$result" ]]; then
             # Holdout artifacts keep only the outcome and counts.
             jq '
@@ -447,7 +448,7 @@ jobs:
                 unreconciled_forwarded: (.unreconciled_forwarded | size),
                 unfinished_intents: (.unfinished_intents | size)
               }
-            ' "$result" > "$RUNNER_TEMP/external/reconcile.json" 2>/dev/null
+            ' "$result" > "$RUNNER_TEMP/external/reconcile.json" 2>/dev/null || staged=$?
           elif [[ "$MODE" == record && -f "$result" ]]; then
             jq '
               .missing_in_cloud_logs |= ((. // []) | map(del(.resource))) |
@@ -455,9 +456,33 @@ jobs:
               .leftover_resources |= ((. // []) | map(null)) |
               .unreconciled_forwarded |= ((. // []) | map(del(.resource))) |
               .unfinished_intents |= ((. // []) | map(del(.resource)))
-            ' "$result" > "$RUNNER_TEMP/external/reconcile.json" 2>/dev/null
+            ' "$result" > "$RUNNER_TEMP/external/reconcile.json" 2>/dev/null || staged=$?
+          fi
+          # A staging failure leaves no partial result and keeps the reconcile status.
+          if [[ "$staged" != 0 ]]; then
+            rm -f -- "$RUNNER_TEMP/external/reconcile.json"
+            printf 'Could not stage the reconcile result\n' >&2
           fi
           exit "$status"
+      - name: Store the gateway evidence
+        if: always() && steps.reserve.outputs.reserved == 'true' && inputs.mode == 'record'
+        env:
+          CORPUS_NAME: ${{ inputs.corpus_name }}
+          SCENARIO_SET: ${{ inputs.scenario_set }}
+          PASS: ${{ inputs.pass }}
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+        run: |
+          set -euo pipefail
+          # Keep the original audit and the full reconcile result whatever the outcome.
+          if ! "$RUNNER_TEMP/bin/corpus" publish-evidence -corpus-name "$CORPUS_NAME" -scenario-set "$SCENARIO_SET" \
+              -pass "$PASS" -gateway-audit "$RUNNER_TEMP/gateway-out/audit.jsonl" \
+              -reconcile "$RUNNER_TEMP/recorder-private/reconcile.json" >/dev/null 2>&1; then
+            printf 'Could not store the gateway evidence\n' >&2
+            exit 1
+          fi
+          printf 'Stored the gateway evidence\n'
       - name: Check the gateway exit status
         if: always() && steps.reserve.outputs.reserved == 'true'
         run: |

@@ -44,9 +44,12 @@ var (
 )
 
 // These codes describe the transport, the gateway, or quota rather than the
-// behavior under test, so a scenario that receives one is not recorded.
+// behavior under test, so a scenario that receives one is not recorded. The
+// recorder sends no credentials, so UNAUTHENTICATED, INTERNAL, and UNKNOWN can
+// only come from the gateway or the transport.
 var transientCodes = map[codes.Code]bool{
 	codes.Unavailable: true, codes.DeadlineExceeded: true, codes.ResourceExhausted: true, codes.Canceled: true,
+	codes.Unauthenticated: true, codes.Internal: true, codes.Unknown: true,
 }
 
 const (
@@ -78,7 +81,8 @@ func (r *recorder) recordScenario(ctx context.Context, s scenario.Scenario) {
 		r.result.Residual++
 		return
 	}
-	if !r.affordable(s) {
+	// The sweep repeats on a fresh context if a cancellation interrupts it.
+	if !r.affordable(s, ctx.Err() == nil) {
 		r.stop()
 		return
 	}
@@ -160,8 +164,9 @@ func (r *recorder) runScenario(ctx context.Context, s scenario.Scenario, writer 
 }
 
 // affordable reports whether the remaining reservation covers every step and
-// cleanup call of s plus the sweep: one list and one delete per CreateSecret.
-func (r *recorder) affordable(s scenario.Scenario) bool {
+// cleanup call of s plus the sweep: two lists (before and after its deletes),
+// one more list when the sweep can repeat, and one delete per CreateSecret.
+func (r *recorder) affordable(s scenario.Scenario, repeatable bool) bool {
 	need := make(map[string]int)
 	for _, step := range slices.Concat(s.Steps, s.Cleanup) {
 		need[r.category(step.RPC)]++
@@ -169,7 +174,11 @@ func (r *recorder) affordable(s scenario.Scenario) bool {
 			need[r.category(secretManagerService+"/DeleteSecret")]++
 		}
 	}
-	need[r.category(secretManagerService+"/ListSecrets")]++
+	lists := 2
+	if repeatable {
+		lists++
+	}
+	need[r.category(secretManagerService+"/ListSecrets")] += lists
 	for category, n := range need {
 		if r.result.Calls[category]+n > r.reserved[category] {
 			return false

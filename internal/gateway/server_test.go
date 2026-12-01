@@ -358,6 +358,7 @@ func TestForwardUsesPolicyBytesCredentialAndIntent(t *testing.T) {
 	for _, rec := range recs {
 		if rec.Time.IsZero() || rec.Time.Location() != time.UTC || rec.Service != service || rec.Method != "GetSecret" ||
 			rec.Category != "read" || !slices.Equal(rec.Resources, []string{secretName}) ||
+			!slices.Equal(rec.ResourceSHA256, []string{extpolicy.ResourceDigest(secretName)}) ||
 			rec.RequestSHA256 != digest(canonical) || rec.RequestBytes != len(canonical) || rec.RuleID != "" {
 			t.Errorf("audit metadata = %+v", rec)
 		}

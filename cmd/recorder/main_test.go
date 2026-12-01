@@ -29,6 +29,7 @@ import (
 
 	"github.com/toshi0607/agent-factory/internal/clientisolation"
 	"github.com/toshi0607/agent-factory/internal/recording"
+	"github.com/toshi0607/agent-factory/internal/scenario"
 )
 
 const (
@@ -365,6 +366,9 @@ func TestRecorderTransientFailuresInvalidateOnlyTheirScenario(t *testing.T) {
 		{name: "quota", method: "GetSecret", step: "get", code: "RESOURCE_EXHAUSTED", serverErr: status.Error(codes.ResourceExhausted, "quota")},
 		{name: "cancelled", method: "GetSecret", step: "get", code: "CANCELLED", serverErr: status.Error(codes.Canceled, "backend")},
 		{name: "cleanup step", method: "DeleteSecret", step: "cleanup", code: "UNAVAILABLE", serverErr: status.Error(codes.Unavailable, "backend")},
+		{name: "unauthenticated", method: "GetSecret", step: "get", code: "UNAUTHENTICATED", serverErr: status.Error(codes.Unauthenticated, "backend")},
+		{name: "internal", method: "GetSecret", step: "get", code: "INTERNAL", serverErr: status.Error(codes.Internal, "backend")},
+		{name: "unknown", method: "GetSecret", step: "get", code: "UNKNOWN", serverErr: errors.New("backend")},
 		{name: "local error without a server status", method: "GetSecret", step: "get", code: "INTERNAL", local: true},
 		{name: "recorder call timeout", method: "GetSecret", step: "get", code: "DEADLINE_EXCEEDED", timeout: true},
 	} {
@@ -485,10 +489,10 @@ cleanup:
 		recorded          int
 		calls             []string
 	}{
-		// Each GetSecret scenario needs two reads (get and sweep list) and one write.
-		{"reads exhausted", "3", "500", map[string]string{"first": getScenario("first"), "second": getScenario("second")},
+		// Each GetSecret scenario needs four reads (get and three sweep lists in reserve) and one write.
+		{"reads exhausted", "5", "500", map[string]string{"first": getScenario("first"), "second": getScenario("second")},
 			1, []string{"GetSecret", "DeleteSecret", "ListSecrets"}},
-		{"enough reads", "4", "2", map[string]string{"first": getScenario("first"), "second": getScenario("second")},
+		{"enough reads", "6", "2", map[string]string{"first": getScenario("first"), "second": getScenario("second")},
 			2, []string{"GetSecret", "DeleteSecret", "ListSecrets", "GetSecret", "DeleteSecret", "ListSecrets"}},
 		// CreateSecret needs a sweep delete in reserve: create, cleanup, and sweep make three writes.
 		{"sweep reserve for creates", "500", "2", map[string]string{"create": create}, 0, nil},
@@ -501,6 +505,24 @@ cleanup:
 				t.Fatalf("exit %d, report %+v, calls %v", exit, result, calls)
 			}
 		})
+	}
+}
+
+func TestAffordableReservesSweepLists(t *testing.T) {
+	get := scenario.Scenario{Steps: []scenario.Step{{RPC: secretManagerService + "/GetSecret"}}}
+	for _, tc := range []struct {
+		repeatable bool
+		reads      int
+		want       bool
+	}{
+		// The get, a list before and after the sweep's deletes, and a repeat after cancellation.
+		{true, 4, true}, {true, 3, false},
+		{false, 3, true}, {false, 2, false},
+	} {
+		r := &recorder{reserved: map[string]int{"total": tc.reads}, result: report{Calls: map[string]int{}}}
+		if got := r.affordable(get, tc.repeatable); got != tc.want {
+			t.Errorf("affordable(repeatable=%v) with %d reads = %v, want %v", tc.repeatable, tc.reads, got, tc.want)
+		}
 	}
 }
 

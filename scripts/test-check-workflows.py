@@ -21,7 +21,15 @@ AUDIT_WORKFLOWS = (RUN_WORKFLOW, CHECK_WORKFLOW, WORKFLOW, REFLECT_WORKFLOW)
 GUARD = "always() && steps.reserve.outputs.reserved == 'true'"
 SETTLE = "Settle the reservation"
 RECONCILE = "Reconcile with Cloud Audit Logs"
+EVIDENCE = "Store the gateway evidence"
 EXIT_CHECK = "Check the gateway exit status"
+PINNED_ENV = "pin the keys and env of step"
+OUTSIDE_WRITE = "write artifact files only in the pinned steps of job external"
+ASSIGNMENT = "assign MODE and SCENARIO_SET only through step env in job external"
+
+
+def pinned_run(step):
+    return f"use the pinned run text for the step '{step}' in job external"
 
 
 def replace(source, before, after):
@@ -121,6 +129,80 @@ def mutations(source):
     ) + source[job:]
     yield "notify without record", replace(source, "    needs: record\n", "    needs: external\n")
 
+    # Holdout protections: each mutation names the rule that must reject it.
+    stop, publish = "Stop and remove the containers", "Publish corpus recordings"
+    summary_copy = '              cp -- "$out/summary.json" "$RUNNER_TEMP/external/summary.json"\n'
+    yield "audit copied by directory", replace(
+        source, summary_copy, summary_copy + '              cp -- "$out/audit.jsonl" "$RUNNER_TEMP/external/"\n'
+    ), pinned_run(stop)
+    uploaded = '          printf \'0\\n\' > "$dir/uploaded.json"\n'
+    for name, line in (
+        ("audit via the artifact directory variable", 'cp -- "$RUNNER_TEMP/gateway-out/audit.jsonl" "$dir/audit.jsonl"'),
+        ("audit under another uploaded name", 'cp -- "$RUNNER_TEMP/gateway-out/audit.jsonl" "$dir/client.log"'),
+        ("recorder report as the gateway log", 'cp -- "$private/report.json" "$dir/gateway.log"'),
+    ):
+        yield name, replace(source, uploaded, uploaded + "          " + line + "\n"), pinned_run(publish)
+    stop_env = (f"      - name: {stop}\n        if: {GUARD}\n        env:\n"
+                "          MODE: ${{ inputs.mode }}\n          SCENARIO_SET: ${{ inputs.scenario_set }}\n")
+    yield "training scenario set in the stop step", replace(
+        source, stop_env, stop_env.replace("${{ inputs.scenario_set }}", "training")
+    ), PINNED_ENV
+    audit_line = '            audit="$out/audit.jsonl"\n'
+    yield "mode assignment before the pinned block", replace(
+        source, audit_line, "            MODE=acceptance\n" + audit_line
+    ), pinned_run(stop)
+    yield "holdout client report from the full report", replace(
+        source, 'cp -- "$private/counts.json" "$dir/client.json"', 'cp -- "$private/report.json" "$dir/client.json"'
+    ), pinned_run(publish)
+    yield "holdout reconcile branch disabled", replace(
+        source, 'if [[ "$MODE" == record && "$SCENARIO_SET" == holdout && -f "$result" ]]; then', "if false; then"
+    ), pinned_run(RECONCILE)
+    yield "training recordings staged for holdout", replace(
+        source, '          if [[ "$SCENARIO_SET" == training ]]; then\n            # Stage regular files',
+        "          if true; then\n            # Stage regular files",
+    ), pinned_run(publish)
+    yield "evidence command output in the log", replace(
+        source, '-reconcile "$RUNNER_TEMP/recorder-private/reconcile.json" >/dev/null 2>&1; then',
+        '-reconcile "$RUNNER_TEMP/recorder-private/reconcile.json"; then',
+    ), pinned_run(EVIDENCE)
+    yield "summary writes through the artifact directory variable", replace(
+        source, '          dir="$RUNNER_TEMP/external"\n          count() {',
+        '          dir="$RUNNER_TEMP/external"\n          cp -- "$RUNNER_TEMP/gateway-out/audit.jsonl" "$dir/gateway.log"\n          count() {',
+    ), pinned_run("Summarize the external calls")
+    yield "delete evidence step", delete_step(source, EVIDENCE)
+    yield "evidence without always()", weaken_guard(source, EVIDENCE)
+    exit_line = '          status="$RUNNER_TEMP/external/gateway-exit"\n'
+    yield "audit written through the exit status variable", replace(
+        source, exit_line, exit_line + '          cp -- "$RUNNER_TEMP/gateway-out/audit.jsonl" "$status"\n'
+    ), pinned_run(EXIT_CHECK)
+    reservation = '          cp -- "$reservation" "$RUNNER_TEMP/external/reservation.json"\n'
+    yield "holdout scenarios copied as the reservation", replace(
+        source, reservation, '          reservation=("$RUNNER_TEMP"/recorder-private/holdout/*/*.yaml)\n' + reservation
+    ), pinned_run("Reserve the job's external calls")
+    pull_body = '        run: |\n          docker pull --quiet "$CHECK_IMAGE" >/dev/null\n          '
+    yield "artifact write in an unpinned step", replace(
+        source, pull, pull_body + 'cp -- "$RUNNER_TEMP/recorder-private/report.json" "$RUNNER_TEMP/external/client.log"'
+    ), OUTSIDE_WRITE
+    yield "acceptance output line in another step", replace(
+        source, pull, pull_body + 'cat "$RUNNER_TEMP/gateway-out/audit.jsonl" \\\n            | head -c 1048576 > "$RUNNER_TEMP/external/client.json"'
+    ), OUTSIDE_WRITE
+    pull_step = "      - name: Pull the container image\n        if: steps.reserve.outputs.reserved == 'true'\n"
+    for name, field in (("env", "        env:\n          OUT: ${{ runner.temp }}/external\n"),
+                        ("working-directory", "        working-directory: ${{ runner.temp }}/external\n")):
+        yield f"artifact directory in step {name}", replace(source, pull_step, pull_step + field), \
+            "keep the artifact directory out of env and working-directory in step"
+    for name, command in (
+        ("mode written to the job environment", "printf 'MODE=acceptance\\n' >> \"$GITHUB_ENV\""),
+        ("scenario set assigned by default expansion", ': "${SCENARIO_SET:=training}"'),
+    ):
+        yield name, replace(source, pull, '        run: |\n          docker pull --quiet "$CHECK_IMAGE" >/dev/null\n          ' + command), ASSIGNMENT
+    yield "mode override in step env", replace(
+        source, "          CGO_ENABLED: '0'\n          MODE: ${{ inputs.mode }}\n", "          CGO_ENABLED: '0'\n          MODE: acceptance\n"
+    ), "set MODE and SCENARIO_SET only from inputs in step"
+    yield "scenario set in job env", replace(
+        source, "    env:\n      CHECK_IMAGE:", "    env:\n      SCENARIO_SET: training\n      CHECK_IMAGE:"
+    ), "set MODE and SCENARIO_SET only in step env of job external"
+
 
 def check_parsers(source, temp):
     for directory in (".github/workflows", "poc/caller"):
@@ -140,7 +222,7 @@ def check_parsers(source, temp):
     ]
 
     print("case\tPython\tRuby")
-    for name, edited in [("repository", source), *mutations(source)]:
+    for name, edited, *message in [("repository", source), *mutations(source)]:
         (temp / WORKFLOW).write_text(edited)
         codes = []
         expected = 0 if name == "repository" else 1
@@ -150,6 +232,7 @@ def check_parsers(source, temp):
             assert run.returncode == expected, (name, parser, run.returncode, run.stderr)
             if expected:
                 assert run.stderr.startswith(f"{WORKFLOW}:"), (name, parser, run.stderr)
+                assert not message or message[0] in run.stderr, (name, parser, run.stderr)
         print(name, *codes, sep="\t")
 
     (temp / WORKFLOW).write_text(source)
@@ -400,10 +483,28 @@ exit 4
         "unexpected_in_cloud_logs": 1, "leftover_resources": 1, "unreconciled_forwarded": 1, "unfinished_intents": 1,
     }, aggregate
 
+    # A result that jq cannot stage leaves no artifact copy and keeps the reconcile status.
+    gateway.write_text('''#!/bin/bash
+printf 'private-case {\n' > "${@: -1}"
+exit "$RECONCILE_STATUS"
+''')
+    for scenario_set in ("training", "holdout"):
+        for result in (1, 4):
+            (private / "reconcile.json").unlink()
+            (external / "reconcile.json").write_text("stale")
+            stop_args.write_text("")
+            run = subprocess.run(["bash", "-c", steps[RECONCILE]], capture_output=True, text=True, env=dict(
+                env, MODE="record", SCENARIO_SET=scenario_set, RECONCILE_STATUS=str(result), WORK_ID="work-1",
+                RECORD_PROJECT="project", RECORD_PROJECT_NUMBER="1", RUN_PREFIX="run",
+                FACTORY_GCP_WIF_PROVIDER="provider", FACTORY_GCP_SERVICE_ACCOUNT="account", FACTORY_STATE_BUCKET="bucket"))
+            assert (run.returncode, run.stdout, run.stderr) == (result, "", "Could not stage the reconcile result\n"), run
+            assert not (external / "reconcile.json").exists() and (stop_args.read_text() != "") == (result == 1)
+
     # Holdout artifacts carry only the digest of the original gateway audit.
     gateway_out = temp / "gateway-out"
     gateway_out.mkdir()
-    original_audit = '{"seq":1,"resources":["private-case"]}\n{"seq":2,"resources":["private-case"]}\n'
+    original_audit = ('{"seq":1,"resources":["private-case"],"resource_sha256":["private-digest"]}\n'
+                      '{"seq":2,"resources":["private-case"],"resource_sha256":["private-digest"]}\n')
     (gateway_out / "audit.jsonl").write_text(original_audit)
     (gateway_out / "summary.json").write_text('{"clean_shutdown":true}')
     record_stop_stub = stop_stub + "sudo() { return 0; }\n"
@@ -420,6 +521,20 @@ exit 4
         digest_file = external / "audit-digest.json"
         assert (json.loads(digest_file.read_text()) if digest_file.exists() else None) == (digest if mode == "record" else None)
         assert (gateway_out / "audit.jsonl").read_text() == original_audit
+
+    # The evidence step stores both originals and prints only fixed strings.
+    corpus.write_text('''#!/bin/bash
+[[ "$*" == "publish-evidence -corpus-name example -scenario-set holdout -pass 2 -gateway-audit $RUNNER_TEMP/gateway-out/audit.jsonl -reconcile $RUNNER_TEMP/recorder-private/reconcile.json" &&
+   "$FACTORY_GCP_WIF_PROVIDER $FACTORY_GCP_SERVICE_ACCOUNT $FACTORY_STATE_BUCKET" == "provider account bucket" ]] || exit 9
+printf '2\n'
+printf 'private-case diagnostic\n' >&2
+exit "$EVIDENCE_STATUS"
+''')
+    for status, expected in ((0, (0, "Stored the gateway evidence\n", "")), (1, (1, "", "Could not store the gateway evidence\n"))):
+        run = subprocess.run(["bash", "-c", steps[EVIDENCE]], capture_output=True, text=True, env=dict(
+            env, CORPUS_NAME="example", SCENARIO_SET="holdout", PASS="2", EVIDENCE_STATUS=str(status),
+            FACTORY_GCP_WIF_PROVIDER="provider", FACTORY_GCP_SERVICE_ACCOUNT="account", FACTORY_STATE_BUCKET="bucket"))
+        assert (run.returncode, run.stdout, run.stderr) == expected, run
     print("workflow run blocks: passed (stubbed Docker and timeout)")
 
 

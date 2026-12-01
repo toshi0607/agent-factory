@@ -236,3 +236,79 @@ func TestPublishRecordingsCreatesManifestLast(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishEvidenceKeepsAuditAndReconcileResult(t *testing.T) {
+	const prefix = "corpus/example/holdout/recordings/pass-2/42-3/"
+	const auditBody = `{"seq":1,"resources":["private-resource"]}` + "\n"
+	const reconcileBody = `{"outcome":"mismatch","unexpected_in_cloud_logs":[{"resource":"private-resource"}]}` + "\n"
+	for _, tc := range []struct {
+		name, reject  string
+		noReconcile   bool
+		linkReconcile bool
+		want          []string
+		ok            bool
+	}{
+		{name: "both files", want: []string{prefix + EvidenceAuditObject, prefix + EvidenceReconcileObject}, ok: true},
+		{name: "no reconcile result", noReconcile: true, want: []string{prefix + EvidenceAuditObject}, ok: true},
+		{name: "failed audit create", reject: prefix + EvidenceAuditObject},
+		{name: "linked reconcile result", linkReconcile: true, want: []string{prefix + EvidenceAuditObject}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newFake(t)
+			store := g.store(t)
+			store.runID, store.runAttempt = "42", "3"
+			dir := t.TempDir()
+			audit, reconcile := filepath.Join(dir, "audit.jsonl"), filepath.Join(dir, "reconcile.json")
+			if err := os.WriteFile(audit, []byte(auditBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case tc.linkReconcile:
+				if err := os.Symlink(audit, reconcile); err != nil {
+					t.Fatal(err)
+				}
+			case !tc.noReconcile:
+				if err := os.WriteFile(reconcile, []byte(reconcileBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var creates []string
+			g.override = func(req *http.Request) *http.Response {
+				if req.URL.Host != "storage.googleapis.com" {
+					return nil
+				}
+				query := req.URL.Query()
+				name := query.Get("name")
+				if req.Method != http.MethodPost || query.Get("ifGenerationMatch") != "0" || query.Get("uploadType") != "media" {
+					t.Fatalf("request was not a create-only upload: %v", req.URL)
+				}
+				if name == tc.reject {
+					return response(403, nil, "private object name")
+				}
+				creates = append(creates, name)
+				wantType := "application/json"
+				if strings.HasSuffix(name, ".jsonl") {
+					wantType = "application/x-ndjson"
+				}
+				if req.Header.Get("Content-Type") != wantType {
+					t.Errorf("content type: %s", req.Header.Get("Content-Type"))
+				}
+				req.Header.Set("Content-Type", "application/json")
+				return nil
+			}
+			count, err := store.PublishEvidence(t.Context(), "example", "holdout", "2", audit, reconcile)
+			if (err == nil) != tc.ok || count != len(tc.want) || !slices.Equal(creates, tc.want) ||
+				err != nil && strings.Contains(err.Error(), "private") {
+				t.Fatalf("published = %d, %v, creates %v", count, err, creates)
+			}
+			if tc.ok {
+				if string(g.objects[prefix+EvidenceAuditObject].data) != auditBody {
+					t.Fatalf("audit object = %q", g.objects[prefix+EvidenceAuditObject].data)
+				}
+				if !tc.noReconcile && string(g.objects[prefix+EvidenceReconcileObject].data) != reconcileBody {
+					t.Fatalf("reconcile object = %q", g.objects[prefix+EvidenceReconcileObject].data)
+				}
+			}
+		})
+	}
+}
