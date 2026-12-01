@@ -1,0 +1,122 @@
+package ticket
+
+import (
+	"bytes"
+	"cmp"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// Write refreshes current tickets and reports stale keys from the open directory.
+func (s *Set) Write(dir string) (Metrics, []error) {
+	metrics := s.metrics()
+	open := filepath.Join(dir, "open")
+	if err := os.MkdirAll(open, 0o755); err != nil {
+		return metrics, []error{err}
+	}
+	info, err := os.Lstat(open)
+	if err != nil {
+		return metrics, []error{err}
+	}
+	if !info.IsDir() {
+		return metrics, []error{fmt.Errorf("%s must be an open ticket directory", open)}
+	}
+
+	var errs []error
+	stale := make(map[string]bool)
+	entries, err := os.ReadDir(open)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		file := filepath.Join(open, entry.Name())
+		key, err := readKey(file, entry.Type())
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", file, err))
+			continue
+		}
+		if _, current := s.issues[key]; !current {
+			stale[key] = true
+		}
+	}
+	metrics.Stale = append(metrics.Stale, slices.Sorted(maps.Keys(stale))...)
+
+	for _, key := range slices.Sorted(maps.Keys(s.issues)) {
+		i := s.issues[key]
+		file := filepath.Join(open, i.filename())
+		if err := writeTicket(dir, file, i.render(s.commit)); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", file, err))
+		}
+	}
+	return metrics, errs
+}
+
+func readKey(file string, mode fs.FileMode) (string, error) {
+	if !mode.IsRegular() {
+		return "", errors.New("expected a regular ticket file")
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+	data, ok := bytes.CutPrefix(data, []byte("---\n"))
+	if !ok {
+		return "", errors.New("missing ticket front matter")
+	}
+	front, _, ok := bytes.Cut(append(data, '\n'), []byte("\n---\n"))
+	if !ok {
+		return "", errors.New("unterminated ticket front matter")
+	}
+	var header struct {
+		Key string `yaml:"key"`
+	}
+	if err := yaml.Unmarshal(front, &header); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(header.Key) == "" {
+		return "", errors.New("ticket front matter has no key")
+	}
+	return header.Key, nil
+}
+
+func (i *issue) render(commit string) string {
+	var out strings.Builder
+	fmt.Fprintf(&out, "---\nkey: %s\norigin: recording-diff\nkind: %s\nservice: %s\nrpc: %s\npath: %s\ncorpus_commit: %s\nscenarios:\n",
+		strconv.Quote(i.key), i.kind, i.service, i.rpc, strconv.Quote(i.path), strconv.Quote(commit))
+	scenarios := slices.SortedFunc(maps.Keys(i.scenarios), func(a, b occurrence) int {
+		return cmp.Or(strings.Compare(a.name, b.name), strings.Compare(a.step, b.step))
+	})
+	for _, occ := range scenarios {
+		step, _ := yaml.Marshal(occ.step)
+		fmt.Fprintf(&out, "  - {name: %s, step: %s}\n", occ.name, bytes.TrimSpace(step))
+	}
+	fmt.Fprintf(&out, "---\n## Baseline\n%s\n## Emulator\n%s\n", i.baseline, i.candidate)
+	return out.String()
+}
+
+func writeTicket(dir, target, content string) error {
+	f, err := os.CreateTemp(dir, ".replay-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = io.WriteString(f, content)
+	if err = errors.Join(err, f.Chmod(0o644), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), target)
+}
