@@ -79,6 +79,24 @@ def mutations(source):
     yield "remove timeout", replace(source, "timeout --signal=TERM --kill-after=10 300 docker run", "docker run")
     yield "remove stdout limit", replace(source, "| head -c 1048576 > \"$RUNNER_TEMP/external/client.json\"", '> "$RUNNER_TEMP/external/client.json"')
 
+    recorder = "900 docker run --name p0-ext-client --network p0-ext-net"
+    for change in ("--env GITHUB_TOKEN", "--network host", "--privileged"):
+        yield f"recorder with {change}", replace(source, recorder, f"{recorder} {change}")
+    yield "recorder without timeout", replace(source, "timeout --signal=TERM --kill-after=10 900 docker run", "docker run")
+    yield "recorder without stdout cap", replace(
+        source, '| head -c 1048576 > "$private/report.json"', '> "$private/report.json"'
+    )
+    yield "writable scenario mount", replace(source, 'target=/scenarios,readonly', 'target=/scenarios')
+    yield "holdout artifact path", replace(
+        source, "/external/training-recordings/**/*.jsonl", "/recorder-private/**/*.jsonl"
+    )
+    yield "publish without always()", weaken_guard(source, "Publish corpus recordings")
+    yield "delete record preflight", delete_step(source, "Check record scenarios")
+    yield "recorder in acceptance", replace(
+        source, "id: recorder\n        if: steps.reserve.outputs.reserved == 'true' && inputs.mode == 'record'",
+        "id: recorder\n        if: steps.reserve.outputs.reserved == 'true'",
+    )
+
     yield "notify with OIDC", replace(source, "      issues: write\n", "      issues: write\n      id-token: write\n")
     yield "record without always()", replace(source, "    if: ${{ always() }}\n", "")
     job = source.index("  notify:\n")
@@ -172,7 +190,7 @@ def check_run_steps(source, temp):
     external.mkdir()
     summary = temp / "job-summary"
     docker_log = temp / "docker-log"
-    env = dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_STEP_SUMMARY=str(summary))
+    env = dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_STEP_SUMMARY=str(summary), MODE="acceptance")
 
     def step(name, expected=0, stub="", **values):
         run = subprocess.run(["bash", "-c", stub + steps[name]], env=dict(env, **values), capture_output=True, text=True)
@@ -266,6 +284,97 @@ docker() {
     assert "- client: failed\n" in report and "- reconcile: unavailable\n" in report, report
     assert "payload" not in report and "injected" not in report, report
     assert "entries expected:" not in report and "entries found:" not in report, report
+    repo = temp / "source"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+    git("init", "-q")
+    (repo / "corpus/scenarios/secretmanager").mkdir(parents=True)
+    scenario_file = repo / "corpus/scenarios/secretmanager/checked.yaml"
+    scenario_file.write_text("first revision")
+    (repo / "outside.txt").write_text("outside sparse checkout")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "first revision")
+    first = git("rev-parse", "HEAD")
+    scenario_file.write_text("second revision")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qam", "second revision")
+    git_stub = r'''
+git() {
+  if [[ "$1" == -C && "$3 $4 $5" == "remote add origin" ]]; then
+    command git -C "$2" remote add origin "file://$LOCAL_CALLER"
+  else
+    command git "$@"
+  fi
+}
+'''
+    step("Check out training scenarios", stub=git_stub, GITHUB_TOKEN="test-token", CALLER_REPOSITORY="example/caller",
+         CALLER_SHA=first, LOCAL_CALLER=str(repo))
+    checkout = temp / "caller"
+    assert (checkout / "corpus/scenarios/secretmanager/checked.yaml").read_text() == "first revision"
+    assert not (checkout / "outside.txt").exists()
+    assert "extraheader" not in (checkout / ".git/config").read_text()
+
+    private = temp / "recorder-private"
+    private.mkdir()
+    recordings = private / "recordings"
+    recordings.mkdir()
+    (recordings / "secretmanager").mkdir()
+    (recordings / "secretmanager/case-one.jsonl").write_text("recording")
+    private_report = {
+        "scenarios": 2, "recorded": 1, "refused": [{"scenario": "private-case", "step": "private-step", "reason": "private-reason"}],
+        "residual": 0, "swept": 1, "incomplete": True, "calls": {"sm-read": 12},
+    }
+    publish_stub = r'''sudo() { return 0; }
+'''
+    corpus = bin_dir / "corpus"
+    corpus.write_text('''#!/bin/bash
+[[ "$1" == check && "$5" == policy/google-cloud-emulator.yaml && "$7" == 0 ]] || exit 9
+printf '%s\n' '{"violations":[{"scenario":"private-case","step":"private-step"}]}'
+printf 'private diagnostic\n' >&2
+exit 1
+''')
+    corpus.chmod(0o755)
+    preflight = subprocess.run(["bash", "-c", steps["Check record scenarios"]],
+                               env=dict(env, SCENARIO_SET="holdout"), capture_output=True, text=True)
+    assert (preflight.returncode, preflight.stdout, preflight.stderr) == (1, "Scenario violations: 1\n", "")
+    corpus.write_text('''#!/bin/bash
+[[ "$1" == publish-recordings && "$3" == example && "$5" == "$SCENARIO_SET" && "$7" == 2 ]] || exit 9
+printf '%s\n' "$5" >> "$RUNNER_TEMP/publications"
+printf '2\n'
+''')
+    publish = "Publish corpus recordings"
+    report_path = private / "report.json"
+    reconcile_path = private / "reconcile.json"
+    report_path.write_text(json.dumps(private_report))
+    params = dict(stub=publish_stub, PASS="2", CORPUS_NAME="example", SCENARIO_SET="holdout")
+    for outcome, residual, expected_count in (("mismatch", 0, 0), ("match", 1, 0), ("incomplete", 0, 2)):
+        reconcile_path.write_text(json.dumps({"outcome": outcome}))
+        report_path.write_text(json.dumps(dict(private_report, residual=residual)))
+        step(publish, **params)
+        public_report = (external / "client.json").read_text()
+        assert "private-" not in public_report and json.loads(public_report)["refused"] == 1
+        assert json.loads((external / "uploaded.json").read_text()) == expected_count
+        assert recordings.is_dir() and not (external / "training-recordings").exists()
+    summary.write_text("")
+    step("Summarize the external calls", MODE="record")
+    assert summary.read_text().splitlines() == [
+        "### P0 external recordings", "", "- recorded: 1", "- refused: 1", "- residual: 0",
+        "- swept: 1", "- incomplete: 1", "- uploaded objects: 2",
+    ]
+    step(publish, **dict(params, SCENARIO_SET="training"))
+    assert (external / "training-recordings/secretmanager/case-one.jsonl").read_text() == "recording"
+    assert (temp / "publications").read_text().splitlines() == ["holdout", "training"]
+
+    # Exercise a record-mode reconcile with private resource names in every array.
+    gateway.write_text('''#!/bin/bash
+[[ "$1" == reconcile && "$3" == "$RUNNER_TEMP/gateway-out/audit.jsonl" ]] || exit 9
+printf '%s\n' '{"outcome":"incomplete","missing_in_cloud_logs":[{"resource":"private-case"}],"unexpected_in_cloud_logs":[{"resource":"private-case"}],"leftover_resources":["private-case"],"unreconciled_forwarded":[{"resource":"private-case"}],"unfinished_intents":[{"resource":"private-case"}]}' > "${@: -1}"
+exit 4
+''')
+    step(RECONCILE, 4, MODE="record", RECORD_PROJECT="project", RECORD_PROJECT_NUMBER="1", RUN_PREFIX="run")
+    sanitized = (external / "reconcile.json").read_text()
+    assert "private-case" not in sanitized and json.loads(sanitized)["leftover_resources"] == [None]
     print("workflow run blocks: passed (stubbed Docker and timeout)")
 
 

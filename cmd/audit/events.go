@@ -21,6 +21,7 @@ type inputs struct {
 	root              *os.Root
 	err               error
 	unavailableEvents []event
+	externalRun       externalRun
 }
 
 type object map[string]json.RawMessage
@@ -203,6 +204,27 @@ func (f *inputs) reflect() (string, []event) {
 	return decision.string("work_id"), []event{{"reflected", fields}}
 }
 
+type externalRun struct {
+	mode, scenarioSet, pass string
+}
+
+// addFields allowlists metadata even when workflow validation failed and the
+// audit job still needs to check the stop flag and record the job result.
+func (r externalRun) addFields(fields map[string]any) {
+	switch r.mode {
+	case "acceptance":
+		fields["mode"] = r.mode
+	case "record":
+		fields["mode"] = r.mode
+		if r.scenarioSet == "training" || r.scenarioSet == "holdout" {
+			fields["scenario_set"] = r.scenarioSet
+		}
+		if r.pass == "1" || r.pass == "2" {
+			fields["pass"] = r.pass
+		}
+	}
+}
+
 func (f *inputs) external() (string, []event) {
 	summary, _ := f.json("summary", "p0-external/summary.json")
 	reservation, _ := f.json("reservation", "p0-external/reservation.json")
@@ -212,6 +234,7 @@ func (f *inputs) external() (string, []event) {
 		return "", nil
 	}
 	fields := map[string]any{}
+	f.externalRun.addFields(fields)
 	copyFields[string](fields, reservation, "work_id", "month")
 	copyFields[string](fields, summary, "work_id", "month")
 	copyFields[uint64](fields, summary, "first_seq", "last_seq", "denials")

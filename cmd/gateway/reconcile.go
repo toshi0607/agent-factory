@@ -51,7 +51,7 @@ var (
 	errAuditSequence = errors.New("non-increasing -audit sequence or duplicate final record")
 )
 
-// Rows follow what the recording project logged on 2026-11-29. A forwarded
+// The acceptance rows follow observations from 2026-11-29. A forwarded
 // method without a row is a mismatch.
 var secretManagerLogs = map[string]logMapping{
 	// Admin Activity; resourceName is the new secret, the audit's second resource (parent + secret_id).
@@ -73,6 +73,17 @@ var secretManagerLogs = map[string]logMapping{
 	}},
 	// Not observed (the acceptance run refuses it); assumed to be logged on the secret.
 	"SetIamPolicy": {resource: 0},
+	// Recording rows use the requested secret, the list parent, or the requested version.
+	"UpdateSecret":         {resource: 0},
+	"ListSecretVersions":   {resource: 0},
+	"GetSecretVersion":     {resource: 0},
+	"DisableSecretVersion": {resource: 0},
+	"EnableSecretVersion":  {resource: 0},
+	"DestroySecretVersion": {resource: 0},
+	"GetIamPolicy":         {resource: 0},
+	// Google documents no Cloud Audit Logs entry for this method. Keep the
+	// forwarded call in the comparison, which reports missing entries as incomplete.
+	"TestIamPermissions": {resource: 0},
 }
 
 type callKey struct {

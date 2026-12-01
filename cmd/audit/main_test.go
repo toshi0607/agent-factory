@@ -347,3 +347,22 @@ func TestAuditImmutability(t *testing.T) {
 		})
 	}
 }
+
+func TestExternalRunMetadataAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		input externalRun
+		want  string
+	}{
+		{externalRun{"record", "holdout", "2"}, `{"mode":"record","pass":"2","scenario_set":"holdout"}`},
+		{externalRun{"record", "private-case", "123"}, `{"mode":"record"}`},
+		{externalRun{"acceptance", "training", "1"}, `{"mode":"acceptance"}`},
+		{externalRun{"unknown", "training", "1"}, `{}`},
+	} {
+		fields := map[string]any{}
+		tc.input.addFields(fields)
+		got, err := json.Marshal(fields)
+		if err != nil || string(got) != tc.want {
+			t.Errorf("metadata = %s, %v; want %s", got, err, tc.want)
+		}
+	}
+}

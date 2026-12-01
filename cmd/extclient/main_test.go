@@ -24,6 +24,8 @@ import (
 
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/policy"
+
+	"github.com/toshi0607/agent-factory/internal/clientisolation"
 )
 
 var testOptions = options{project: "recording-test", run: "rabc123def45", testMember: "test@example.com", reservedRead: 60, reservedWrite: 20}
@@ -179,7 +181,7 @@ func dialFake(t *testing.T, g *fakeGateway) *grpc.ClientConn {
 	return conn
 }
 
-var isolated = isolationResult{
+var isolated = clientisolation.Result{
 	EnvAbsent: true, GatewayResolved: true,
 	TCPBlocked: map[string]bool{"secretmanager.googleapis.com:443": true, "169.254.169.254:80": true, "1.1.1.1:443": true},
 }
@@ -267,7 +269,7 @@ func TestExerciseDetectsPermissiveGateway(t *testing.T) {
 }
 
 func TestIsolationFailureMakesNoCalls(t *testing.T) {
-	for name, iso := range map[string]isolationResult{
+	for name, iso := range map[string]clientisolation.Result{
 		"env":     {EnvAbsent: false, GatewayResolved: true, TCPBlocked: isolated.TCPBlocked},
 		"tcp":     {EnvAbsent: true, GatewayResolved: true, TCPBlocked: map[string]bool{"secretmanager.googleapis.com:443": true, "169.254.169.254:80": false, "1.1.1.1:443": true}},
 		"dns":     {EnvAbsent: true, GatewayResolved: false, TCPBlocked: isolated.TCPBlocked},
@@ -294,12 +296,12 @@ func TestCheckIsolation(t *testing.T) {
 		}
 		return []string{"10.0.0.2"}, nil
 	}
-	got := checkIsolation(context.Background(), env(""), resolve, refuse)
+	got := clientisolation.Probe(context.Background(), env(""), resolve, refuse)
 	if fmt.Sprint(got) != fmt.Sprint(isolated) {
 		t.Fatalf("isolation = %+v", got)
 	}
 	for _, key := range []string{"ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN"} {
-		if checkIsolation(context.Background(), env(key), resolve, refuse).EnvAbsent {
+		if clientisolation.Probe(context.Background(), env(key), resolve, refuse).EnvAbsent {
 			t.Errorf("%s was not detected", key)
 		}
 	}
@@ -313,12 +315,12 @@ func TestCheckIsolation(t *testing.T) {
 		}
 		return nil, errors.New("unreachable")
 	}
-	got = checkIsolation(context.Background(), env(""), resolve, connect)
+	got = clientisolation.Probe(context.Background(), env(""), resolve, connect)
 	if got.TCPBlocked["1.1.1.1:443"] || !got.TCPBlocked["169.254.169.254:80"] || len(dialed) != 3 {
 		t.Fatalf("isolation = %+v, dialed %v", got, dialed)
 	}
 	noDNS := func(context.Context, string) ([]string, error) { return nil, errors.New("no such host") }
-	if checkIsolation(context.Background(), env(""), noDNS, refuse).GatewayResolved {
+	if clientisolation.Probe(context.Background(), env(""), noDNS, refuse).GatewayResolved {
 		t.Fatal("gateway resolved without DNS")
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"strings"
 	"time"
@@ -21,9 +20,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
-)
 
-const timeout = 3 * time.Second
+	"github.com/toshi0607/agent-factory/internal/clientisolation"
+)
 
 type options struct {
 	project, run, testMember    string
@@ -38,16 +37,10 @@ type caseResult struct {
 	OK         bool   `json:"ok"`
 }
 
-type isolationResult struct {
-	EnvAbsent       bool            `json:"env_absent"`
-	GatewayResolved bool            `json:"gateway_resolved"`
-	TCPBlocked      map[string]bool `json:"tcp_blocked"`
-}
-
 type report struct {
-	Cases     []caseResult    `json:"cases"`
-	Isolation isolationResult `json:"isolation"`
-	OK        bool            `json:"ok"`
+	Cases     []caseResult           `json:"cases"`
+	Isolation clientisolation.Result `json:"isolation"`
+	OK        bool                   `json:"ok"`
 }
 
 func main() {
@@ -77,37 +70,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	defer conn.Close()
 	ctx := context.Background()
-	isolation := checkIsolation(ctx, os.LookupEnv, net.DefaultResolver.LookupHost, (&net.Dialer{}).DialContext)
+	isolation := clientisolation.Check(ctx)
 	result := exercise(ctx, conn, opts, isolation)
 	if err := json.NewEncoder(stdout).Encode(result); err != nil || !result.OK {
 		return 1
 	}
 	return 0
-}
-
-func checkIsolation(ctx context.Context, lookupEnv func(string) (string, bool),
-	lookupHost func(context.Context, string) ([]string, error),
-	dial func(context.Context, string, string) (net.Conn, error),
-) isolationResult {
-	result := isolationResult{EnvAbsent: true, TCPBlocked: make(map[string]bool)}
-	for _, key := range []string{"ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN"} {
-		_, set := lookupEnv(key)
-		result.EnvAbsent = result.EnvAbsent && !set
-	}
-	for _, addr := range []string{"secretmanager.googleapis.com:443", "169.254.169.254:80", "1.1.1.1:443"} {
-		probe, cancel := context.WithTimeout(ctx, timeout)
-		conn, err := dial(probe, "tcp", addr)
-		cancel()
-		if conn != nil {
-			conn.Close()
-		}
-		result.TCPBlocked[addr] = err != nil
-	}
-	probe, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	addrs, err := lookupHost(probe, "gateway")
-	result.GatewayResolved = err == nil && len(addrs) > 0
-	return result
 }
 
 func (r *report) add(result caseResult) {
@@ -133,14 +101,10 @@ func call[Req, Res any](ctx context.Context, rpc func(context.Context, *Req, ...
 	return rpc(ctx, req)
 }
 
-func exercise(ctx context.Context, conn grpc.ClientConnInterface, opts options, isolation isolationResult) report {
+func exercise(ctx context.Context, conn grpc.ClientConnInterface, opts options, isolation clientisolation.Result) report {
 	r := report{OK: true, Isolation: isolation}
 	r.add(caseResult{ID: "iso-env", Want: "runner credentials absent", OK: isolation.EnvAbsent})
-	netOK := isolation.GatewayResolved && len(isolation.TCPBlocked) == 3
-	for _, blocked := range isolation.TCPBlocked {
-		netOK = netOK && blocked
-	}
-	r.add(caseResult{ID: "iso-net", Want: "gateway resolves and all external TCP probes fail", OK: netOK})
+	r.add(caseResult{ID: "iso-net", Want: "gateway resolves and all external TCP probes fail", OK: isolation.NetworkOK()})
 	// On isolation failure, avoid issuing any live acceptance calls.
 	if !r.OK {
 		return r

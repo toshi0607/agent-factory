@@ -58,21 +58,26 @@ func (o *objects) objectURL(name string) string {
 }
 
 func (o *objects) send(ctx context.Context, method, target string, body []byte, operation string) (*http.Response, error) {
-	token, err := o.tokens.Token(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", operation, err)
-	}
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
+	}
+	return o.sendBody(ctx, method, target, reader, int64(len(body)), "application/json", operation)
+}
+
+func (o *objects) sendBody(ctx context.Context, method, target string, reader io.Reader, size int64, contentType, operation string) (*http.Response, error) {
+	token, err := o.tokens.Token(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, reader)
 	if err != nil {
 		return nil, errors.New(operation + ": could not construct the request")
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if reader != nil {
+		req.ContentLength = size
+		req.Header.Set("Content-Type", contentType)
 	}
 	return o.google.do(req, operation)
 }
@@ -102,8 +107,10 @@ func (o *objects) Get(ctx context.Context, name string) ([]byte, int64, bool, er
 }
 
 func (o *objects) get(ctx context.Context, name string, attempts int) ([]byte, int64, bool, error) {
-	operation := "read " + name
-	limit := objectSizeLimit(name)
+	return o.getLimited(ctx, name, attempts, objectSizeLimit(name), "read "+name)
+}
+
+func (o *objects) getLimited(ctx context.Context, name string, attempts, limit int, operation string) ([]byte, int64, bool, error) {
 	var data []byte
 	var generation int64
 	var found bool

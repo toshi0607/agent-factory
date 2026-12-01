@@ -71,6 +71,9 @@ func (c command) run(ctx context.Context, args []string) error {
 	stage := flags.String("stage", "", "workflow stage")
 	in := flags.String("in", "", "artifact directory")
 	out := flags.String("out", "", "output directory")
+	mode := flags.String("mode", "", "external stage mode")
+	scenarioSet := flags.String("scenario-set", "", "external recording scenario set")
+	pass := flags.String("pass", "", "external recording pass")
 	results := make(map[string]string)
 	flags.Func("result", "job name and result", func(arg string) error {
 		name, value, ok := strings.Cut(arg, "=")
@@ -100,7 +103,7 @@ func (c command) run(ctx context.Context, args []string) error {
 		return errors.New("could not open artifact directory")
 	}
 	defer root.Close()
-	files := inputs{root: root}
+	files := inputs{root: root, externalRun: externalRun{mode: *mode, scenarioSet: *scenarioSet, pass: *pass}}
 	workID, events := files.stageEvents(*stage)
 	log, err := auditlog.New(*stage, runID, attempt, workID, now)
 	if err != nil {

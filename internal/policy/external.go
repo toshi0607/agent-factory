@@ -29,8 +29,9 @@ func (limit *DenialLimit) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type ExternalBudgets struct {
-	MonthlyCalls CallLimits `yaml:"monthly_calls"`
-	JobCalls     CallLimits `yaml:"job_calls"`
+	MonthlyCalls   CallLimits `yaml:"monthly_calls"`
+	JobCalls       CallLimits `yaml:"job_calls"`
+	RecordJobCalls CallLimits `yaml:"record_job_calls"`
 }
 
 type CallLimits map[string]int
@@ -131,6 +132,11 @@ func (p *External) Validate() error {
 	for category := range p.Budgets.JobCalls {
 		if !categories[category] {
 			return fmt.Errorf("external job_calls budget %q must be used by a method", category)
+		}
+	}
+	for category, count := range p.Budgets.RecordJobCalls {
+		if count <= 0 || count > p.Budgets.MonthlyCalls[category] {
+			return fmt.Errorf("external budget %q must have positive record_job_calls <= monthly_calls", category)
 		}
 	}
 	return nil

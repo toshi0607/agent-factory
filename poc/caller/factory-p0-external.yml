@@ -2,6 +2,22 @@ name: Check Agent Factory P0 external calls
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: External-call mode
+        type: choice
+        options: [acceptance, record]
+        default: acceptance
+      scenario_set:
+        description: Scenario set for recording
+        type: choice
+        options: [training, holdout]
+        default: training
+      pass:
+        description: Recording pass
+        type: choice
+        options: ['1', '2']
+        default: '1'
 
 permissions: {}
 
@@ -22,3 +38,7 @@ jobs:
       record_project: ${{ vars.FACTORY_RECORD_PROJECT }}
       record_project_number: ${{ vars.FACTORY_RECORD_PROJECT_NUMBER }}
       test_member: ${{ vars.FACTORY_RECORD_TEST_MEMBER }}
+      mode: ${{ inputs.mode }}
+      scenario_set: ${{ inputs.scenario_set }}
+      pass: ${{ inputs.pass }}
+      corpus_name: google-cloud-emulator

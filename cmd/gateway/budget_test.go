@@ -120,9 +120,40 @@ func TestReserveCommand(t *testing.T) {
 			}
 			if tc.state.month != "2026-11" || tc.state.workID != "work-1" ||
 				!maps.Equal(tc.state.counts, map[string]int{"sm-read": 60, "sm-write": 20, "tasks-write": 10}) ||
-				!maps.Equal(tc.state.monthly, map[string]int{"sm-read": 3000, "sm-write": 1000, "tasks-write": 500}) ||
+				!maps.Equal(tc.state.monthly, map[string]int{"sm-read": 6000, "sm-write": 3000, "tasks-write": 500}) ||
 				tc.state.meta != (factorystate.ReservationMeta{RunID: "42", RunAttempt: "2"}) {
 				t.Fatalf("reservation passed to ledger = %+v", tc.state)
+			}
+		})
+	}
+}
+
+func TestReserveRecordBudget(t *testing.T) {
+	for _, tc := range []struct {
+		selection string
+		code      int
+	}{
+		{"record_job_calls", 0},
+		{"monthly_calls", 2},
+	} {
+		t.Run(tc.selection, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "reservation.json")
+			state := new(fakeBudgetState)
+			c := testCommands(state, io.Discard)
+			code, err := c.reserve(t.Context(), []string{"-policy", "../../policy/google-cloud-emulator.yaml", "-work-id", "work-1", "-out", out, "-job-budget", tc.selection})
+			if code != tc.code || (err == nil) != (code == 0) {
+				t.Fatalf("reserve = %d, %v", code, err)
+			}
+			if code != 0 {
+				if len(state.calls) != 0 {
+					t.Fatalf("invalid reservation reached state: %v", state.calls)
+				}
+				return
+			}
+			reservation, err := readReservation(out)
+			want := map[string]int{"sm-read": 500, "sm-write": 500}
+			if err != nil || !maps.Equal(reservation.Reserved, want) || !maps.Equal(state.counts, want) {
+				t.Fatalf("reservation = %+v, state counts %v, err %v", reservation, state.counts, err)
 			}
 		})
 	}

@@ -220,24 +220,57 @@ if workflow_file == external_file:
     reserve = [index for index, step in enumerate(steps) if step.get("id") == "reserve"]
     if len(reserve) != 1 or "if" in steps[reserve[0]]:
         fail(workflow_file, f"define exactly one unconditional step with id reserve in job {name}")
-    guarded = ("steps.reserve.outputs.reserved == 'true'", "always() && steps.reserve.outputs.reserved == 'true'")
-    required = ("Settle the reservation", "Reconcile with Cloud Audit Logs", "Check the gateway exit status")
-    if tuple(step.get("name") for step in steps if step.get("name") in required) != required:
-        fail(workflow_file, "define the settle, reconcile, and gateway exit steps in that order")
+    reserved = "steps.reserve.outputs.reserved == 'true'"
+    always = "always() && " + reserved
+    acceptance = "inputs.mode == 'acceptance'"
+    record = "inputs.mode == 'record'"
+    before = {
+        "Check out training scenarios": record + " && inputs.scenario_set == 'training'",
+        "Download holdout scenarios": record + " && inputs.scenario_set == 'holdout'",
+        "Check record scenarios": record,
+    }
+    after = {
+        "Pull the container image": reserved,
+        "Start the gateway": reserved,
+        "Run the acceptance client": reserved + " && " + acceptance,
+        "Run the recorder": reserved + " && " + record,
+        "Stop and remove the containers": always,
+        "Settle the reservation": always,
+        "Reconcile with Cloud Audit Logs": always,
+        "Check the gateway exit status": always,
+        "Publish corpus recordings": always + " && " + record,
+        "Summarize the external calls": always,
+    }
+    if [step.get("name") for step in steps[:reserve[0]] if step.get("name") in before] != list(before):
+        fail(workflow_file, "prepare and check scenarios before reserving calls")
+    final_steps = steps[reserve[0] + 1:]
+    if [step.get("name") for step in final_steps[:-1]] != list(after) or len(final_steps) != len(after) + 1:
+        fail(workflow_file, "run the external client, settlement, reconciliation, and publication steps in order")
     for index, step in enumerate(steps, 1):
+        step_name = step.get("name")
+        guard = before.get(step_name) if index <= reserve[0] + 1 else after.get(step_name, always)
+        if step.get("if") != guard:
+            fail(workflow_file, f"use the expected mode and reservation guard for step {index} of job {name}")
         if "continue-on-error" in step:
             fail(workflow_file, f"remove continue-on-error from step {index} of job {name}")
-        if index <= reserve[0] + 1 and "if" in step:
-            fail(workflow_file, f"remove if from step {index} of job {name}")
-        if index > reserve[0] + 1 and step.get("if") not in guarded:
-            fail(workflow_file, f"guard step {index} of job {name} with the reservation output only")
-        if step.get("name") in required and (step.get("if") != guarded[1] or not step.get("run")):
-            fail(workflow_file, f"run step {index} of job {name} with the always() reservation guard")
         if step.get("shell", "bash") != "bash":
             fail(workflow_file, f"use only bash for step {index} of job {name}")
+    checkout = next(step for step in steps if step.get("name") == "Check out training scenarios")
+    if checkout.get("env") != {
+        "GITHUB_TOKEN": "${{ github.token }}", "CALLER_REPOSITORY": "${{ github.repository }}", "CALLER_SHA": "${{ github.sha }}",
+    }:
+        fail(workflow_file, "scope caller checkout credentials to the training checkout")
+    artifact = final_steps[-1]
+    path = artifact.get("with", {}).get("path", "").splitlines()
+    names = ("audit.jsonl", "summary.json", "reservation.json", "client.json", "reconcile.json",
+             "gateway-exit", "gateway.log", "client.log", "training-recordings/**/*.jsonl")
+    if not artifact.get("uses", "").startswith("actions/upload-artifact@") or path != [
+        "${{ runner.temp }}/external/" + file for file in names
+    ]:
+        fail(workflow_file, "upload only the external evidence files and staged training recordings")
     token = re.compile(r"""\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\b)""", re.I)
-    if len(token.findall(source)) != 1 or len(token.findall(yaml.safe_dump(workflow))) != 1:
-        fail(workflow_file, "allow only the notify issue step to access the GitHub token")
+    if len(token.findall(source)) != 2 or len(token.findall(yaml.safe_dump(workflow))) != 2:
+        fail(workflow_file, "allow the GitHub token only in the training checkout and notify steps")
 if workflow_file == verify_file:
     # Look up the literal key because YAML 1.1 resolves unquoted 'on' as a boolean.
     events_node = mapping_value(root, "on")
@@ -547,29 +580,60 @@ if workflow_file == external_file
   if reserve.size != 1 || steps[reserve.first].key?("if")
     abort "#{workflow_file}: define exactly one unconditional step with id reserve in job #{name}"
   end
-  guarded = ["steps.reserve.outputs.reserved == 'true'", "always() && steps.reserve.outputs.reserved == 'true'"]
-  required = ["Settle the reservation", "Reconcile with Cloud Audit Logs", "Check the gateway exit status"]
-  unless steps.map { |step| step["name"] }.select { |step_name| required.include?(step_name) } == required
-    abort "#{workflow_file}: define the settle, reconcile, and gateway exit steps in that order"
+  reserved = "steps.reserve.outputs.reserved == 'true'"
+  always = "always() && " + reserved
+  acceptance = "inputs.mode == 'acceptance'"
+  record = "inputs.mode == 'record'"
+  before = {
+    "Check out training scenarios" => record + " && inputs.scenario_set == 'training'",
+    "Download holdout scenarios" => record + " && inputs.scenario_set == 'holdout'",
+    "Check record scenarios" => record
+  }
+  after = {
+    "Pull the container image" => reserved,
+    "Start the gateway" => reserved,
+    "Run the acceptance client" => reserved + " && " + acceptance,
+    "Run the recorder" => reserved + " && " + record,
+    "Stop and remove the containers" => always,
+    "Settle the reservation" => always,
+    "Reconcile with Cloud Audit Logs" => always,
+    "Check the gateway exit status" => always,
+    "Publish corpus recordings" => always + " && " + record,
+    "Summarize the external calls" => always
+  }
+  unless steps.take(reserve.first).map { |step| step["name"] }.select { |n| before.key?(n) } == before.keys
+    abort "#{workflow_file}: prepare and check scenarios before reserving calls"
+  end
+  final_steps = steps.drop(reserve.first + 1)
+  unless final_steps.size == after.size + 1 && final_steps.take(after.size).map { |step| step["name"] } == after.keys
+    abort "#{workflow_file}: run the external client, settlement, reconciliation, and publication steps in order"
   end
   steps.each.with_index(1) do |step, index|
+    step_name = step["name"]
+    guard = index <= reserve.first + 1 ? before[step_name] : after.fetch(step_name, always)
+    unless step["if"] == guard
+      abort "#{workflow_file}: use the expected mode and reservation guard for step #{index} of job #{name}"
+    end
     abort "#{workflow_file}: remove continue-on-error from step #{index} of job #{name}" if step.key?("continue-on-error")
-    if index <= reserve.first + 1 && step.key?("if")
-      abort "#{workflow_file}: remove if from step #{index} of job #{name}"
-    end
-    if index > reserve.first + 1 && !guarded.include?(step["if"])
-      abort "#{workflow_file}: guard step #{index} of job #{name} with the reservation output only"
-    end
-    if required.include?(step["name"]) && (step["if"] != guarded[1] || step["run"].nil? || step["run"] == "")
-      abort "#{workflow_file}: run step #{index} of job #{name} with the always() reservation guard"
-    end
     unless step.fetch("shell", "bash") == "bash"
       abort "#{workflow_file}: use only bash for step #{index} of job #{name}"
     end
   end
+  checkout = steps.find { |step| step["name"] == "Check out training scenarios" }
+  unless checkout["env"] == {
+    "GITHUB_TOKEN" => "${{ github.token }}", "CALLER_REPOSITORY" => "${{ github.repository }}", "CALLER_SHA" => "${{ github.sha }}"
+  }
+    abort "#{workflow_file}: scope caller checkout credentials to the training checkout"
+  end
+  artifact = final_steps.last
+  names = %w[audit.jsonl summary.json reservation.json client.json reconcile.json gateway-exit gateway.log client.log training-recordings/**/*.jsonl]
+  unless artifact.fetch("uses", "").start_with?("actions/upload-artifact@") &&
+         artifact.dig("with", "path").to_s.lines.map(&:chomp) == names.map { |file| "${{ runner.temp }}/external/#{file}" }
+    abort "#{workflow_file}: upload only the external evidence files and staged training recordings"
+  end
   token = /\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\b)/i
-  unless source.scan(token).size == 1 && workflow.to_yaml.scan(token).size == 1
-    abort "#{workflow_file}: allow only the notify issue step to access the GitHub token"
+  unless source.scan(token).size == 2 && workflow.to_yaml.scan(token).size == 2
+    abort "#{workflow_file}: allow the GitHub token only in the training checkout and notify steps"
   end
 end
 if workflow_file == verify_file
@@ -717,6 +781,28 @@ timeout --signal=TERM --kill-after=10 300 docker run --name p0-ext-client --netw
   | head -c 1048576 > "$RUNNER_TEMP/external/client.json"
 BASH
 )
+external_recorder_run=$(cat <<'BASH'
+set -euo pipefail
+private="$RUNNER_TEMP/recorder-private"
+scenarios="$private/holdout"
+if [[ "$SCENARIO_SET" == training ]]; then
+  scenarios="$RUNNER_TEMP/caller/corpus/scenarios"
+fi
+mkdir -m 0700 "$private/recordings"
+sudo chown 65534:65534 "$private/recordings"
+timeout --signal=TERM --kill-after=10 900 docker run --name p0-ext-client --network p0-ext-net \
+  --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+  --pids-limit 64 --memory 256m --log-driver=none --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+  --mount type=bind,source="$RUNNER_TEMP/bin/recorder",target=/opt/factory/recorder,readonly \
+  --mount type=bind,source="$GITHUB_WORKSPACE/factory/policy/google-cloud-emulator.yaml",target=/etc/factory/policy.yaml,readonly \
+  --mount type=bind,source="$scenarios",target=/scenarios,readonly \
+  --mount type=bind,source="$private/recordings",target=/out \
+  "$CHECK_IMAGE" /opt/factory/recorder -addr gateway:8443 -scenarios /scenarios -out /out \
+  -project "$RECORD_PROJECT" -project-number "$RECORD_PROJECT_NUMBER" -run "$RUN_PREFIX" \
+  -test-member "$TEST_MEMBER" -recorder-account "$RECORDER_ACCOUNT" -pass "$PASS" 2>/dev/null \
+  | head -c 1048576 > "$private/report.json"
+BASH
+)
 external_gateway_create=$(cat <<'BASH'
 docker create --name p0-ext-gateway --network bridge \
   --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
@@ -830,6 +916,7 @@ validate_external_docker() {
 
   # Compare without line continuations: bash 3.2 drops them inside $(cat <<'BASH').
   local pinned_client=${external_client_run//$'\\\n'/}
+  local pinned_recorder=${external_recorder_run//$'\\\n'/}
   local pinned_create=${external_gateway_create//$'\\\n'/}
   while IFS= read -r line; do
     line=${line#"${line%%[![:blank:]]*}"}
@@ -844,9 +931,11 @@ validate_external_docker() {
       action=${BASH_REMATCH[4]}
       case "$subcommand:$action" in
         run:*)
-          ((++external_runs))
-          [[ ${script%$'\n'} == "$pinned_client" ]] ||
-            fail "run the client container only with the pinned docker run command in job $name"
+          case "${script%$'\n'}" in
+            "$pinned_client") ((++external_clients)) ;;
+            "$pinned_recorder") ((++external_recorders)) ;;
+            *) fail "run the client container only with the pinned acceptance or recorder command in job $name" ;;
+          esac
           ;;
         create:*)
           ((++creates))
@@ -906,7 +995,7 @@ validate_workflow() {
   local factory_ref ref_guard checked_ref step_number script run_line directory artifact_path ref_step privileged_forbidden
   local downloads= outputs= commands output match
   local verify_job=0 verify_checkout=0 verify_runs=0
-  local external_runs=0 external_creates=0 external_connects=0
+  local external_clients=0 external_recorders=0 external_creates=0 external_connects=0
   local external_network_creates=0 external_network_inspects=0
   while IFS= read -r -d '' record; do
     case $record in
@@ -1109,7 +1198,8 @@ validate_workflow() {
   done
   validate_artifact_paths "$name" "$downloads" "$outputs"
   if [[ $file == "$external_workflow" && -n $name ]]; then
-    [[ $external_runs == 1 ]] || fail "start exactly one container with docker run (the client) in job $name"
+    [[ $external_clients == 1 && $external_recorders == 1 ]] ||
+      fail "define exactly one isolated acceptance command and one isolated recorder command in job $name"
     [[ $external_creates == 1 ]] || fail "create exactly one container with docker create (the gateway) in job $name"
     [[ $external_connects == 1 ]] || fail "connect exactly one container to the internal network in job $name"
     [[ $external_network_creates == 1 && $external_network_inspects == 1 ]] ||

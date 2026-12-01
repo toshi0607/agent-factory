@@ -55,3 +55,17 @@ The record job writes this object once and keeps a copy with its receipt as a
 workflow artifact. The notification job opens or updates an issue labeled
 `factory:stopped` when the flag names the current run and matches its attempt
 if recorded. For any other existing flag, it opens an issue only if none is open.
+
+## Corpus objects
+
+- `corpus/<name>/holdout/scenarios/INDEX.json` contains
+  `{"files":[{"path":"<service>/<slug>.yaml","sha256":"<hex>"}]}`. The recorder
+  workflow reads the index and gets each named object under the same prefix.
+- `corpus/<name>/<scenario_set>/recordings/pass-<pass>/<run_id>-<run_attempt>/<service>/<slug>.jsonl`
+  contains one redacted scenario recording. The workflow creates each object
+  with `ifGenerationMatch=0`.
+- `MANIFEST.json` in the same run-attempt directory is created last. The
+  `objects` array contains each recording's full object name and SHA-256.
+  The `report` field contains the recorder's result, including whether the
+  run is incomplete. A missing manifest means the upload is incomplete.
+  Re-running the workflow uses the new attempt's directory.

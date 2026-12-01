@@ -103,9 +103,11 @@ external:
     test_members: ["serviceAccount:{test_member}"]
     iam_roles: ["roles/secretmanager.secretAccessor"]
   # The owner approved a USD 5 monthly recording budget, and these counts are expected to stay within the free tier.
+  # Record jobs create and delete resources within seconds.
   budgets:
-    monthly_calls: {sm-write: 1000, sm-read: 3000, tasks-write: 500}
+    monthly_calls: {sm-write: 3000, sm-read: 6000, tasks-write: 500}
     job_calls: {sm-write: 20, sm-read: 60, tasks-write: 10}
+    record_job_calls: {sm-write: 500, sm-read: 500}
   services:
     google.cloud.secretmanager.v1.SecretManagerService:
       upstream: secretmanager.googleapis.com:443

@@ -27,6 +27,15 @@ on:
       test_member:
         type: string
         required: true
+      mode:
+        type: string
+        default: acceptance
+      scenario_set:
+        type: string
+      pass:
+        type: string
+      corpus_name:
+        type: string
 
 permissions: {}
 
@@ -40,7 +49,7 @@ jobs:
   # gateway. Only the gateway container receives credentials.
   external:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.mode == 'record' && 40 || 20 }}
     concurrency:
       group: factory-external
       cancel-in-progress: false
@@ -61,6 +70,10 @@ jobs:
           RECORD_PROJECT: ${{ inputs.record_project }}
           RECORD_PROJECT_NUMBER: ${{ inputs.record_project_number }}
           TEST_MEMBER: ${{ inputs.test_member }}
+          MODE: ${{ inputs.mode }}
+          SCENARIO_SET: ${{ inputs.scenario_set }}
+          PASS: ${{ inputs.pass }}
+          CORPUS_NAME: ${{ inputs.corpus_name }}
         run: |
           if [[ ! "$FACTORY_REF" =~ ^[0-9a-f]{40}$ ]]; then
             printf 'factory_ref must be a full lowercase commit SHA\n' >&2
@@ -82,6 +95,20 @@ jobs:
           [[ "$RECORD_PROJECT_NUMBER" =~ ^[1-9][0-9]{5,19}$ ]] || invalid record_project_number
           [[ ${#TEST_MEMBER} -le 254 && "$TEST_MEMBER" =~ ^[A-Za-z0-9._%+-]{1,64}@($label\.)+$label$ ]] ||
             invalid test_member
+          [[ "$MODE" =~ ^(acceptance|record)$ ]] || invalid mode
+          if [[ "$MODE" == record || -n "$SCENARIO_SET" ]]; then
+            [[ "$SCENARIO_SET" =~ ^(training|holdout)$ ]] || invalid scenario_set
+          fi
+          if [[ "$MODE" == record || -n "$PASS" ]]; then
+            [[ "$PASS" =~ ^[12]$ ]] || invalid pass
+          fi
+          if [[ "$MODE" == record || -n "$CORPUS_NAME" ]]; then
+            [[ "$CORPUS_NAME" =~ ^[a-z0-9-]{1,40}$ ]] || invalid corpus_name
+          fi
+          if [[ "$MODE" == record ]]; then
+            printf '::add-mask::%s\n' "$GCP_WIF_PROVIDER" "$GCP_EXT_STATE_SERVICE_ACCOUNT" \
+              "$GCP_EXT_RECORD_SERVICE_ACCOUNT" "$STATE_BUCKET" "$RECORD_PROJECT" "$RECORD_PROJECT_NUMBER" "$TEST_MEMBER"
+          fi
           run_prefix="r$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n' | cut -c1-11)"
           [[ "$run_prefix" =~ ^r[0-9a-f]{11}$ ]] || invalid RUN_PREFIX
           printf 'RUN_PREFIX=%s\n' "$run_prefix" >> "$GITHUB_ENV"
@@ -100,19 +127,86 @@ jobs:
         working-directory: factory
         env:
           CGO_ENABLED: '0'
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bin"
           go build -o "$RUNNER_TEMP/bin/gateway" ./cmd/gateway
           go build -o "$RUNNER_TEMP/bin/extclient" ./cmd/extclient
           go build -o "$RUNNER_TEMP/bin/session" ./cmd/session
+          if [[ "$MODE" == record ]]; then
+            go build -o "$RUNNER_TEMP/bin/recorder" ./cmd/recorder
+            go build -o "$RUNNER_TEMP/bin/corpus" ./cmd/corpus
+            mkdir -m 0700 "$RUNNER_TEMP/recorder-private"
+          fi
           work_id="$("$RUNNER_TEMP/bin/gateway" work-id)"
           factory_commit="$(git rev-parse HEAD)"
           printf 'WORK_ID=%s\nFACTORY_COMMIT=%s\n' "$work_id" "$factory_commit" >> "$GITHUB_ENV"
+      - name: Check out training scenarios
+        if: inputs.mode == 'record' && inputs.scenario_set == 'training'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CALLER_REPOSITORY: ${{ github.repository }}
+          CALLER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/$CALLER_REPOSITORY"
+          dir="$RUNNER_TEMP/caller"
+          credential="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
+          printf '::add-mask::%s\n' "$credential"
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0="http.$url.extraheader"
+          export GIT_CONFIG_KEY_1=credential.helper GIT_CONFIG_VALUE_1=''
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $credential"
+          printf '::add-mask::%s\n' "$GIT_CONFIG_VALUE_0"
+          if ! {
+            git init -q "$dir" &&
+            git -C "$dir" remote add origin "$url" &&
+            git -C "$dir" sparse-checkout set --no-cone /corpus/scenarios/ &&
+            git -C "$dir" fetch --no-tags --depth=1 --filter=blob:none origin "$CALLER_SHA" &&
+            git -C "$dir" checkout --quiet --detach FETCH_HEAD
+          } >/dev/null 2>&1; then
+            printf 'Could not check out training scenarios\n' >&2
+            exit 1
+          fi
+          [[ ! -L "$dir/corpus" && ! -L "$dir/corpus/scenarios" && -d "$dir/corpus/scenarios" ]]
+      - name: Download holdout scenarios
+        if: inputs.mode == 'record' && inputs.scenario_set == 'holdout'
+        env:
+          CORPUS_NAME: ${{ inputs.corpus_name }}
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+        run: |
+          exec "$RUNNER_TEMP/bin/corpus" fetch-holdout -corpus-name "$CORPUS_NAME" \
+            -dir "$RUNNER_TEMP/recorder-private/holdout"
+      - name: Check record scenarios
+        if: inputs.mode == 'record'
+        working-directory: factory
+        env:
+          SCENARIO_SET: ${{ inputs.scenario_set }}
+        run: |
+          set -euo pipefail
+          if [[ "$SCENARIO_SET" == training ]]; then
+            dir="$RUNNER_TEMP/caller/corpus/scenarios"
+          else
+            dir="$RUNNER_TEMP/recorder-private/holdout"
+          fi
+          status=0
+          "$RUNNER_TEMP/bin/corpus" check -scenarios "$dir" -policy policy/google-cloud-emulator.yaml -min-per-rpc 0 \
+            > "$RUNNER_TEMP/recorder-private/check.json" 2>/dev/null || status=$?
+          # Never emit scenario data, even when a request or YAML file is invalid.
+          count="$(jq -er '.violations | arrays | length' "$RUNNER_TEMP/recorder-private/check.json" 2>/dev/null)" || {
+            printf 'Could not check record scenarios\n' >&2
+            exit 1
+          }
+          printf 'Scenario violations: %s\n' "$count"
+          [[ "$status" == 0 && "$count" == 0 ]]
       - name: Reserve the job's external calls
         id: reserve
         working-directory: factory
         env:
+          MODE: ${{ inputs.mode }}
           FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
           FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
@@ -120,9 +214,13 @@ jobs:
           set -euo pipefail
           mkdir -m 0700 "$RUNNER_TEMP/gateway" "$RUNNER_TEMP/external"
           reservation="$RUNNER_TEMP/gateway/reservation.json"
+          args=()
+          if [[ "$MODE" == record ]]; then
+            args=(-job-budget record_job_calls)
+          fi
           status=0
           "$RUNNER_TEMP/bin/gateway" reserve -policy policy/google-cloud-emulator.yaml \
-            -work-id "$WORK_ID" -out "$reservation" || status=$?
+            -work-id "$WORK_ID" -out "$reservation" "${args[@]}" || status=$?
           case "$status" in
             0) ;;
             5)
@@ -197,7 +295,7 @@ jobs:
           exit 1
       - name: Run the acceptance client
         id: client
-        if: steps.reserve.outputs.reserved == 'true'
+        if: steps.reserve.outputs.reserved == 'true' && inputs.mode == 'acceptance'
         env:
           RECORD_PROJECT: ${{ inputs.record_project }}
           TEST_MEMBER: ${{ inputs.test_member }}
@@ -211,10 +309,45 @@ jobs:
             -project "$RECORD_PROJECT" -run "$RUN_PREFIX" -test-member "$TEST_MEMBER" \
             -reserved-read "$RESERVED_READ" -reserved-write "$RESERVED_WRITE" \
             | head -c 1048576 > "$RUNNER_TEMP/external/client.json"
-      - name: Stop and remove the containers
-        if: always() && steps.reserve.outputs.reserved == 'true'
+      - name: Run the recorder
+        id: recorder
+        if: steps.reserve.outputs.reserved == 'true' && inputs.mode == 'record'
+        env:
+          RECORD_PROJECT: ${{ inputs.record_project }}
+          RECORD_PROJECT_NUMBER: ${{ inputs.record_project_number }}
+          TEST_MEMBER: ${{ inputs.test_member }}
+          RECORDER_ACCOUNT: ${{ inputs.gcp_ext_record_service_account }}
+          SCENARIO_SET: ${{ inputs.scenario_set }}
+          PASS: ${{ inputs.pass }}
         run: |
           set -euo pipefail
+          private="$RUNNER_TEMP/recorder-private"
+          scenarios="$private/holdout"
+          if [[ "$SCENARIO_SET" == training ]]; then
+            scenarios="$RUNNER_TEMP/caller/corpus/scenarios"
+          fi
+          mkdir -m 0700 "$private/recordings"
+          sudo chown 65534:65534 "$private/recordings"
+          timeout --signal=TERM --kill-after=10 900 docker run --name p0-ext-client --network p0-ext-net \
+            --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --pids-limit 64 --memory 256m --log-driver=none --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            --mount type=bind,source="$RUNNER_TEMP/bin/recorder",target=/opt/factory/recorder,readonly \
+            --mount type=bind,source="$GITHUB_WORKSPACE/factory/policy/google-cloud-emulator.yaml",target=/etc/factory/policy.yaml,readonly \
+            --mount type=bind,source="$scenarios",target=/scenarios,readonly \
+            --mount type=bind,source="$private/recordings",target=/out \
+            "$CHECK_IMAGE" /opt/factory/recorder -addr gateway:8443 -scenarios /scenarios -out /out \
+            -project "$RECORD_PROJECT" -project-number "$RECORD_PROJECT_NUMBER" -run "$RUN_PREFIX" \
+            -test-member "$TEST_MEMBER" -recorder-account "$RECORDER_ACCOUNT" -pass "$PASS" 2>/dev/null \
+            | head -c 1048576 > "$private/report.json"
+      - name: Stop and remove the containers
+        if: always() && steps.reserve.outputs.reserved == 'true'
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" == record ]]; then
+            docker rm --force p0-ext-client >/dev/null 2>&1 || true
+          fi
           killed=false
           if ! docker stop --time 15 p0-ext-gateway >/dev/null 2>&1; then
             killed=true
@@ -226,7 +359,11 @@ jobs:
             killed=true
           fi
           printf '%s %s\n' "$gateway_exit" "$killed" > "$RUNNER_TEMP/external/gateway-exit"
-          for name in gateway client; do
+          names=(gateway client)
+          if [[ "$MODE" == record ]]; then
+            names=(gateway)
+          fi
+          for name in "${names[@]}"; do
             { docker logs "p0-ext-$name" 2>&1 || true; } | head -c 1048576 > "$RUNNER_TEMP/external/$name.log" || true
           done
           docker rm --force p0-ext-client p0-ext-gateway >/dev/null 2>&1 || true
@@ -236,7 +373,12 @@ jobs:
             sudo chown -R "$(id -u):$(id -g)" "$out"
             for name in audit.jsonl summary.json; do
               if [[ -f "$out/$name" && ! -L "$out/$name" ]]; then
-                cp -- "$out/$name" "$RUNNER_TEMP/external/$name"
+                if [[ "$MODE" == record && "$name" == audit.jsonl ]]; then
+                  # Reconcile uses the original. Resource names can identify holdout scenarios.
+                  jq -Rc 'fromjson? | del(.resources)' "$out/$name" > "$RUNNER_TEMP/external/$name" 2>/dev/null
+                else
+                  cp -- "$out/$name" "$RUNNER_TEMP/external/$name"
+                fi
               fi
             done
           fi
@@ -253,6 +395,7 @@ jobs:
       - name: Reconcile with Cloud Audit Logs
         if: always() && steps.reserve.outputs.reserved == 'true'
         env:
+          MODE: ${{ inputs.mode }}
           FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
           FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
@@ -261,15 +404,30 @@ jobs:
           RECORD_PROJECT_NUMBER: ${{ inputs.record_project_number }}
         run: |
           set -euo pipefail
+          audit="$RUNNER_TEMP/external/audit.jsonl"
+          result="$RUNNER_TEMP/external/reconcile.json"
+          if [[ "$MODE" == record ]]; then
+            audit="$RUNNER_TEMP/gateway-out/audit.jsonl"
+            result="$RUNNER_TEMP/recorder-private/reconcile.json"
+          fi
           status=0
-          "$RUNNER_TEMP/bin/gateway" reconcile -audit "$RUNNER_TEMP/external/audit.jsonl" \
+          "$RUNNER_TEMP/bin/gateway" reconcile -audit "$audit" \
             -summary "$RUNNER_TEMP/external/summary.json" \
             -project "$RECORD_PROJECT" -project-number "$RECORD_PROJECT_NUMBER" -run "$RUN_PREFIX" \
-            -out "$RUNNER_TEMP/external/reconcile.json" || status=$?
+            -out "$result" || status=$?
           if [[ $status == 1 ]]; then
             (
               exec "$RUNNER_TEMP/bin/session" state stop -reason "external reconcile mismatch" -stage external -work-id "$WORK_ID"
             )
+          fi
+          if [[ "$MODE" == record && -f "$result" ]]; then
+            jq '
+              .missing_in_cloud_logs |= ((. // []) | map(del(.resource))) |
+              .unexpected_in_cloud_logs |= ((. // []) | map(del(.resource))) |
+              .leftover_resources |= ((. // []) | map(null)) |
+              .unreconciled_forwarded |= ((. // []) | map(del(.resource))) |
+              .unfinished_intents |= ((. // []) | map(del(.resource)))
+            ' "$result" > "$RUNNER_TEMP/external/reconcile.json" 2>/dev/null
           fi
           exit "$status"
       - name: Check the gateway exit status
@@ -281,8 +439,59 @@ jobs:
             printf 'The gateway did not exit cleanly\n' >&2
             exit 1
           fi
+      - name: Publish corpus recordings
+        if: always() && steps.reserve.outputs.reserved == 'true' && inputs.mode == 'record'
+        env:
+          CORPUS_NAME: ${{ inputs.corpus_name }}
+          SCENARIO_SET: ${{ inputs.scenario_set }}
+          PASS: ${{ inputs.pass }}
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+        run: |
+          set -euo pipefail
+          private="$RUNNER_TEMP/recorder-private"
+          dir="$RUNNER_TEMP/external"
+          printf '0\n' > "$dir/uploaded.json"
+          if ! jq -es '
+            def count: type == "number" and . >= 0 and floor == .;
+            select(length == 1) | .[0] |
+            select((.scenarios | count) and (.recorded | count) and (.residual | count) and
+                   (.swept | count) and (.incomplete | type == "boolean") and (.refused | type == "array")) |
+            {scenarios, recorded, residual, swept, incomplete, refused: (.refused | length)}
+          ' "$private/report.json" > "$private/counts.json" 2>/dev/null; then
+            printf '%s\n' '{"recorded":0,"refused":0,"residual":0,"swept":0,"incomplete":true}' > "$dir/client.json"
+            printf 'Recorder report unavailable\n' >&2
+            exit 1
+          fi
+          if [[ "$SCENARIO_SET" == holdout ]]; then
+            cp -- "$private/counts.json" "$dir/client.json"
+          else
+            cp -- "$private/report.json" "$dir/client.json"
+          fi
+          if ! jq -e '.residual == 0' "$private/counts.json" >/dev/null ||
+             ! jq -e '.outcome == "match" or .outcome == "incomplete"' "$private/reconcile.json" >/dev/null 2>&1; then
+            exit 0
+          fi
+          recordings="$private/recordings"
+          [[ -d "$recordings" && ! -L "$recordings" ]]
+          sudo chown -R -P "$(id -u):$(id -g)" "$recordings"
+          if [[ "$SCENARIO_SET" == training ]]; then
+            # Stage regular files only, without following links out of the client output.
+            find -P "$recordings" -type f -name '*.jsonl' -print0 | while IFS= read -r -d '' file; do
+              relative="${file#"$recordings/"}"
+              [[ "$relative" =~ ^[a-z0-9-]{1,64}/[a-z0-9-]{3,60}\.jsonl$ ]] || exit 1
+              target="$dir/training-recordings/$relative"
+              mkdir -p "${target%/*}"
+              cp -- "$file" "$target"
+            done
+          fi
+          "$RUNNER_TEMP/bin/corpus" publish-recordings -corpus-name "$CORPUS_NAME" -scenario-set "$SCENARIO_SET" \
+            -pass "$PASS" -dir "$recordings" -report "$private/report.json" > "$dir/uploaded.json"
       - name: Summarize the external calls
         if: always() && steps.reserve.outputs.reserved == 'true'
+        env:
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/external"
@@ -294,6 +503,18 @@ jobs:
               printf -- '- %s: %s\n' "$1" "$value"
             fi
           }
+          if [[ "$MODE" == record ]]; then
+            {
+              printf '### P0 external recordings\n\n'
+              count 'recorded' client.json '.recorded'
+              count 'refused' client.json '.refused | if type == "array" then length else . end'
+              count 'residual' client.json '.residual'
+              count 'swept' client.json '.swept'
+              count 'incomplete' client.json 'if .incomplete == false then 0 else 1 end'
+              count 'uploaded objects' uploaded.json '.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           {
             printf '### P0 external calls\n\n'
             if [[ -f "$dir/client.json" && ! -L "$dir/client.json" ]] &&
@@ -331,6 +552,7 @@ jobs:
             ${{ runner.temp }}/external/gateway-exit
             ${{ runner.temp }}/external/gateway.log
             ${{ runner.temp }}/external/client.log
+            ${{ runner.temp }}/external/training-recordings/**/*.jsonl
           if-no-files-found: warn
 
   notify:
@@ -437,10 +659,13 @@ jobs:
           FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
           FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+          MODE: ${{ inputs.mode }}
+          SCENARIO_SET: ${{ inputs.scenario_set }}
+          PASS: ${{ inputs.pass }}
           RESULT_EXTERNAL: ${{ needs.external.result }}
         run: |
           exec "$RUNNER_TEMP/bin/audit" record -stage external -in "$RUNNER_TEMP/audit-input" -out "$RUNNER_TEMP/audit" \
-            -result "external=$RESULT_EXTERNAL"
+            -result "external=$RESULT_EXTERNAL" -mode "$MODE" -scenario-set "$SCENARIO_SET" -pass "$PASS"
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:

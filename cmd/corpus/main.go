@@ -23,7 +23,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: corpus <check|split|double> [flags]")
+		fmt.Fprintln(stderr, "usage: corpus <check|split|double|fetch-holdout|publish-recordings> [flags]")
 		return 1
 	}
 	flags := flag.NewFlagSet("corpus "+args[0], flag.ContinueOnError)
@@ -65,6 +65,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		result, err = double(*a, *b, *file)
+	case "fetch-holdout", "publish-recordings":
+		if err := stateCommand(args[0], flags, args[1:], stdout); err != nil {
+			fmt.Fprintf(stderr, "corpus %s: %v\n", args[0], err)
+			return 1
+		}
+		return 0
 	default:
 		fmt.Fprintf(stderr, "corpus: unknown command %q\n", args[0])
 		return 1

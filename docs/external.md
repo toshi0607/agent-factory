@@ -1,10 +1,15 @@
 # External-call stage
 
-`.github/workflows/p0-external.yml` runs the acceptance check for calls to the
-recording project. The caller template is `poc/caller/factory-p0-external.yml`.
+`.github/workflows/p0-external.yml` runs the acceptance check or records corpus
+scenarios against the recording project. The caller template is `poc/caller/factory-p0-external.yml`.
 It reads the repository variables `FACTORY_GCP_WIF_PROVIDER`,
 `FACTORY_GCP_EXT_STATE_SERVICE_ACCOUNT`, `FACTORY_GCP_EXT_RECORD_SERVICE_ACCOUNT`,
-`FACTORY_STATE_BUCKET`, `FACTORY_RECORD_PROJECT`, and `FACTORY_RECORD_TEST_MEMBER`.
+`FACTORY_STATE_BUCKET`, `FACTORY_RECORD_PROJECT`, `FACTORY_RECORD_PROJECT_NUMBER`,
+and `FACTORY_RECORD_TEST_MEMBER`.
+
+## Acceptance mode
+
+`mode: acceptance` is the default.
 
 1. `gateway reserve` records the job's call counts from the policy's
    `job_calls` in the monthly ledger. If the monthly budget is exhausted
@@ -51,3 +56,59 @@ enabled. The account also needs permission to list secrets.
 The `factory-external` concurrency group permits one running job per caller
 repository. Concurrent runs from other repositories using the same account can
 produce unexpected entries.
+
+## Record mode
+
+Set `mode: record`, `scenario_set: training|holdout`, `pass: 1|2`, and
+`corpus_name` (1–40 lowercase letters, digits, or hyphens). Training scenarios
+come from a sparse checkout of `corpus/scenarios` at the caller's run SHA. The
+runner supplies the Git credential only for the checkout commands. For holdout,
+the runner uses the ext-state account to read `INDEX.json` and the files it
+names under `corpus/<corpus_name>/holdout/scenarios/`. It checks each SHA-256
+and accepts at most 1,000 files of up to 64 KiB each. The runner validates either
+set with `corpus check -min-per-rpc 0` before starting the gateway. It reports the
+violation count.
+
+`gateway reserve -job-budget record_job_calls` reserves 500 reads and 500
+writes against the monthly limits of 6,000 reads and 3,000 writes. The recorder
+runs for at most 15 minutes on the same internal network as the acceptance
+client. It reads the scenarios and policy from read-only mounts and writes
+redacted JSON Lines to its output directory. It uses the recorder account name
+to redact identifiers. Each scenario ends with its cleanup and a sweep through
+the gateway for secrets with the run prefix. Budget exhaustion or a sweep that
+cannot verify an empty prefix ends the run as incomplete.
+
+Reconciliation uses the original gateway audit. Record-mode artifacts omit
+resource names from the gateway audit and reconciliation result. The holdout
+recorder report contains counts only in the artifact, and the job summary
+contains counts for both scenario sets. Holdout scenarios and recordings stay
+out of workflow artifacts. Training recordings are staged for the artifact
+after reconciliation and the residual check.
+
+A reconcile mismatch or a nonzero residual count blocks publication. When
+the runner has both a valid recorder report and a `match` or `incomplete`
+reconcile result, it creates the recording objects and writes the manifest last.
+The manifest's recorder report identifies incomplete runs even when every
+produced recording was uploaded successfully. See [Factory state](state.md)
+for the object layout.
+
+Google documents that Secret Manager's `TestIamPermissions` produces no
+Cloud Audit Logs entry. The gateway compares every forwarded call with the
+cloud logs. If the entry is absent, a run that forwards this method reconciles
+as incomplete when no mismatch is detected.
+[Secret Manager audit logging](https://docs.cloud.google.com/secret-manager/docs/audit-logging#methods_that_dont_produce_audit_logs)
+
+### State bucket IAM for recording
+
+Add these prefix-conditioned permissions to the ext-state service account
+on the state bucket. Use `resource.name.startsWith(...)` with the object
+name prefix in the table. The get grant covers both `INDEX.json` and its
+referenced scenario files.
+
+| Permission | IAM resource name prefix |
+| --- | --- |
+| `storage.objects.create` | `projects/_/buckets/<bucket>/objects/corpus/` |
+| `storage.objects.get` | `projects/_/buckets/<bucket>/objects/corpus/<corpus_name>/holdout/scenarios/` |
+
+The existing ledger, stop flag, and audit permissions still apply. Corpus
+access uses no `storage.objects.list`, delete, or overwrite permission.

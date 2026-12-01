@@ -425,18 +425,55 @@ func TestReconcileMalformedResponses(t *testing.T) {
 	})
 }
 
+func TestReconcileRecordingMethods(t *testing.T) {
+	const number = "876543210"
+	secret := secretName("a")
+	version := secret + "/versions/1"
+	methods := []struct{ method, resource string }{
+		{"UpdateSecret", secret}, {"ListSecretVersions", secret}, {"GetSecretVersion", version},
+		{"DisableSecretVersion", version}, {"EnableSecretVersion", version}, {"DestroySecretVersion", version},
+		{"GetIamPolicy", secret}, {"TestIamPermissions", secret},
+	}
+	var lines strings.Builder
+	var entries []map[string]any
+	for i, row := range methods {
+		fmt.Fprintf(&lines, `{"seq":%d,"time":%q,"decision":"forwarded","service":%q,"method":%q,"resources":[%q],"upstream_code":"OK"}`+"\n",
+			i+1, recStart.Format(time.RFC3339), secretManagerService, row.method, row.resource)
+		resource := strings.Replace(row.resource, "projects/"+recProject, "projects/"+number, 1)
+		entries = append(entries, entry(fmt.Sprint(i+1), row.method, resource, 0))
+	}
+	audit := reconcileFixture(t, "audit.jsonl", lines.String())
+	for _, tc := range []struct {
+		name    string
+		n, code int
+		outcome string
+	}{
+		{"observed logs", len(entries), 0, "match"},
+		{"missing TestIamPermissions log", len(entries) - 1, 4, "incomplete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any { return [][]map[string]any{entries[:tc.n]} }}
+			run := runReconcile(t, google, "-audit", audit, "-project-number", number)
+			if run.code != tc.code || run.err != nil || run.result.Outcome != tc.outcome ||
+				run.result.Expected != len(entries) || run.result.Actual != tc.n || len(run.result.UnreconciledForwarded) != 0 {
+				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+			}
+		})
+	}
+}
+
 func TestReconcileUnmappedForwardedCalls(t *testing.T) {
 	const tasksService = "google.cloud.tasks.v2.CloudTasks"
 	audit := reconcileFixture(t, "audit.jsonl", fmt.Sprintf(
 		`{"seq":1,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"CreateQueue","resources":["location","queue"],"upstream_code":"OK"}
-{"seq":2,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"DisableSecretVersion","resources":["version"],"upstream_code":"OK"}
+{"seq":2,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"RotateSecret","resources":["version"],"upstream_code":"OK"}
 {"seq":3,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"CreateQueue","resources":["location","queue"],"upstream_code":"ALREADY_EXISTS"}
 {"seq":4,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"GetSecret","upstream_code":"OK"}
 {"seq":5,"time":"2026-11-29T03:00:00Z","decision":"refused","service":%q,"method":"DeleteQueue"}
 `, tasksService, secretManagerService, tasksService, tasksService, tasksService))
 	run := runReconcile(t, &fakeGoogle{t: t}, "-audit", audit)
 	want := []unmappedCount{
-		{unmappedCall{secretManagerService, "DisableSecretVersion", "version"}, 1},
+		{unmappedCall{secretManagerService, "RotateSecret", "version"}, 1},
 		{unmappedCall{tasksService, "CreateQueue", "location"}, 2},
 		{unmappedCall{tasksService, "GetSecret", ""}, 1},
 	}

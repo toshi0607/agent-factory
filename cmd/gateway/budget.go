@@ -54,8 +54,12 @@ func (c commands) reserve(ctx context.Context, args []string) (int, error) {
 	policyPath := flags.String("policy", "", "policy file")
 	workID := flags.String("work-id", "", "work ID to reserve for")
 	out := flags.String("out", "", "new reservation JSON file")
+	jobBudget := flags.String("job-budget", "job_calls", "per-job budget to reserve")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return 2, errors.New("invalid reserve flags")
+	}
+	if *jobBudget != "job_calls" && *jobBudget != "record_job_calls" {
+		return 2, errors.New("invalid -job-budget")
 	}
 	if !factorystate.ValidWorkID(*workID) {
 		return 2, errors.New("a valid -work-id is required")
@@ -84,6 +88,12 @@ func (c commands) reserve(ctx context.Context, args []string) (int, error) {
 	if p.External != nil && p.External.Budgets.JobCalls != nil {
 		res.Reserved = p.External.Budgets.JobCalls
 		monthly = p.External.Budgets.MonthlyCalls
+	}
+	if *jobBudget == "record_job_calls" {
+		if p.External == nil || len(p.External.Budgets.RecordJobCalls) == 0 {
+			return 2, errors.New("the policy has no record_job_calls budget")
+		}
+		res.Reserved = p.External.Budgets.RecordJobCalls
 	}
 	if _, err := os.Lstat(*out); !errors.Is(err, os.ErrNotExist) {
 		return 2, errors.New("-out must be a new file")
