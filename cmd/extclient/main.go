@@ -153,7 +153,7 @@ func exercise(ctx context.Context, conn grpc.ClientConnInterface, opts options, 
 	missing := &smpb.GetSecretRequest{Name: project + "/secrets/" + opts.run + "-missing"}
 	replication := &smpb.Replication{Replication: &smpb.Replication_Automatic_{Automatic: &smpb.Replication_Automatic{}}}
 	create := &smpb.CreateSecretRequest{Parent: project, SecretId: "zz-" + opts.run, Secret: &smpb.Secret{Replication: replication}}
-	_, err := call(ctx, sm.UpdateSecret, &smpb.UpdateSecretRequest{Secret: &smpb.Secret{Name: secret}})
+	_, err := call(ctx, sm.RotateSecret, &smpb.RotateSecretRequest{Parent: secret})
 	r.add(check("method-denied", codes.PermissionDenied, "gateway refused: method", err))
 	_, err = call(ctx, sm.CreateSecret, create)
 	r.add(check("no-prefix", codes.PermissionDenied, "gateway refused: resource:", err))

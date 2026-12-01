@@ -39,7 +39,7 @@ type fakeGateway struct {
 	mu        sync.Mutex
 	limits    map[string]int
 	calls     map[string]int
-	received  int
+	attempted []string
 	forwarded []string
 	secrets   map[string][][]byte
 }
@@ -70,7 +70,7 @@ func (g *fakeGateway) intercept(ctx context.Context, req any, info *grpc.UnarySe
 		return nil, err
 	}
 	g.mu.Lock()
-	g.received++
+	g.attempted = append(g.attempted, info.FullMethod)
 	decision := g.engine.Decide(g.runtime, info.FullMethod, body)
 	if !decision.Allowed {
 		g.mu.Unlock()
@@ -211,6 +211,9 @@ func TestExerciseAgainstPolicy(t *testing.T) {
 	if !r.OK {
 		t.Fatal("report is not ok")
 	}
+	if len(g.attempted) == 0 || g.attempted[0] != smpb.SecretManagerService_RotateSecret_FullMethodName {
+		t.Fatalf("expected RotateSecret as the first attempted RPC, got %v", g.attempted)
+	}
 	if len(g.secrets) != 0 {
 		t.Fatalf("secrets left: %v", g.secrets)
 	}
@@ -273,8 +276,8 @@ func TestIsolationFailureMakesNoCalls(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			g := newFakeGateway(t, nil)
 			r := exercise(context.Background(), dialFake(t, g), testOptions, iso)
-			if r.OK || len(r.Cases) != 2 || g.received != 0 {
-				t.Fatalf("ok %v, cases %v, gateway calls %d", r.OK, caseIDs(r), g.received)
+			if r.OK || len(r.Cases) != 2 || len(g.attempted) != 0 {
+				t.Fatalf("ok %v, cases %v, gateway calls %d", r.OK, caseIDs(r), len(g.attempted))
 			}
 		})
 	}

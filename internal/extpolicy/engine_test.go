@@ -428,7 +428,7 @@ func TestMethodDecodeAndDecisionOrder(t *testing.T) {
 		name, method, rule string
 		data               []byte
 	}{
-		{"unlisted method first", "/" + sm + "/UpdateSecret", "method", bad},
+		{"unlisted method first", "/" + sm + "/RotateSecret", "method", bad},
 		{"unlisted service", "/google.pubsub.v1.Publisher/Publish", "method", nil},
 		{"no leading slash", sm + "/GetSecret", "method", nil},
 		{"case sensitive", "/" + sm + "/getSecret", "method", nil},

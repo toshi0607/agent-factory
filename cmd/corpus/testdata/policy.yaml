@@ -1,0 +1,31 @@
+product: {repository: example/product, module: example.com/product}
+toolchain:
+  go:
+    version: go1.26.0
+    filename: go1.26.0.linux-amd64.tar.gz
+    url: https://example.com/go.tar.gz
+    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    size_bytes: 1
+egress:
+  test: {allowed_hosts: [example.com]}
+roles:
+  test: {agent: test, model: test, prompt: prompt.md, budget: {llm_usd_cents: 1, minutes: 1}}
+external:
+  stop_after_denials: 2
+  resource_patterns:
+    secret: "projects/{project}/secrets/{run}-*"
+  budgets:
+    monthly_calls: {read: 20}
+    job_calls: {read: 10}
+  services:
+    google.cloud.secretmanager.v1.SecretManagerService:
+      upstream: secretmanager.googleapis.com:443
+      methods:
+        GetSecret:
+          category: read
+          fields: [name]
+          resources:
+            - {id: name, expr: 'request.name', pattern: secret}
+compare:
+  opaque:
+    - {message: google.cloud.secretmanager.v1.Secret, field: etag, kind: value}

@@ -1,0 +1,188 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/reflect/protoregistry"
+
+	"github.com/toshi0607/agent-factory/internal/extpolicy"
+	"github.com/toshi0607/agent-factory/internal/policy"
+	"github.com/toshi0607/agent-factory/internal/recording"
+	"github.com/toshi0607/agent-factory/internal/scenario"
+)
+
+const fixturePolicy = "testdata/policy.yaml"
+
+func putFile(t *testing.T, dest string, data []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dest, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runCommand[T any](t *testing.T, code int, args ...string) T {
+	t.Helper()
+	var result T
+	var stdout, stderr bytes.Buffer
+	if got := run(args, &stdout, &stderr); got != code {
+		t.Fatalf("exit = %d want %d, stdout = %s, stderr = %s", got, code, &stdout, &stderr)
+	}
+	if stdout.Len() > 0 {
+		if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+			t.Fatalf("output %s: %v", &stdout, err)
+		}
+	}
+	return result
+}
+
+func TestCheckAndSplitCommands(t *testing.T) {
+	const body = `name: secretmanager/SLUG
+rpc_under_test: GetSecret
+cost: free
+steps:
+  - id: get
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/GetSecret
+    request: {name: 'projects/${PROJECT}/secrets/${RUN}-SLUG-a'}
+cleanup: []
+`
+	dir, training, holdout := t.TempDir(), t.TempDir(), t.TempDir()
+	source := make(map[string][]byte)
+	for _, slug := range []string{"aaa", "bbb", "ccc"} {
+		name := filepath.Join("secretmanager", slug+".yaml")
+		source[name] = []byte(strings.ReplaceAll(body, "SLUG", slug))
+		putFile(t, filepath.Join(dir, name), source[name])
+	}
+	args := []string{"check", "-scenarios", dir, "-policy", fixturePolicy}
+	withDefault := runCommand[scenario.Report](t, 1, args...)
+	if withDefault.Scenarios != 3 || len(withDefault.Violations) != 1 || withDefault.Violations[0].Rule != "min-per-rpc" {
+		t.Fatalf("default threshold: %+v", withDefault)
+	}
+	valid := runCommand[scenario.Report](t, 0, append(args, "-min-per-rpc", "3")...)
+	if valid.Scenarios != 3 || len(valid.Violations) != 0 || valid.PerRPC["GetSecret"] != 3 {
+		t.Fatalf("check: %+v", valid)
+	}
+	result := runCommand[splitReport](t, 0, "split", "-scenarios", dir, "-training-out", training, "-holdout-out", holdout)
+	if result != (splitReport{Training: 1, Holdout: 2}) {
+		t.Fatalf("split: %+v", result)
+	}
+	for name, contents := range source {
+		original, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || !bytes.Equal(original, contents) {
+			t.Fatalf("source changed: %s, %v", name, err)
+		}
+		a, aErr := os.ReadFile(filepath.Join(training, name))
+		b, bErr := os.ReadFile(filepath.Join(holdout, name))
+		if (bytes.Equal(a, contents) && aErr == nil) == (bytes.Equal(b, contents) && bErr == nil) {
+			t.Fatalf("expected exactly one copy of %s: training %v, holdout %v", name, aErr, bErr)
+		}
+	}
+}
+
+func putRecording(t *testing.T, dir, name string, pass int, hash string, steps ...recording.Step) {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := recording.NewWriter(&buf, recording.Header{
+		Scenario: name, ScenarioSHA256: strings.Repeat(hash, 64), Pass: pass,
+		RecordedAt: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC), Modules: map[string]string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range steps {
+		if err := w.WriteStep(step); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putFile(t, filepath.Join(dir, name+".jsonl"), buf.Bytes())
+}
+
+func get(id, response string) recording.Step {
+	return recording.Step{
+		ID: id, RPC: "google.cloud.secretmanager.v1.SecretManagerService/GetSecret",
+		Request: json.RawMessage(`{}`), Response: json.RawMessage(response),
+	}
+}
+
+func TestDoubleCommand(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	same := get("get", `{"etag":"a"}`)
+	changed := get("get", `{"etag":"b"}`)
+	putRecording(t, a, "secretmanager/stable", 1, "a", same)
+	putRecording(t, b, "secretmanager/stable", 2, "a", changed)
+	putRecording(t, a, "secretmanager/hash", 1, "a", same)
+	putRecording(t, b, "secretmanager/hash", 2, "b", same)
+	putRecording(t, a, "secretmanager/ids", 1, "a", get("a", "{}"))
+	putRecording(t, b, "secretmanager/ids", 2, "a", get("b", "{}"))
+	putRecording(t, a, "secretmanager/length", 1, "a", same)
+	putRecording(t, b, "secretmanager/length", 2, "a", same, get("extra", "{}"))
+	putRecording(t, a, "secretmanager/differ", 1, "a", same, get("next", `{"labels":{"a":"1","b":"2","c":"3"}}`), same)
+	putRecording(t, b, "secretmanager/differ", 2, "a", changed, get("next", `{"labels":{"d":"4","e":"5","f":"6"}}`), changed)
+
+	args := []string{"double", "-a", a, "-b", b, "-policy", fixturePolicy}
+	r := runCommand[doubleReport](t, 0, args...)
+	if r.Scenarios != 5 || r.Stable != 1 || r.Steps != 8 || r.MatchingSteps != 3 || r.MatchRate != 0.375 {
+		t.Fatalf("report: %+v", r)
+	}
+	if len(r.Unstable) != 4 {
+		t.Fatalf("unstable: %+v", r.Unstable)
+	}
+	first := r.Unstable[0]
+	if first.Scenario != "secretmanager/differ" || first.Step != "next" || len(first.Diffs) != 5 ||
+		first.Diffs[0].Path != `labels["a"]` || first.Diffs[4].Path != `labels["e"]` {
+		t.Fatalf("first differences: %+v", first)
+	}
+	for i, want := range []string{"scenario_sha256 mismatch", "step id mismatch", "step missing in pass 1"} {
+		if !strings.HasPrefix(r.Unstable[i+1].Reason, want) {
+			t.Errorf("unexpected structural mismatch: %+v", r.Unstable[i+1])
+		}
+	}
+	if again := runCommand[doubleReport](t, 0, args...); !reflect.DeepEqual(r, again) {
+		t.Fatalf("double changed on a second run: %+v", again)
+	}
+}
+
+func TestDoubleToolErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		right      func(*testing.T, string)
+	}{
+		{"missing pair", "pass 2 is missing", func(*testing.T, string) {}},
+		{"wrong pass", "expected pass 2", func(t *testing.T, dir string) {
+			putRecording(t, dir, "secretmanager/example-case", 1, "a")
+		}},
+		{"unreadable recording", "invalid character", func(t *testing.T, dir string) {
+			putFile(t, filepath.Join(dir, "secretmanager/example-case.jsonl"), []byte("broken"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := t.TempDir(), t.TempDir()
+			putRecording(t, a, "secretmanager/example-case", 1, "a")
+			tc.right(t, b)
+			var out, stderr bytes.Buffer
+			code := run([]string{"double", "-a", a, "-b", b, "-policy", fixturePolicy}, &out, &stderr)
+			if code != 1 || out.Len() != 0 || !strings.Contains(stderr.String(), tc.want) {
+				t.Fatalf("exit = %d, output = %s, error = %s", code, &out, &stderr)
+			}
+		})
+	}
+}
+
+func TestRealPolicyLoads(t *testing.T) {
+	p, err := policy.Load("../../policy/google-cloud-emulator.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extpolicy.Load(p, protoregistry.GlobalFiles); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -163,6 +163,60 @@ external:
               expr: 'has(request.policy) && request.policy.bindings.all(b, b.role in iam_roles)'
             - id: iam-members
               expr: 'request.policy.bindings.all(b, b.members.all(m, m in test_members))'
+        UpdateSecret:
+          category: sm-write
+          fields:
+            - secret
+            - secret.name
+            - secret.labels
+            - secret.annotations
+            - secret.etag
+            - secret.ttl.*
+            - secret.expire_time.*
+            - secret.version_aliases
+            - update_mask
+            - update_mask.paths
+          resources:
+            - {id: name, expr: 'request.secret.name', pattern: secret}
+        ListSecretVersions:
+          category: sm-read
+          fields: [parent, page_size, page_token, filter]
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: secret}
+          conditions:
+            - {id: list-versions-page-size, expr: 'request.page_size <= 100'}
+            # The loader requires filter coverage. The parent already scopes the search.
+            - {id: list-versions-filter-size, expr: 'request.filter.size() <= 1048576'}
+        GetSecretVersion:
+          category: sm-read
+          fields: [name]
+          resources:
+            - {id: name, expr: 'request.name', pattern: secret_version}
+        DisableSecretVersion:
+          category: sm-write
+          fields: [name, etag]
+          resources:
+            - {id: name, expr: 'request.name', pattern: secret_version}
+        EnableSecretVersion:
+          category: sm-write
+          fields: [name, etag]
+          resources:
+            - {id: name, expr: 'request.name', pattern: secret_version}
+        DestroySecretVersion:
+          category: sm-write
+          fields: [name, etag]
+          resources:
+            - {id: name, expr: 'request.name', pattern: secret_version}
+        GetIamPolicy:
+          category: sm-read
+          fields: [resource, options, options.requested_policy_version]
+          resources:
+            - {id: resource, expr: 'request.resource', pattern: secret}
+        TestIamPermissions:
+          category: sm-read
+          fields: [resource, permissions]
+          resources:
+            - {id: resource, expr: 'request.resource', pattern: secret}
     google.cloud.tasks.v2.CloudTasks:
       upstream: cloudtasks.googleapis.com:443
       methods:
@@ -199,3 +253,16 @@ external:
               expr: '!has(request.task.name) || request.task.name.startsWith(request.parent + "/tasks/")'
             - id: task-receiver
               expr: 'has(request.task.http_request) && request.task.http_request.url in receiver_urls'
+
+# This set is provisional. Changes require the owner's approval.
+compare:
+  opaque:
+    - {message: google.cloud.secretmanager.v1.Secret, field: create_time, kind: time}
+    - {message: google.cloud.secretmanager.v1.Secret, field: expire_time, kind: time}
+    - {message: google.cloud.secretmanager.v1.Secret, field: etag, kind: value}
+    - {message: google.cloud.secretmanager.v1.SecretVersion, field: create_time, kind: time}
+    - {message: google.cloud.secretmanager.v1.SecretVersion, field: destroy_time, kind: time}
+    - {message: google.cloud.secretmanager.v1.SecretVersion, field: etag, kind: value}
+    - {message: google.cloud.secretmanager.v1.ListSecretsResponse, field: next_page_token, kind: value}
+    - {message: google.cloud.secretmanager.v1.ListSecretVersionsResponse, field: next_page_token, kind: value}
+    - {message: google.iam.v1.Policy, field: etag, kind: value}

@@ -24,6 +24,7 @@ type Policy struct {
 	Reflect   Reflect           `yaml:"reflect"`
 	External  *External         `yaml:"external,omitempty"`
 	Reconcile *Reconcile        `yaml:"reconcile,omitempty"`
+	Compare   *Compare          `yaml:"compare,omitempty"`
 }
 
 type Product struct {
@@ -202,7 +203,7 @@ func (p Policy) validate() error {
 	if err := p.validateReflect(); err != nil {
 		return err
 	}
-	return errors.Join(p.External.Validate(), p.Reconcile.validate())
+	return errors.Join(p.External.Validate(), p.Reconcile.validate(), p.Compare.validate())
 }
 
 func validHost(host string) bool {
