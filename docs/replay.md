@@ -11,12 +11,29 @@ recording with its same-name scenario, checks the SHA-256 of the YAML bytes,
 and processes the pairs in scenario name order. `-policy` supplies the
 `compare.opaque` rules.
 
-Each scenario starts a fresh emulator with `-addr 127.0.0.1:0`. Replay waits up
-to 5 seconds for `google-cloud-emulator listening on <addr>` on stdout, then
-uses insecure gRPC to the announced port on `127.0.0.1`. Calls have a
-10-second limit. Local transport failures produce `UNAVAILABLE`. At the end
-of the scenario, replay sends SIGTERM and kills the emulator after 5 seconds
-if needed.
+Each scenario starts a fresh emulator with `-addr 127.0.0.1:0`. Its
+environment contains only `PATH` and a new temporary directory as `HOME` and
+`TMPDIR`. The emulator runs in its own process group.
+Replay waits up to 5 seconds for `google-cloud-emulator listening on <addr>`
+on stdout, then uses insecure gRPC to the announced port on `127.0.0.1`.
+Calls have a 10-second limit. Local transport failures produce `UNAVAILABLE`.
+At the end of the scenario, replay sends SIGTERM to the process group, sends
+SIGKILL after 5 seconds if the emulator is still running, then sends SIGKILL
+to the group to end any remaining child processes. It removes the temporary
+directory.
+
+On SIGINT or SIGTERM, replay stops the current emulator, skips the remaining
+scenarios, and counts the interruption as a tool error. It does not score the
+interrupted step.
+
+### Holdout isolation
+
+Replay does not sandbox the emulator. The emulator runs as the same user and
+could read any file that user can read. For `-mode holdout`, the caller must
+run replay where the emulator process cannot read the recordings directory
+or any credentials, such as cloud credentials, Git credentials, and tokens
+in files outside the temporary directory. Meeting this requirement is the
+caller's responsibility.
 
 Requests come from the scenario templates. Replay uses the recording
 redaction constants for fixed variables and earlier emulator responses for

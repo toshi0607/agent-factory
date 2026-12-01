@@ -58,6 +58,77 @@ func TestDownloadHoldoutReadsExactObjects(t *testing.T) {
 	}
 }
 
+func TestWriteHoldoutIndexRoundTrip(t *testing.T) {
+	const prefix = "corpus/example/holdout/scenarios/"
+	source := t.TempDir()
+	files := map[string]string{
+		"secretmanager/first-case.yaml":  "name: secretmanager/first-case\n",
+		"secretmanager/second-case.yaml": "name: secretmanager/second-case\n",
+	}
+	for file, body := range files {
+		if err := os.MkdirAll(filepath.Join(source, filepath.Dir(file)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(source, file), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count, err := WriteHoldoutIndex(source)
+	if err != nil || count != len(files) {
+		t.Fatalf("index = %d, %v", count, err)
+	}
+	g := newFake(t)
+	store := g.store(t)
+	index, err := os.ReadFile(filepath.Join(source, "INDEX.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.objects[prefix+"INDEX.json"] = fakeObject{index, 1}
+	generation := int64(2)
+	for file, body := range files {
+		g.objects[prefix+file] = fakeObject{[]byte(body), generation}
+		generation++
+	}
+	dir := filepath.Join(t.TempDir(), "holdout")
+	if err := store.DownloadHoldout(t.Context(), "example", dir); err != nil {
+		t.Fatalf("download holdout: %v", err)
+	}
+	for file, body := range files {
+		if data, err := os.ReadFile(filepath.Join(dir, file)); err != nil || string(data) != body {
+			t.Fatalf("%s = %q, %v", file, data, err)
+		}
+	}
+}
+
+func TestWriteHoldoutIndexRejectsInvalidFiles(t *testing.T) {
+	for name, file := range map[string]string{
+		"not yaml":  "secretmanager/notes.txt",
+		"nested":    "secretmanager/sub/case.yaml",
+		"bad slug":  "secretmanager/UP.yaml",
+		"oversized": "secretmanager/large-case.yaml",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			body := []byte("{}\n")
+			if name == "oversized" {
+				body = make([]byte, maxScenarioSize+1)
+			}
+			if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(file)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, file), body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := WriteHoldoutIndex(dir); err == nil {
+				t.Fatal("invalid holdout file was indexed")
+			}
+			if _, err := os.Stat(filepath.Join(dir, "INDEX.json")); !os.IsNotExist(err) {
+				t.Fatalf("index written for invalid files: %v", err)
+			}
+		})
+	}
+}
+
 func TestDownloadHoldoutCapsIndex(t *testing.T) {
 	g := newFake(t)
 	store := g.store(t)
@@ -88,8 +159,9 @@ func TestPublishRecordingsCreatesManifestLast(t *testing.T) {
 		name, reject, report string
 		want                 int
 	}{
-		{name: "success", report: report, want: 3},
+		{name: "success", report: report, want: 4},
 		{name: "failed second create", report: report, reject: prefix + second, want: 1},
+		{name: "failed audit create", report: report, reject: prefix + GatewayAuditObject, want: 2},
 		{name: "residual", report: `{"recorded":2,"residual":1}`},
 		{name: "missing residual", report: `{"recorded":2}`},
 	} {
@@ -105,6 +177,11 @@ func TestPublishRecordingsCreatesManifestLast(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0o600); err != nil {
 					t.Fatal(err)
 				}
+			}
+			const auditBody = `{"seq":1,"resources":["private-resource"]}` + "\n"
+			audit := filepath.Join(t.TempDir(), "audit.jsonl")
+			if err := os.WriteFile(audit, []byte(auditBody), 0o600); err != nil {
+				t.Fatal(err)
 			}
 			var creates []string
 			g.override = func(req *http.Request) *http.Response {
@@ -132,24 +209,27 @@ func TestPublishRecordingsCreatesManifestLast(t *testing.T) {
 				req.Header.Set("Content-Type", "application/json")
 				return nil
 			}
-			count, err := store.PublishRecordings(t.Context(), "example", "holdout", "2", dir, []byte(tc.report))
-			if (err == nil) != (tc.want == 3) || count != tc.want || err != nil && strings.Contains(err.Error(), "private object name") {
+			count, err := store.PublishRecordings(t.Context(), "example", "holdout", "2", dir, audit, []byte(tc.report))
+			if (err == nil) != (tc.want == 4) || count != tc.want || err != nil && strings.Contains(err.Error(), "private object name") {
 				t.Fatalf("published = %d, %v", count, err)
 			}
 			manifestName := prefix + "MANIFEST.json"
 			manifest, present := g.objects[manifestName]
-			if present != (tc.want == 3) {
+			if present != (tc.want == 4) {
 				t.Fatalf("manifest exists = %v; requests = %v", present, creates)
 			}
 			if present {
 				var result struct {
-					Objects []corpusObject  `json:"objects"`
-					Report  json.RawMessage `json:"report"`
+					Objects      []corpusObject  `json:"objects"`
+					GatewayAudit corpusObject    `json:"gateway_audit"`
+					Report       json.RawMessage `json:"report"`
 				}
 				hash := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+				auditObject := corpusObject{prefix + GatewayAuditObject, fmt.Sprintf("%x", sha256.Sum256([]byte(auditBody)))}
 				if err := json.Unmarshal(manifest.data, &result); err != nil || string(result.Report) != report ||
 					!slices.Equal(result.Objects, []corpusObject{{prefix + first, hash}, {prefix + second, hash}}) ||
-					!slices.Equal(creates, []string{prefix + first, prefix + second, manifestName}) {
+					result.GatewayAudit != auditObject || string(g.objects[auditObject.Name].data) != auditBody ||
+					!slices.Equal(creates, []string{prefix + first, prefix + second, auditObject.Name, manifestName}) {
 					t.Fatalf("manifest = %+v, err %v, order %v", result, err, creates)
 				}
 			}

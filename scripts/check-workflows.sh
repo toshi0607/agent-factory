@@ -262,7 +262,7 @@ if workflow_file == external_file:
         fail(workflow_file, "scope caller checkout credentials to the training checkout")
     artifact = final_steps[-1]
     path = artifact.get("with", {}).get("path", "").splitlines()
-    names = ("audit.jsonl", "summary.json", "reservation.json", "client.json", "reconcile.json",
+    names = ("audit.jsonl", "audit-digest.json", "summary.json", "reservation.json", "client.json", "reconcile.json",
              "gateway-exit", "gateway.log", "client.log", "training-recordings/**/*.jsonl")
     if not artifact.get("uses", "").startswith("actions/upload-artifact@") or path != [
         "${{ runner.temp }}/external/" + file for file in names
@@ -626,7 +626,7 @@ if workflow_file == external_file
     abort "#{workflow_file}: scope caller checkout credentials to the training checkout"
   end
   artifact = final_steps.last
-  names = %w[audit.jsonl summary.json reservation.json client.json reconcile.json gateway-exit gateway.log client.log training-recordings/**/*.jsonl]
+  names = %w[audit.jsonl audit-digest.json summary.json reservation.json client.json reconcile.json gateway-exit gateway.log client.log training-recordings/**/*.jsonl]
   unless artifact.fetch("uses", "").start_with?("actions/upload-artifact@") &&
          artifact.dig("with", "path").to_s.lines.map(&:chomp) == names.map { |file| "${{ runner.temp }}/external/#{file}" }
     abort "#{workflow_file}: upload only the external evidence files and staged training recordings"
@@ -790,7 +790,8 @@ if [[ "$SCENARIO_SET" == training ]]; then
 fi
 mkdir -m 0700 "$private/recordings"
 sudo chown 65534:65534 "$private/recordings"
-timeout --signal=TERM --kill-after=10 900 docker run --name p0-ext-client --network p0-ext-net \
+# The recorder needs up to 60 seconds after SIGTERM for cleanup and its sweep.
+timeout --signal=TERM --kill-after=75 900 docker run --name p0-ext-client --network p0-ext-net \
   --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
   --pids-limit 64 --memory 256m --log-driver=none --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
   --mount type=bind,source="$RUNNER_TEMP/bin/recorder",target=/opt/factory/recorder,readonly \
@@ -799,10 +800,26 @@ timeout --signal=TERM --kill-after=10 900 docker run --name p0-ext-client --netw
   --mount type=bind,source="$private/recordings",target=/out \
   "$CHECK_IMAGE" /opt/factory/recorder -addr gateway:8443 -scenarios /scenarios -out /out \
   -project "$RECORD_PROJECT" -project-number "$RECORD_PROJECT_NUMBER" -run "$RUN_PREFIX" \
-  -test-member "$TEST_MEMBER" -recorder-account "$RECORDER_ACCOUNT" -pass "$PASS" 2>/dev/null \
+  -test-member "$TEST_MEMBER" -recorder-account "$RECORDER_ACCOUNT" -pass "$PASS" \
+  -reserved-read "$RESERVED_READ" -reserved-write "$RESERVED_WRITE" 2>/dev/null \
   | head -c 1048576 > "$private/report.json"
 BASH
 )
+# The only lines that may stage the gateway audit for the artifact. Holdout
+# record runs stage nothing; leading blanks are ignored when comparing.
+external_audit_copy=$(cat <<'BASH'
+audit="$out/audit.jsonl"
+if [[ -f "$audit" && ! -L "$audit" ]]; then
+if [[ "$MODE" != record ]]; then
+cp -- "$audit" "$RUNNER_TEMP/external/audit.jsonl"
+elif [[ "$SCENARIO_SET" == training ]]; then
+# Reconcile and publication use the original. Holdout artifacts get no per-call audit.
+jq -Rc 'fromjson? | del(.resources)' "$audit" > "$RUNNER_TEMP/external/audit.jsonl" 2>/dev/null
+fi
+fi
+BASH
+)
+external_audit_read='audit="$RUNNER_TEMP/external/audit.jsonl"'
 external_gateway_create=$(cat <<'BASH'
 docker create --name p0-ext-gateway --network bridge \
   --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
@@ -989,6 +1006,21 @@ validate_external_docker() {
   ((external_creates += creates)) || true
 }
 
+# Allow references to the artifact copy of the gateway audit only in the pinned block and the acceptance reconcile input.
+validate_external_audit() {
+  local line normalized=$'\n' block=$'\n'"$external_audit_copy"$'\n' read_line=$'\n'"$external_audit_read"$'\n'
+  while IFS= read -r line; do
+    normalized+="${line#"${line%%[![:blank:]]*}"}"$'\n'
+  done <<< "$1"
+  if [[ $normalized == *"$block"* ]]; then
+    normalized=${normalized/"$block"/$'\n'}
+    ((++external_audit_copies))
+  fi
+  normalized=${normalized//"$read_line"/$'\n'}
+  [[ $normalized != *external/audit.jsonl* ]] ||
+    fail "stage the gateway audit only with the pinned block that skips holdout runs in job $name"
+}
+
 validate_workflow() {
   local record name= oidc empty contents_read actions recovery_permissions reconcile_caller_permissions uses locked persist repository factory pinned_go
   local contents_write contents_write_only oidc_contents_read caller_read caller_write issues_write issues_only
@@ -996,7 +1028,7 @@ validate_workflow() {
   local downloads= outputs= commands output match
   local verify_job=0 verify_checkout=0 verify_runs=0
   local external_clients=0 external_recorders=0 external_creates=0 external_connects=0
-  local external_network_creates=0 external_network_inspects=0
+  local external_network_creates=0 external_network_inspects=0 external_audit_copies=0
   while IFS= read -r -d '' record; do
     case $record in
       workflow)
@@ -1171,6 +1203,7 @@ validate_workflow() {
         fi
         if [[ $file == "$external_workflow" ]]; then
           validate_external_docker "$script"
+          validate_external_audit "$script"
         fi
         if [[ $oidc == 1 || $issues_only == 1 || $file == "$reflect_workflow" ]]; then
           script=${script//$'\\\n'/}
@@ -1204,6 +1237,8 @@ validate_workflow() {
     [[ $external_connects == 1 ]] || fail "connect exactly one container to the internal network in job $name"
     [[ $external_network_creates == 1 && $external_network_inspects == 1 ]] ||
       fail "create and inspect exactly one internal network in job $name"
+    [[ $external_audit_copies == 1 ]] ||
+      fail "stage the gateway audit exactly once with the pinned block in job $name"
   fi
   if [[ $file == "$verify_lockfile" ]]; then
     [[ $verify_job == 1 ]] || fail 'define exactly one job'

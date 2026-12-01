@@ -24,6 +24,10 @@ const (
 	maxScenarioSize = 64 << 10
 	maxIndexSize    = 256 << 10
 	MaxReportSize   = 1 << 20
+
+	// GatewayAuditObject is the object name of the original gateway audit in a
+	// run-attempt recording directory.
+	GatewayAuditObject = "gateway-audit.jsonl"
 )
 
 var (
@@ -36,7 +40,87 @@ var (
 	errHoldoutOutput  = errors.New("could not write holdout scenarios")
 	errRecordingFiles = errors.New("invalid recording output directory or files")
 	errReport         = errors.New("invalid recorder report or residual identifiers found")
+	errGatewayAudit   = errors.New("could not read the gateway audit")
 )
+
+// HoldoutIndex is the content of corpus/<name>/holdout/scenarios/INDEX.json.
+type HoldoutIndex struct {
+	Files []HoldoutFile `json:"files"`
+}
+
+// HoldoutFile names one scenario file relative to the index and its SHA-256.
+type HoldoutFile struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+}
+
+func (index HoldoutIndex) validate() error {
+	if index.Files == nil || len(index.Files) > maxHoldoutFiles {
+		return errHoldoutIndex
+	}
+	seen := make(map[string]bool, len(index.Files))
+	for _, file := range index.Files {
+		stem, ok := strings.CutSuffix(file.Path, ".yaml")
+		if !ok || !corpusFile.MatchString(stem) || !sha256Hex.MatchString(file.SHA256) || seen[file.Path] {
+			return errHoldoutIndex
+		}
+		seen[file.Path] = true
+	}
+	return nil
+}
+
+// WriteHoldoutIndex writes INDEX.json for the YAML scenario files under dir in
+// the format DownloadHoldout reads. It returns the number of indexed files.
+func WriteHoldoutIndex(dir string) (int, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	index := HoldoutIndex{Files: []HoldoutFile{}}
+	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || name == "INDEX.json" {
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("%s: expected a regular file", name)
+		}
+		if len(index.Files) == maxHoldoutFiles {
+			return fmt.Errorf("more than %d holdout files", maxHoldoutFiles)
+		}
+		f, err := root.Open(name)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, maxScenarioSize+1))
+		if err != nil {
+			return err
+		}
+		if len(data) > maxScenarioSize {
+			return fmt.Errorf("%s: larger than %d bytes", name, maxScenarioSize)
+		}
+		index.Files = append(index.Files, HoldoutFile{Path: name, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))})
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if err := index.validate(); err != nil {
+		return 0, errors.New("holdout files must be <service>/<slug>.yaml")
+	}
+	data, err := json.Marshal(index)
+	if err != nil {
+		return 0, err
+	}
+	if len(data) > maxIndexSize {
+		return 0, fmt.Errorf("index is larger than %d bytes", maxIndexSize)
+	}
+	if err := root.WriteFile("INDEX.json", append(data, '\n'), 0o644); err != nil {
+		return 0, err
+	}
+	return len(index.Files), nil
+}
 
 // DownloadHoldout reads exactly the objects authorized by the holdout index and
 // verifies each file before making it available in a new local directory.
@@ -49,25 +133,11 @@ func (s *Store) DownloadHoldout(ctx context.Context, name, dir string) error {
 	if err != nil || !found {
 		return errors.New("could not read holdout index")
 	}
-	var index struct {
-		Files []struct {
-			Path   string `json:"path"`
-			SHA256 string `json:"sha256"`
-		} `json:"files"`
-	}
+	var index HoldoutIndex
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&index) != nil || index.Files == nil || len(index.Files) > maxHoldoutFiles ||
-		!errors.Is(decoder.Decode(new(json.RawMessage)), io.EOF) {
+	if decoder.Decode(&index) != nil || !errors.Is(decoder.Decode(new(json.RawMessage)), io.EOF) || index.validate() != nil {
 		return errHoldoutIndex
-	}
-	seen := make(map[string]bool, len(index.Files))
-	for _, file := range index.Files {
-		stem, ok := strings.CutSuffix(file.Path, ".yaml")
-		if !ok || !corpusFile.MatchString(stem) || !sha256Hex.MatchString(file.SHA256) || seen[file.Path] {
-			return errHoldoutIndex
-		}
-		seen[file.Path] = true
 	}
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		return errHoldoutOutput
@@ -97,9 +167,10 @@ type corpusObject struct {
 	SHA256 string `json:"sha256"`
 }
 
-// PublishRecordings creates the recordings and then a manifest under this run
-// attempt. It returns the number of confirmed creates, including the manifest.
-func (s *Store) PublishRecordings(ctx context.Context, name, set, pass, dir string, report []byte) (int, error) {
+// PublishRecordings creates the recordings, the original gateway audit, and
+// then a manifest under this run attempt. It returns the number of confirmed
+// creates, including the audit and the manifest.
+func (s *Store) PublishRecordings(ctx context.Context, name, set, pass, dir, gatewayAudit string, report []byte) (int, error) {
 	if !corpusName.MatchString(name) || (set != "training" && set != "holdout") || (pass != "1" && pass != "2") ||
 		!corpusRunNumber.MatchString(s.runID) || !corpusRunNumber.MatchString(s.runAttempt) {
 		return 0, errors.New("invalid corpus recording destination")
@@ -139,6 +210,10 @@ func (s *Store) PublishRecordings(ctx context.Context, name, set, pass, dir stri
 	if err != nil || len(files) != *result.Recorded {
 		return 0, errRecordingFiles
 	}
+	auditInfo, err := os.Lstat(gatewayAudit)
+	if err != nil || !auditInfo.Mode().IsRegular() {
+		return 0, errGatewayAudit
+	}
 
 	prefix := "corpus/" + name + "/" + set + "/recordings/pass-" + pass + "/" + s.runID + "-" + s.runAttempt + "/"
 	objects := make([]corpusObject, 0, len(files))
@@ -150,17 +225,27 @@ func (s *Store) PublishRecordings(ctx context.Context, name, set, pass, dir stri
 		}
 		objects = append(objects, corpusObject{Name: object, SHA256: sum})
 	}
+	audit := corpusObject{Name: prefix + GatewayAuditObject}
+	auditFile, err := os.Open(gatewayAudit)
+	if err != nil {
+		return len(objects), errGatewayAudit
+	}
+	defer auditFile.Close()
+	if audit.SHA256, err = s.publishFile(ctx, auditFile, audit.Name); err != nil {
+		return len(objects), err
+	}
 	manifest, err := json.Marshal(struct {
-		Objects []corpusObject  `json:"objects"`
-		Report  json.RawMessage `json:"report"`
-	}{objects, report})
+		Objects      []corpusObject  `json:"objects"`
+		GatewayAudit corpusObject    `json:"gateway_audit"`
+		Report       json.RawMessage `json:"report"`
+	}{objects, audit, report})
 	if err != nil {
 		return len(objects), errors.New("could not encode recording manifest")
 	}
 	if err := s.createCorpusObject(ctx, prefix+"MANIFEST.json", bytes.NewReader(manifest), int64(len(manifest)), "application/json"); err != nil {
-		return len(objects), err
+		return len(objects) + 1, err
 	}
-	return len(objects) + 1, nil
+	return len(objects) + 2, nil
 }
 
 func (s *Store) publishRecording(ctx context.Context, root *os.Root, file, object string) (string, error) {
@@ -169,6 +254,10 @@ func (s *Store) publishRecording(ctx context.Context, root *os.Root, file, objec
 		return "", errRecordingFiles
 	}
 	defer f.Close()
+	return s.publishFile(ctx, f, object)
+}
+
+func (s *Store) publishFile(ctx context.Context, f *os.File, object string) (string, error) {
 	sum, size, err := delivery.Digest(f)
 	if err != nil {
 		return "", errRecordingFiles

@@ -64,8 +64,12 @@ if recorded. For any other existing flag, it opens an issue only if none is open
 - `corpus/<name>/<scenario_set>/recordings/pass-<pass>/<run_id>-<run_attempt>/<service>/<slug>.jsonl`
   contains one redacted scenario recording. The workflow creates each object
   with `ifGenerationMatch=0`.
+- `gateway-audit.jsonl` in the same run-attempt directory is the original
+  gateway audit that reconciliation read. The workflow creates it with
+  `ifGenerationMatch=0` after the recordings.
 - `MANIFEST.json` in the same run-attempt directory is created last. The
   `objects` array contains each recording's full object name and SHA-256.
+  `gateway_audit` contains the audit object's name and SHA-256.
   The `report` field contains the recorder's result, including whether the
   run is incomplete. A missing manifest means the upload is incomplete.
   Re-running the workflow uses the new attempt's directory.

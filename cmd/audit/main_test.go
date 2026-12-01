@@ -366,3 +366,52 @@ func TestExternalRunMetadataAllowlist(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalRecordUsesOriginalAuditDigest(t *testing.T) {
+	original := strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, digest, want string
+		events             []string
+	}{
+		{"valid", fmt.Sprintf(`{"sha256":%q,"lines":3}`, original),
+			fmt.Sprintf(`{"work_id":"work-1","mode":"record","scenario_set":"holdout","pass":"1","outcome":"match","leftover_resources":0,"audit_sha256":%q,"audit_lines":3}`, original),
+			[]string{"external"}},
+		{"invalid", `{"sha256":"PRIVATE","lines":3}`,
+			`{"work_id":"work-1","mode":"record","scenario_set":"holdout","pass":"1","outcome":"match","leftover_resources":0}`,
+			[]string{"external", "invalid"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, out := t.TempDir(), t.TempDir()
+			for path, contents := range map[string]string{
+				"p0-external/summary.json":      `{"work_id":"work-1"}`,
+				"p0-external/reservation.json":  `{"work_id":"work-1"}`,
+				"p0-external/reconcile.json":    `{"outcome":"match","leftover_resources":0,"missing_in_cloud_logs":2}`,
+				"p0-external/audit.jsonl":       "{\"seq\":1}\n",
+				"p0-external/audit-digest.json": tc.digest,
+			} {
+				writeFixture(t, in, path, contents)
+			}
+			cmd := testCommand()
+			err := cmd.run(t.Context(), []string{"record", "-stage", "external", "-in", in, "-out", out, "-result", "external=success",
+				"-mode", "record", "-scenario-set", "holdout", "-pass", "1"})
+			if (err == nil) != (tc.name == "valid") {
+				t.Fatalf("record = %v", err)
+			}
+			lines, err := auditlog.Verify(readFixture(t, out, "audit.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var events []string
+			for _, line := range lines[1 : len(lines)-1] {
+				events = append(events, line.Event)
+			}
+			if !slices.Equal(events, tc.events) {
+				t.Fatalf("events = %v", events)
+			}
+			var got, want any
+			if json.Unmarshal(lines[1].Data, &got) != nil || json.Unmarshal([]byte(tc.want), &want) != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("external data = %s, want %s", lines[1].Data, tc.want)
+			}
+		})
+	}
+}

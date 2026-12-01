@@ -57,23 +57,34 @@ cleanup: []
 `
 	dir, training, holdout := t.TempDir(), t.TempDir(), t.TempDir()
 	source := make(map[string][]byte)
-	for _, slug := range []string{"aaa", "bbb", "ccc"} {
+	for _, slug := range []string{"aaa", "bbb", "ccc", "ddd", "eee", "fff", "ggg", "hhh"} {
 		name := filepath.Join("secretmanager", slug+".yaml")
 		source[name] = []byte(strings.ReplaceAll(body, "SLUG", slug))
 		putFile(t, filepath.Join(dir, name), source[name])
 	}
 	args := []string{"check", "-scenarios", dir, "-policy", fixturePolicy}
-	withDefault := runCommand[scenario.Report](t, 1, args...)
-	if withDefault.Scenarios != 3 || len(withDefault.Violations) != 1 || withDefault.Violations[0].Rule != "min-per-rpc" {
-		t.Fatalf("default threshold: %+v", withDefault)
+	valid := runCommand[scenario.Report](t, 0, args...)
+	if valid.Scenarios != 8 || len(valid.Violations) != 0 || valid.PerRPC["GetSecret"] != 8 {
+		t.Fatalf("default threshold: %+v", valid)
 	}
-	valid := runCommand[scenario.Report](t, 0, append(args, "-min-per-rpc", "3")...)
-	if valid.Scenarios != 3 || len(valid.Violations) != 0 || valid.PerRPC["GetSecret"] != 3 {
-		t.Fatalf("check: %+v", valid)
+	tooFew := runCommand[scenario.Report](t, 1, append(args, "-min-per-rpc", "9")...)
+	if len(tooFew.Violations) != 1 || tooFew.Violations[0].Rule != "min-per-rpc" {
+		t.Fatalf("check: %+v", tooFew)
+	}
+	unchecked := runCommand[scenario.Report](t, 0, append(args, "-min-per-rpc", "0")...)
+	if len(unchecked.Violations) != 0 {
+		t.Fatalf("check without threshold: %+v", unchecked)
 	}
 	result := runCommand[splitReport](t, 0, "split", "-scenarios", dir, "-training-out", training, "-holdout-out", holdout)
-	if result != (splitReport{Training: 1, Holdout: 2}) {
+	if result != (splitReport{Training: 5, Holdout: 3}) {
 		t.Fatalf("split: %+v", result)
+	}
+	indexed := runCommand[struct{ Files int }](t, 0, "index", "-dir", holdout)
+	if indexed.Files != 3 {
+		t.Fatalf("index: %+v", indexed)
+	}
+	if _, err := os.Stat(filepath.Join(holdout, "INDEX.json")); err != nil {
+		t.Fatal(err)
 	}
 	for name, contents := range source {
 		original, err := os.ReadFile(filepath.Join(dir, name))

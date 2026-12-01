@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/iam/apiv1/iampb"
 	smpb "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
@@ -23,6 +24,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/toshi0607/agent-factory/internal/clientisolation"
@@ -78,13 +80,21 @@ func (g *fakeGateway) GetIamPolicy(context.Context, *iampb.GetIamPolicyRequest) 
 
 func recorderTest(t *testing.T, g *fakeGateway, files map[string]string, isolated bool) (report, int, string, []string) {
 	t.Helper()
+	return recorderRun(t, t.Context(), g, files, isolated, nil)
+}
+
+// recorderRun appends extra to the default flags, so later values override them.
+func recorderRun(t *testing.T, ctx context.Context, g *fakeGateway, files map[string]string, isolated bool,
+	options []grpc.DialOption, extra ...string,
+) (report, int, string, []string) {
+	t.Helper()
 	var mu sync.Mutex
 	var calls []string
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		mu.Lock()
-		defer mu.Unlock()
 		calls = append(calls, strings.TrimPrefix(info.FullMethod, "/"+secretManagerService+"/"))
+		mu.Unlock()
 		return handler(ctx, req)
 	}))
 	smpb.RegisterSecretManagerServiceServer(server, g)
@@ -105,7 +115,9 @@ func recorderTest(t *testing.T, g *fakeGateway, files map[string]string, isolate
 		"-addr", "passthrough:///fake-gateway", "-scenarios", scenarios, "-out", out,
 		"-project", testProject, "-project-number", testNumber, "-run", testRun,
 		"-test-member", testMember, "-recorder-account", testAccount, "-pass", "2", "-interval", "0s",
+		"-reserved-read", "500", "-reserved-write", "500",
 	}
+	args = append(args, extra...)
 	check := func(context.Context) clientisolation.Result {
 		return clientisolation.Result{EnvAbsent: isolated, GatewayResolved: true, TCPBlocked: map[string]bool{
 			"secretmanager.googleapis.com:443": true, "169.254.169.254:80": true, "1.1.1.1:443": true,
@@ -113,7 +125,7 @@ func recorderTest(t *testing.T, g *fakeGateway, files map[string]string, isolate
 	}
 	dial := grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) })
 	var stdout bytes.Buffer
-	exit := run(t.Context(), args, &stdout, io.Discard, check, "../../policy/google-cloud-emulator.yaml", dial)
+	exit := run(ctx, args, &stdout, io.Discard, check, "../../policy/google-cloud-emulator.yaml", append([]grpc.DialOption{dial}, options...)...)
 	var report report
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatal(err)
@@ -340,4 +352,213 @@ func TestRecorderIsolationFailureSendsNothing(t *testing.T) {
 		t.Fatalf("exit %d, report %+v, calls %v", exit, result, calls)
 	}
 	absent(t, out, "example")
+}
+
+func TestRecorderTransientFailuresInvalidateOnlyTheirScenario(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, step, code string
+		serverErr                error
+		local, timeout           bool
+	}{
+		{name: "unavailable", method: "GetSecret", step: "get", code: "UNAVAILABLE", serverErr: status.Error(codes.Unavailable, "backend")},
+		{name: "deadline", method: "GetSecret", step: "get", code: "DEADLINE_EXCEEDED", serverErr: status.Error(codes.DeadlineExceeded, "backend")},
+		{name: "quota", method: "GetSecret", step: "get", code: "RESOURCE_EXHAUSTED", serverErr: status.Error(codes.ResourceExhausted, "quota")},
+		{name: "cancelled", method: "GetSecret", step: "get", code: "CANCELLED", serverErr: status.Error(codes.Canceled, "backend")},
+		{name: "cleanup step", method: "DeleteSecret", step: "cleanup", code: "UNAVAILABLE", serverErr: status.Error(codes.Unavailable, "backend")},
+		{name: "local error without a server status", method: "GetSecret", step: "get", code: "INTERNAL", local: true},
+		{name: "recorder call timeout", method: "GetSecret", step: "get", code: "DEADLINE_EXCEEDED", timeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.timeout {
+				previous := callLimit
+				callLimit = 50 * time.Millisecond
+				t.Cleanup(func() { callLimit = previous })
+			}
+			failFirst := func(name string) error {
+				if !strings.HasSuffix(name, "-first-a") {
+					return nil
+				}
+				if tc.timeout {
+					// Outlast the client deadline.
+					time.Sleep(300 * time.Millisecond)
+				}
+				return tc.serverErr
+			}
+			g := &fakeGateway{
+				get: func(req *smpb.GetSecretRequest) (*smpb.Secret, error) {
+					if tc.method == "GetSecret" {
+						if err := failFirst(req.Name); err != nil {
+							return nil, err
+						}
+					}
+					return &smpb.Secret{Name: req.Name}, nil
+				},
+				delete: func(req *smpb.DeleteSecretRequest) (*emptypb.Empty, error) {
+					if tc.method == "DeleteSecret" {
+						if err := failFirst(req.Name); err != nil {
+							return nil, err
+						}
+					}
+					return new(emptypb.Empty), nil
+				},
+			}
+			var options []grpc.DialOption
+			if tc.local {
+				options = append(options, grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any,
+					cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption,
+				) error {
+					if get, ok := req.(interface{ ProtoReflect() protoreflect.Message }); ok && strings.HasSuffix(method, "/GetSecret") &&
+						strings.HasSuffix(get.ProtoReflect().Get(get.ProtoReflect().Descriptor().Fields().ByName("name")).String(), "-first-a") {
+						return status.Error(codes.Internal, "local failure")
+					}
+					return invoker(ctx, method, req, reply, cc, opts...)
+				}))
+			}
+			files := map[string]string{"first": getScenario("first"), "second": getScenario("second")}
+			result, exit, out, calls := recorderRun(t, t.Context(), g, files, true, options)
+			want := []transient{{"secretmanager/first", tc.step, tc.code}}
+			if exit != 1 || !result.Incomplete || result.Recorded != 1 || !slices.Equal(result.Transient, want) ||
+				len(result.Refused) != 0 || len(result.Invalid) != 0 {
+				t.Fatalf("exit %d, report %+v", exit, result)
+			}
+			wantCalls := []string{"GetSecret", "DeleteSecret", "ListSecrets", "GetSecret", "DeleteSecret", "ListSecrets"}
+			if tc.local {
+				wantCalls = wantCalls[1:]
+			}
+			if !slices.Equal(calls, wantCalls) {
+				t.Fatalf("gateway calls: %v, want %v", calls, wantCalls)
+			}
+			absent(t, out, "first")
+			if _, err := os.Stat(recordingPath(out, "second")); err != nil {
+				t.Fatalf("later scenario was not recorded: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecorderInvalidRequestInvalidatesOnlyItsScenario(t *testing.T) {
+	// A field mask built from a resource name passes validation but cannot be decoded.
+	body := fmt.Sprintf(`rpc_under_test: UpdateSecret
+steps:
+  - id: get
+    rpc: %[1]s/GetSecret
+    request: {name: "projects/${PROJECT}/secrets/${RUN}-first-a"}
+  - id: update
+    rpc: %[1]s/UpdateSecret
+    request:
+      secret: {name: "projects/${PROJECT}/secrets/${RUN}-first-a"}
+      updateMask: "${steps.get.response.name}"
+cleanup:
+  - id: cleanup
+    rpc: %[1]s/DeleteSecret
+    request: {name: "projects/${PROJECT}/secrets/${RUN}-first-a"}
+`, secretManagerService)
+	g := &fakeGateway{update: func(*smpb.UpdateSecretRequest) (*smpb.Secret, error) {
+		t.Error("an invalid request was sent")
+		return nil, status.Error(codes.Internal, "unexpected")
+	}}
+	result, exit, out, calls := recorderTest(t, g, map[string]string{"first": body, "second": getScenario("second")}, true)
+	if exit != 0 || result.Incomplete || result.Recorded != 1 ||
+		!slices.Equal(result.Invalid, []refusal{{"secretmanager/first", "update", reasonRequest}}) {
+		t.Fatalf("exit %d, report %+v", exit, result)
+	}
+	if want := []string{"GetSecret", "DeleteSecret", "ListSecrets", "GetSecret", "DeleteSecret", "ListSecrets"}; !slices.Equal(calls, want) {
+		t.Fatalf("gateway calls: %v, want %v", calls, want)
+	}
+	absent(t, out, "first")
+}
+
+func TestRecorderStopsBeforeAnUnaffordableScenario(t *testing.T) {
+	create := fmt.Sprintf(`rpc_under_test: CreateSecret
+steps:
+  - id: create
+    rpc: %[1]s/CreateSecret
+    request: {parent: "projects/${PROJECT}", secretId: "${RUN}-create-a", secret: {replication: {automatic: {}}}}
+cleanup:
+  - id: cleanup
+    rpc: %[1]s/DeleteSecret
+    request: {name: "projects/${PROJECT}/secrets/${RUN}-create-a"}
+`, secretManagerService)
+	for _, tc := range []struct {
+		name, read, write string
+		files             map[string]string
+		recorded          int
+		calls             []string
+	}{
+		// Each GetSecret scenario needs two reads (get and sweep list) and one write.
+		{"reads exhausted", "3", "500", map[string]string{"first": getScenario("first"), "second": getScenario("second")},
+			1, []string{"GetSecret", "DeleteSecret", "ListSecrets"}},
+		{"enough reads", "4", "2", map[string]string{"first": getScenario("first"), "second": getScenario("second")},
+			2, []string{"GetSecret", "DeleteSecret", "ListSecrets", "GetSecret", "DeleteSecret", "ListSecrets"}},
+		// CreateSecret needs a sweep delete in reserve: create, cleanup, and sweep make three writes.
+		{"sweep reserve for creates", "500", "2", map[string]string{"create": create}, 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, exit, _, calls := recorderRun(t, t.Context(), new(fakeGateway), tc.files, true, nil,
+				"-reserved-read", tc.read, "-reserved-write", tc.write)
+			complete := tc.recorded == len(tc.files)
+			if (exit == 0) != complete || result.Incomplete == complete || result.Recorded != tc.recorded || !slices.Equal(calls, tc.calls) {
+				t.Fatalf("exit %d, report %+v, calls %v", exit, result, calls)
+			}
+		})
+	}
+}
+
+func TestRecorderCleansUpAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	g := &fakeGateway{get: func(req *smpb.GetSecretRequest) (*smpb.Secret, error) {
+		cancel()
+		return &smpb.Secret{Name: req.Name}, nil
+	}}
+	var deleted []string
+	g.delete = func(req *smpb.DeleteSecretRequest) (*emptypb.Empty, error) {
+		deleted = append(deleted, req.Name)
+		return new(emptypb.Empty), nil
+	}
+	files := map[string]string{"first": getScenario("first"), "second": getScenario("second")}
+	result, exit, out, calls := recorderRun(t, ctx, g, files, true, nil)
+	if exit != 1 || !result.Incomplete || result.Recorded != 0 || len(result.Transient) != 0 {
+		t.Fatalf("exit %d, report %+v", exit, result)
+	}
+	if want := []string{"GetSecret", "DeleteSecret", "ListSecrets"}; !slices.Equal(calls, want) {
+		t.Fatalf("gateway calls: %v, want %v", calls, want)
+	}
+	if !slices.Equal(deleted, []string{testParent + "/secrets/" + testRun + "-first-a"}) {
+		t.Fatalf("cleanup deleted %v", deleted)
+	}
+	absent(t, out, "first")
+	absent(t, out, "second")
+}
+
+func TestRecorderRequiresReservations(t *testing.T) {
+	for _, extra := range [][]string{{"-reserved-read", "0"}, {"-reserved-write", "0"}} {
+		result, exit, _, calls := recorderRun(t, t.Context(), new(fakeGateway), map[string]string{"first": getScenario("first")}, true, nil, extra...)
+		if exit != 1 || !result.Incomplete || len(calls) != 0 {
+			t.Fatalf("%v: exit %d, report %+v, calls %v", extra, exit, result, calls)
+		}
+	}
+}
+
+func TestRecorderRepeatsSweepCancelledMidway(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	lists := 0
+	g := &fakeGateway{list: func(*smpb.ListSecretsRequest) (*smpb.ListSecretsResponse, error) {
+		if lists++; lists == 1 {
+			cancel()
+			// Let the client observe the cancellation before this response.
+			time.Sleep(100 * time.Millisecond)
+		}
+		return new(smpb.ListSecretsResponse), nil
+	}}
+	result, exit, out, calls := recorderRun(t, ctx, g, map[string]string{"first": getScenario("first"), "second": getScenario("second")}, true, nil)
+	// Every step and cleanup call of the first scenario finished before the cancellation.
+	if exit != 1 || !result.Incomplete || result.Recorded != 1 {
+		t.Fatalf("exit %d, report %+v", exit, result)
+	}
+	if want := []string{"GetSecret", "DeleteSecret", "ListSecrets", "ListSecrets"}; !slices.Equal(calls, want) {
+		t.Fatalf("gateway calls: %v, want %v", calls, want)
+	}
+	absent(t, out, "second")
 }

@@ -29,7 +29,9 @@ import (
 
 const callLimit = 10 * time.Second
 
-func replay(opts options, start emulatorStarter) trainingMetrics {
+var errInterrupted = errors.New("interrupted")
+
+func replay(ctx context.Context, opts options, start emulatorStarter) trainingMetrics {
 	report := trainingMetrics{
 		summary:    summary{Mode: opts.mode},
 		PerRPC:     make(map[string]rpcMetrics),
@@ -64,6 +66,10 @@ func replay(opts options, start emulatorStarter) trainingMetrics {
 		issues = ticket.NewSet(opts.corpusCommit, p.Compare)
 	}
 	for _, name := range names {
+		if ctx.Err() != nil {
+			report.ToolErrors = append(report.ToolErrors, errInterrupted.Error())
+			break
+		}
 		s, recorded, err := loadPair(opts.scenarios, root, name)
 		if err != nil {
 			report.ToolErrors = append(report.ToolErrors, fmt.Sprintf("%s: %v", name, err))
@@ -71,7 +77,7 @@ func replay(opts options, start emulatorStarter) trainingMetrics {
 		}
 		report.Scenarios++
 		report.Steps += len(s.Steps)
-		matching, pending, errs := replayScenario(opts.emulator, start, s, recorded, p.Compare, issues)
+		matching, pending, errs := replayScenario(ctx, opts.emulator, start, s, recorded, p.Compare, issues)
 		report.MatchingSteps += matching
 		report.PendingSteps += pending
 		group := report.PerRPC[s.RPCUnderTest]
@@ -152,7 +158,7 @@ func loadPair(scenarios string, root fs.FS, name string) (scenario.Scenario, map
 	return s, recorded, nil
 }
 
-func replayScenario(binary string, start emulatorStarter, s scenario.Scenario, recorded map[string]recording.Step,
+func replayScenario(ctx context.Context, binary string, start emulatorStarter, s scenario.Scenario, recorded map[string]recording.Step,
 	rules *policy.Compare, issues *ticket.Set,
 ) (matching, pending int, errs []error) {
 	conn, stop, err := start(binary)
@@ -171,7 +177,11 @@ func replayScenario(binary string, start emulatorStarter, s scenario.Scenario, r
 	for group, steps := range [][]scenario.Step{s.Steps, s.Cleanup} {
 		cleanup := group == 1
 		for _, step := range steps {
-			candidate, err := execute(conn, step, cleanup, responses)
+			candidate, err := execute(ctx, conn, step, cleanup, responses)
+			// A cancelled call says nothing about the emulator. Stop without scoring it.
+			if ctx.Err() != nil {
+				return matching, pending, append(errs, fmt.Errorf("step %s: %w", step.ID, errInterrupted))
+			}
 			if err != nil {
 				errs = append(errs, fmt.Errorf("step %s: %w", step.ID, err))
 			}
@@ -201,7 +211,7 @@ func replayScenario(binary string, start emulatorStarter, s scenario.Scenario, r
 	return matching, pending, errs
 }
 
-func execute(conn *grpc.ClientConn, step scenario.Step, cleanup bool, responses map[string]proto.Message) (recording.Step, error) {
+func execute(ctx context.Context, conn *grpc.ClientConn, step scenario.Step, cleanup bool, responses map[string]proto.Message) (recording.Step, error) {
 	result := recording.Step{ID: step.ID, RPC: step.RPC, Cleanup: cleanup}
 	request, err := step.Resolve(scenario.Variables{
 		Project: recording.ExampleProject, Run: recording.ExampleRun, TestMember: recording.ExampleTestMember,
@@ -223,7 +233,7 @@ func execute(conn *grpc.ClientConn, step scenario.Step, cleanup bool, responses 
 	}
 	response := dynamicpb.NewMessage(method.Output())
 	var receivedStatus atomic.Bool
-	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), statusKey{}, &receivedStatus), callLimit)
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, statusKey{}, &receivedStatus), callLimit)
 	defer cancel()
 	if err := conn.Invoke(ctx, "/"+step.RPC, request, response); err != nil {
 		if !receivedStatus.Load() {

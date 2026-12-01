@@ -19,6 +19,20 @@ type Report struct {
 	PerRPC     map[string]int `json:"per_rpc"`
 }
 
+// The split must leave at least this many scenarios per RPC in each set.
+const (
+	MinTrainingPerRPC = 5
+	MinHoldoutPerRPC  = 2
+)
+
+func countByRPC(scenarios []Scenario) map[string]int {
+	counts := make(map[string]int)
+	for _, s := range scenarios {
+		counts[s.RPCUnderTest]++
+	}
+	return counts
+}
+
 // Check validates the corpus and evaluates sample requests through the gateway policy.
 func Check(dir string, engine *extpolicy.Engine, runtime extpolicy.Runtime, minimum int) (Report, error) {
 	vars := Variables{Project: runtime.Project, Run: runtime.Run, TestMember: runtime.TestMember}
@@ -52,15 +66,24 @@ func Check(dir string, engine *extpolicy.Engine, runtime extpolicy.Runtime, mini
 	})
 
 	counts := make(map[string]int)
+	var counted []Scenario
 	for _, s := range scenarios {
 		service, _, _ := strings.Cut(s.Path, "/")
 		if sd := serviceDescriptor(services[service]); sd != nil && sd.Methods().ByName(protoreflect.Name(s.RPCUnderTest)) != nil {
 			counts[s.RPCUnderTest]++
+			counted = append(counted, s)
 		}
 	}
+	training, holdout := Split(counted)
+	trainingCounts, holdoutCounts := countByRPC(training), countByRPC(holdout)
 	for _, rpc := range slices.Sorted(maps.Keys(counts)) {
 		if count := counts[rpc]; count < minimum {
 			violations = append(violations, Violation{Rule: "min-per-rpc", Detail: fmt.Sprintf("%s has %d scenarios, need %d", rpc, count, minimum)})
+		}
+		if minimum > 0 && (trainingCounts[rpc] < MinTrainingPerRPC || holdoutCounts[rpc] < MinHoldoutPerRPC) {
+			violations = append(violations, Violation{Rule: "split", Detail: fmt.Sprintf(
+				"%s splits into %d training and %d holdout scenarios, need %d and %d",
+				rpc, trainingCounts[rpc], holdoutCounts[rpc], MinTrainingPerRPC, MinHoldoutPerRPC)})
 		}
 	}
 	return Report{len(scenarios), violations, counts}, err

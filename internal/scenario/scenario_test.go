@@ -2,6 +2,7 @@ package scenario_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -103,7 +104,7 @@ func TestCheck(t *testing.T) {
 		min                            int
 		duplicate                      bool
 	}{
-		{name: "clean", data: clean, min: 1},
+		{name: "clean", data: clean},
 		{name: "invalid path", data: clean, path: "secretmanager/nested/example-case.yaml", rule: "path"},
 		{name: "invalid extension", data: clean, path: "secretmanager/example-case.yml", rule: "path"},
 		{name: "invalid slug", data: clean, path: "secretmanager/UP.yaml", rule: "path"},
@@ -142,6 +143,8 @@ func TestCheck(t *testing.T) {
 		{name: "gateway resource", data: extraStep(service+"/GetSecret", `{name: '`+secret+`/versions/1'}`), rule: "policy", detail: "resource:secret"},
 		{name: "gateway condition", data: extraStep(service+"/ListSecrets", `{parent: 'projects/${PROJECT}', page_size: 11}`), rule: "policy", detail: "condition:page-size"},
 		{name: "too few scenarios", data: clean, min: 2, rule: "min-per-rpc", detail: "GetSecret has 1"},
+		{name: "split too small", data: clean, min: 1, rule: "split", detail: "GetSecret splits into 0 training and 1 holdout"},
+		{name: "oversized file", data: clean + "#" + strings.Repeat("x", scenario.MaxFileSize), rule: "size"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -272,9 +275,31 @@ steps:
 cleanup: []
 `
 	put(t, dir, name+".yaml", body)
-	report, err := scenario.Check(dir, fixtureEngine(t), runtime, 1)
+	report, err := scenario.Check(dir, fixtureEngine(t), runtime, 0)
 	if err != nil || len(report.Violations) > 0 {
 		t.Fatalf("check = %+v, %v", report, err)
+	}
+}
+
+func TestCheckSplitThreshold(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 8 {
+		slug := fmt.Sprintf("example-case-%d", i)
+		put(t, dir, "secretmanager/"+slug+".yaml", strings.ReplaceAll(clean, "example-case", slug))
+	}
+	report, err := scenario.Check(dir, fixtureEngine(t), runtime, 8)
+	if err != nil || len(report.Violations) != 0 || report.PerRPC["GetSecret"] != 8 {
+		t.Fatalf("check = %+v, %v", report, err)
+	}
+}
+
+func TestLoadCapsFileCount(t *testing.T) {
+	dir := t.TempDir()
+	for i := range scenario.MaxFiles + 1 {
+		put(t, dir, fmt.Sprintf("secretmanager/case-%04d.yaml", i), "{}\n")
+	}
+	if _, _, err := scenario.Load(dir); err == nil || !strings.Contains(err.Error(), "more than 1000") {
+		t.Fatalf("load error = %v", err)
 	}
 }
 

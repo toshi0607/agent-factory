@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
+	"github.com/toshi0607/agent-factory/internal/factorystate"
 	"github.com/toshi0607/agent-factory/internal/policy"
 	"github.com/toshi0607/agent-factory/internal/recording"
 	"github.com/toshi0607/agent-factory/internal/scenario"
@@ -23,7 +24,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: corpus <check|split|double|fetch-holdout|publish-recordings> [flags]")
+		fmt.Fprintln(stderr, "usage: corpus <check|split|index|double|fetch-holdout|publish-recordings> [flags]")
 		return 1
 	}
 	flags := flag.NewFlagSet("corpus "+args[0], flag.ContinueOnError)
@@ -35,7 +36,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "check":
 		dir := flags.String("scenarios", "", "scenario directory")
 		file := flags.String("policy", "", "policy file")
-		minimum := flags.Int("min-per-rpc", 7, "minimum scenarios per represented RPC")
+		minimum := flags.Int("min-per-rpc", 8, "minimum scenarios per represented RPC; a positive value also checks the split")
 		if err := parse(flags, args[1:], dir, file); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -56,6 +57,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		result, err = split(*dir, *training, *holdout)
+	case "index":
+		dir := flags.String("dir", "", "holdout scenario directory")
+		if err := parse(flags, args[1:], dir); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		var files int
+		files, err = factorystate.WriteHoldoutIndex(*dir)
+		result = struct {
+			Files int `json:"files"`
+		}{files}
 	case "double":
 		a := flags.String("a", "", "pass 1 recordings directory")
 		b := flags.String("b", "", "pass 2 recordings directory")

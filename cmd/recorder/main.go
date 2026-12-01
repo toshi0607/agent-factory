@@ -30,7 +30,7 @@ const policyPath = "/etc/factory/policy.yaml"
 type options struct {
 	addr, scenarios, out, projectNumber, recorderAccount string
 	vars                                                 scenario.Variables
-	pass                                                 int
+	pass, reservedRead, reservedWrite                    int
 	interval                                             time.Duration
 }
 
@@ -40,14 +40,28 @@ type refusal struct {
 	Reason   string `json:"reason"`
 }
 
+// transient identifies a step whose result came from the transport or the
+// gateway rather than from the service.
+type transient struct {
+	Scenario string `json:"scenario"`
+	Step     string `json:"step"`
+	Code     string `json:"code"`
+}
+
 type report struct {
 	Scenarios  int            `json:"scenarios"`
 	Recorded   int            `json:"recorded"`
 	Refused    []refusal      `json:"refused"`
+	Transient  []transient    `json:"transient"`
+	Invalid    []refusal      `json:"invalid"`
 	Residual   int            `json:"residual"`
 	Swept      int            `json:"swept"`
 	Incomplete bool           `json:"incomplete"`
 	Calls      map[string]int `json:"calls"`
+}
+
+func newReport(calls map[string]int) report {
+	return report{Refused: []refusal{}, Transient: []transient{}, Invalid: []refusal{}, Calls: calls}
 }
 
 var projectNumberPattern = regexp.MustCompile(`^[1-9][0-9]{5,19}$`)
@@ -73,9 +87,11 @@ func parseOptions(args []string) (options, bool) {
 	flags.StringVar(&opts.recorderAccount, "recorder-account", "", "recording service account email")
 	pass := flags.String("pass", "", "recording pass")
 	flags.DurationVar(&opts.interval, "interval", 200*time.Millisecond, "pause between RPCs")
+	flags.IntVar(&opts.reservedRead, "reserved-read", 0, "reserved Secret Manager reads")
+	flags.IntVar(&opts.reservedWrite, "reserved-write", 0, "reserved Secret Manager writes")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || opts.addr == "" || opts.scenarios == "" || opts.out == "" ||
 		!projectNumberPattern.MatchString(opts.projectNumber) || opts.recorderAccount == "" ||
-		(*pass != "1" && *pass != "2") || opts.interval < 0 {
+		(*pass != "1" && *pass != "2") || opts.interval < 0 || opts.reservedRead < 1 || opts.reservedWrite < 1 {
 		return opts, false
 	}
 	opts.pass = int((*pass)[0] - '0')
@@ -84,7 +100,8 @@ func parseOptions(args []string) (options, bool) {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, checkIsolation func(context.Context) clientisolation.Result, policyFile string, dialOptions ...grpc.DialOption) int {
-	result := report{Refused: []refusal{}, Calls: map[string]int{"total": 0}, Incomplete: true}
+	result := newReport(map[string]int{"total": 0})
+	result.Incomplete = true
 	opts, ok := parseOptions(args)
 	if !ok {
 		fmt.Fprintln(stderr, "recorder: invalid flags")
@@ -103,7 +120,8 @@ func record(ctx context.Context, opts options, stderr io.Writer, policyFile stri
 	categories, calls := callCategories(policyFile)
 	r := recorder{
 		options: opts, categories: categories, modules: moduleVersions(),
-		result: report{Refused: []refusal{}, Calls: calls},
+		reserved: map[string]int{"sm-read": opts.reservedRead, "sm-write": opts.reservedWrite},
+		result:   newReport(calls),
 		redactor: recording.NewRedactor(map[string]string{
 			opts.vars.Project:    recording.ExampleProject,
 			opts.projectNumber:   recording.ExampleProjectNumber,
@@ -119,10 +137,16 @@ func record(ctx context.Context, opts options, stderr io.Writer, policyFile stri
 		r.result.Incomplete = true
 		return r.result
 	}
+	if categories == nil {
+		fmt.Fprintln(stderr, "recorder: could not read the call categories needed for the budget")
+		r.result.Incomplete = true
+		return r.result
+	}
 	slices.SortFunc(scenarios, func(a, b scenario.Scenario) int { return cmp.Compare(a.Name, b.Name) })
 	defaults := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithNoProxy(), grpc.WithDisableServiceConfig(), grpc.WithDisableRetry(),
+		grpc.WithStatsHandler(statusTracker{}),
 	}
 	conn, err := grpc.NewClient(opts.addr, append(defaults, dialOptions...)...)
 	if err != nil {
@@ -134,14 +158,16 @@ func record(ctx context.Context, opts options, stderr io.Writer, policyFile stri
 	r.conn = conn
 	for _, s := range scenarios {
 		if ctx.Err() != nil {
-			r.result.Incomplete = true
+			r.stop()
 			break
 		}
 		r.recordScenario(ctx, s)
-		if r.result.Incomplete {
-			fmt.Fprintln(stderr, "recorder: run incomplete")
+		if r.stopped {
 			break
 		}
+	}
+	if r.result.Incomplete {
+		fmt.Fprintln(stderr, "recorder: run incomplete")
 	}
 	return r.result
 }

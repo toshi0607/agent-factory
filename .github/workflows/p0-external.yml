@@ -328,7 +328,8 @@ jobs:
           fi
           mkdir -m 0700 "$private/recordings"
           sudo chown 65534:65534 "$private/recordings"
-          timeout --signal=TERM --kill-after=10 900 docker run --name p0-ext-client --network p0-ext-net \
+          # The recorder needs up to 60 seconds after SIGTERM for cleanup and its sweep.
+          timeout --signal=TERM --kill-after=75 900 docker run --name p0-ext-client --network p0-ext-net \
             --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
             --pids-limit 64 --memory 256m --log-driver=none --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
             --mount type=bind,source="$RUNNER_TEMP/bin/recorder",target=/opt/factory/recorder,readonly \
@@ -337,12 +338,14 @@ jobs:
             --mount type=bind,source="$private/recordings",target=/out \
             "$CHECK_IMAGE" /opt/factory/recorder -addr gateway:8443 -scenarios /scenarios -out /out \
             -project "$RECORD_PROJECT" -project-number "$RECORD_PROJECT_NUMBER" -run "$RUN_PREFIX" \
-            -test-member "$TEST_MEMBER" -recorder-account "$RECORDER_ACCOUNT" -pass "$PASS" 2>/dev/null \
+            -test-member "$TEST_MEMBER" -recorder-account "$RECORDER_ACCOUNT" -pass "$PASS" \
+            -reserved-read "$RESERVED_READ" -reserved-write "$RESERVED_WRITE" 2>/dev/null \
             | head -c 1048576 > "$private/report.json"
       - name: Stop and remove the containers
         if: always() && steps.reserve.outputs.reserved == 'true'
         env:
           MODE: ${{ inputs.mode }}
+          SCENARIO_SET: ${{ inputs.scenario_set }}
         run: |
           set -euo pipefail
           if [[ "$MODE" == record ]]; then
@@ -371,16 +374,25 @@ jobs:
           out="$RUNNER_TEMP/gateway-out"
           if [[ -d "$out" && ! -L "$out" ]]; then
             sudo chown -R "$(id -u):$(id -g)" "$out"
-            for name in audit.jsonl summary.json; do
-              if [[ -f "$out/$name" && ! -L "$out/$name" ]]; then
-                if [[ "$MODE" == record && "$name" == audit.jsonl ]]; then
-                  # Reconcile uses the original. Resource names can identify holdout scenarios.
-                  jq -Rc 'fromjson? | del(.resources)' "$out/$name" > "$RUNNER_TEMP/external/$name" 2>/dev/null
-                else
-                  cp -- "$out/$name" "$RUNNER_TEMP/external/$name"
-                fi
+            if [[ -f "$out/summary.json" && ! -L "$out/summary.json" ]]; then
+              cp -- "$out/summary.json" "$RUNNER_TEMP/external/summary.json"
+            fi
+            audit="$out/audit.jsonl"
+            if [[ -f "$audit" && ! -L "$audit" ]]; then
+              if [[ "$MODE" != record ]]; then
+                cp -- "$audit" "$RUNNER_TEMP/external/audit.jsonl"
+              elif [[ "$SCENARIO_SET" == training ]]; then
+                # Reconcile and publication use the original. Holdout artifacts get no per-call audit.
+                jq -Rc 'fromjson? | del(.resources)' "$audit" > "$RUNNER_TEMP/external/audit.jsonl" 2>/dev/null
               fi
-            done
+            fi
+            if [[ "$MODE" == record && -f "$audit" && ! -L "$audit" ]]; then
+              # The audit event records the hash of the original that reconcile reads.
+              sum="$(sha256sum -- "$audit")"
+              lines="$(wc -l < "$audit")"
+              jq -n --arg sha256 "${sum%% *}" --argjson lines "$lines" '{sha256: $sha256, lines: $lines}' \
+                > "$RUNNER_TEMP/external/audit-digest.json"
+            fi
           fi
       - name: Settle the reservation
         if: always() && steps.reserve.outputs.reserved == 'true'
@@ -396,6 +408,7 @@ jobs:
         if: always() && steps.reserve.outputs.reserved == 'true'
         env:
           MODE: ${{ inputs.mode }}
+          SCENARIO_SET: ${{ inputs.scenario_set }}
           FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
           FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_ext_state_service_account }}
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
@@ -420,7 +433,22 @@ jobs:
               exec "$RUNNER_TEMP/bin/session" state stop -reason "external reconcile mismatch" -stage external -work-id "$WORK_ID"
             )
           fi
-          if [[ "$MODE" == record && -f "$result" ]]; then
+          if [[ "$MODE" == record && "$SCENARIO_SET" == holdout && -f "$result" ]]; then
+            # Holdout artifacts keep only the outcome and counts.
+            jq '
+              def number: if type == "number" then . else null end;
+              def size: if type == "array" then length else null end;
+              {
+                outcome: (.outcome | if type == "string" then . else null end),
+                expected: (.expected | number), actual: (.actual | number), polls: (.polls | number),
+                missing_in_cloud_logs: (.missing_in_cloud_logs | size),
+                unexpected_in_cloud_logs: (.unexpected_in_cloud_logs | size),
+                leftover_resources: (.leftover_resources | size),
+                unreconciled_forwarded: (.unreconciled_forwarded | size),
+                unfinished_intents: (.unfinished_intents | size)
+              }
+            ' "$result" > "$RUNNER_TEMP/external/reconcile.json" 2>/dev/null
+          elif [[ "$MODE" == record && -f "$result" ]]; then
             jq '
               .missing_in_cloud_logs |= ((. // []) | map(del(.resource))) |
               .unexpected_in_cloud_logs |= ((. // []) | map(del(.resource))) |
@@ -457,10 +485,12 @@ jobs:
             def count: type == "number" and . >= 0 and floor == .;
             select(length == 1) | .[0] |
             select((.scenarios | count) and (.recorded | count) and (.residual | count) and
-                   (.swept | count) and (.incomplete | type == "boolean") and (.refused | type == "array")) |
-            {scenarios, recorded, residual, swept, incomplete, refused: (.refused | length)}
+                   (.swept | count) and (.incomplete | type == "boolean") and (.refused | type == "array") and
+                   (.transient | type == "array") and (.invalid | type == "array")) |
+            {scenarios, recorded, residual, swept, incomplete, refused: (.refused | length),
+             transient: (.transient | length), invalid: (.invalid | length)}
           ' "$private/report.json" > "$private/counts.json" 2>/dev/null; then
-            printf '%s\n' '{"recorded":0,"refused":0,"residual":0,"swept":0,"incomplete":true}' > "$dir/client.json"
+            printf '%s\n' '{"recorded":0,"refused":0,"transient":0,"invalid":0,"residual":0,"swept":0,"incomplete":true}' > "$dir/client.json"
             printf 'Recorder report unavailable\n' >&2
             exit 1
           fi
@@ -487,7 +517,8 @@ jobs:
             done
           fi
           "$RUNNER_TEMP/bin/corpus" publish-recordings -corpus-name "$CORPUS_NAME" -scenario-set "$SCENARIO_SET" \
-            -pass "$PASS" -dir "$recordings" -report "$private/report.json" > "$dir/uploaded.json"
+            -pass "$PASS" -dir "$recordings" -report "$private/report.json" \
+            -gateway-audit "$RUNNER_TEMP/gateway-out/audit.jsonl" > "$dir/uploaded.json"
       - name: Summarize the external calls
         if: always() && steps.reserve.outputs.reserved == 'true'
         env:
@@ -508,6 +539,8 @@ jobs:
               printf '### P0 external recordings\n\n'
               count 'recorded' client.json '.recorded'
               count 'refused' client.json '.refused | if type == "array" then length else . end'
+              count 'transient' client.json '.transient | if type == "array" then length else . end'
+              count 'invalid' client.json '.invalid | if type == "array" then length else . end'
               count 'residual' client.json '.residual'
               count 'swept' client.json '.swept'
               count 'incomplete' client.json 'if .incomplete == false then 0 else 1 end'
@@ -545,6 +578,7 @@ jobs:
           name: p0-external
           path: |
             ${{ runner.temp }}/external/audit.jsonl
+            ${{ runner.temp }}/external/audit-digest.json
             ${{ runner.temp }}/external/summary.json
             ${{ runner.temp }}/external/reservation.json
             ${{ runner.temp }}/external/client.json

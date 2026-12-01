@@ -1,19 +1,23 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	smpb "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	rpccode "google.golang.org/genproto/googleapis/rpc/code"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/dynamicpb"
@@ -27,18 +31,45 @@ import (
 const secretManagerService = "google.cloud.secretmanager.v1.SecretManagerService"
 
 var (
-	errResidual = errors.New("residual identifier")
-	errRefused  = errors.New("scenario refused")
+	errResidual  = errors.New("residual identifier")
+	errRefused   = errors.New("scenario refused")
+	errTransient = errors.New("transport or gateway failure")
+	errInvalid   = errors.New("scenario request or result could not be encoded")
+	errStopped   = errors.New("run stopped")
+
+	// callLimit bounds each RPC. cleanupLimit bounds the cleanup and sweep that
+	// still run after the run context is cancelled.
+	callLimit    = 45 * time.Second
+	cleanupLimit = 60 * time.Second
+)
+
+// These codes describe the transport, the gateway, or quota rather than the
+// behavior under test, so a scenario that receives one is not recorded.
+var transientCodes = map[codes.Code]bool{
+	codes.Unavailable: true, codes.DeadlineExceeded: true, codes.ResourceExhausted: true, codes.Canceled: true,
+}
+
+const (
+	reasonRequest = "request could not be built"
+	reasonResult  = "result could not be encoded"
 )
 
 type recorder struct {
 	options
 	conn       *grpc.ClientConn
 	categories map[string]string
+	reserved   map[string]int
 	modules    map[string]string
 	redactor   *recording.Redactor
 	result     report
 	called     bool
+	stopped    bool
+}
+
+// stop ends the run after the current scenario and marks it incomplete.
+func (r *recorder) stop() {
+	r.stopped = true
+	r.result.Incomplete = true
 }
 
 func (r *recorder) recordScenario(ctx context.Context, s scenario.Scenario) {
@@ -47,9 +78,13 @@ func (r *recorder) recordScenario(ctx context.Context, s scenario.Scenario) {
 		r.result.Residual++
 		return
 	}
+	if !r.affordable(s) {
+		r.stop()
+		return
+	}
 	out := filepath.Join(r.out, filepath.FromSlash(s.Name)+".jsonl")
 	if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
-		r.result.Incomplete = true
+		r.stop()
 		return
 	}
 	err := delivery.WriteNew(out, func(dst io.Writer) error {
@@ -59,49 +94,92 @@ func (r *recorder) recordScenario(ctx context.Context, s scenario.Scenario) {
 		if err != nil {
 			return err
 		}
-		responses := make(map[string]proto.Message)
-		var failed error
-		for _, group := range []struct {
-			steps   []scenario.Step
-			cleanup bool
-		}{{s.Steps, false}, {s.Cleanup, true}} {
-			for _, step := range group.steps {
-				line, err := r.execute(ctx, s.Name, step, responses)
-				switch {
-				case err != nil && failed == nil:
-					failed = err
-				case failed == nil:
-					line.Cleanup = group.cleanup
-					failed = writer.WriteStep(line)
-					if failed != nil && !errors.Is(failed, errResidual) {
-						r.result.Incomplete = true
-					}
-				}
-				if err != nil && !errors.Is(err, errRefused) {
-					r.result.Incomplete = true
-				}
-				if failed != nil && !group.cleanup {
-					break
-				}
-			}
-		}
-		if !r.sweep(ctx, s.Name) || ctx.Err() != nil {
-			r.result.Incomplete = true
-		}
-		if r.result.Incomplete && failed == nil {
-			return errors.New("incomplete scenario")
-		}
-		return failed
+		return r.runScenario(ctx, s, writer)
 	})
 	switch {
 	case err == nil:
 		r.result.Recorded++
 	case errors.Is(err, errResidual):
 		r.result.Residual++
-	case errors.Is(err, errRefused):
+	case errors.Is(err, errRefused), errors.Is(err, errTransient), errors.Is(err, errInvalid), errors.Is(err, errStopped):
 	default:
-		r.result.Incomplete = true
+		r.stop()
 	}
+}
+
+// runScenario executes the steps until the first failure, then every cleanup
+// step and the sweep. It returns nil only when every line was written.
+func (r *recorder) runScenario(ctx context.Context, s scenario.Scenario, writer *recording.Writer) error {
+	active := ctx
+	cancel := context.CancelFunc(func() {})
+	defer func() { cancel() }()
+	// After cancellation, finish the cleanup and sweep on a fresh, bounded context.
+	detach := func() {
+		if active == ctx && ctx.Err() != nil {
+			active, cancel = context.WithTimeout(context.WithoutCancel(ctx), cleanupLimit)
+		}
+	}
+	responses := make(map[string]proto.Message)
+	var failed error
+	for _, group := range []struct {
+		steps   []scenario.Step
+		cleanup bool
+	}{{s.Steps, false}, {s.Cleanup, true}} {
+		for _, step := range group.steps {
+			if failed != nil && !group.cleanup {
+				break
+			}
+			if group.cleanup {
+				detach()
+			}
+			line, err := r.execute(active, s.Name, step, responses)
+			if err != nil {
+				failed = cmp.Or(failed, err)
+				continue
+			}
+			if failed == nil {
+				line.Cleanup = group.cleanup
+				failed = writer.WriteStep(line)
+			}
+		}
+	}
+	detach()
+	swept := r.sweep(active, s.Name)
+	if !swept && active == ctx && ctx.Err() != nil {
+		// The cancellation arrived during the sweep. Repeat it on a fresh context.
+		detach()
+		swept = r.sweep(active, s.Name)
+	}
+	if !swept {
+		r.stop()
+	}
+	if failed == nil && r.stopped {
+		return errStopped
+	}
+	return failed
+}
+
+// affordable reports whether the remaining reservation covers every step and
+// cleanup call of s plus the sweep: one list and one delete per CreateSecret.
+func (r *recorder) affordable(s scenario.Scenario) bool {
+	need := make(map[string]int)
+	for _, step := range slices.Concat(s.Steps, s.Cleanup) {
+		need[r.category(step.RPC)]++
+		if step.RPC == secretManagerService+"/CreateSecret" {
+			need[r.category(secretManagerService+"/DeleteSecret")]++
+		}
+	}
+	need[r.category(secretManagerService+"/ListSecrets")]++
+	for category, n := range need {
+		if r.result.Calls[category]+n > r.reserved[category] {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *recorder) category(rpc string) string {
+	return callCategory(r.categories[rpc], r.categories != nil)
 }
 
 func (r *recorder) execute(ctx context.Context, name string, step scenario.Step, responses map[string]proto.Message) (recording.Step, error) {
@@ -112,23 +190,31 @@ func (r *recorder) execute(ctx context.Context, name string, step scenario.Step,
 		return line, nil
 	}
 	if err != nil {
-		return line, err
+		return line, r.invalid(name, step.ID, reasonRequest)
 	}
 	line.Request, err = recording.MarshalProto(req)
 	if err != nil {
-		return line, err
+		return line, r.invalid(name, step.ID, reasonRequest)
 	}
 	method, err := scenario.Method(step.RPC)
 	if err != nil {
-		return line, err
+		return line, r.invalid(name, step.ID, reasonRequest)
 	}
 	res := dynamicpb.NewMessage(method.Output())
-	err = r.invoke(ctx, step.RPC, req, res)
+	received, err := r.invoke(ctx, step.RPC, req, res)
 	if ctx.Err() != nil {
-		return line, ctx.Err()
+		r.stop()
+		return line, errStopped
 	}
 	if r.refused(name, step.ID, err) {
 		return line, errRefused
+	}
+	if err != nil && (!received || transientCodes[status.Code(err)]) {
+		r.result.Incomplete = true
+		r.result.Transient = append(r.result.Transient, transient{
+			r.safe(name), r.safe(step.ID), rpccode.Code(status.Code(err)).String(),
+		})
+		return line, errTransient
 	}
 	if err != nil {
 		got := status.Convert(err)
@@ -138,7 +224,7 @@ func (r *recorder) execute(ctx context.Context, name string, step scenario.Step,
 		for _, detail := range got.Proto().GetDetails() {
 			raw, err := recording.MarshalProto(detail)
 			if err != nil {
-				return line, err
+				return line, r.invalid(name, step.ID, reasonResult)
 			}
 			line.Error.Details = append(line.Error.Details, raw)
 		}
@@ -146,27 +232,40 @@ func (r *recorder) execute(ctx context.Context, name string, step scenario.Step,
 	}
 	responses[step.ID] = res
 	line.Response, err = recording.MarshalProto(res)
-	return line, err
+	if err != nil {
+		return line, r.invalid(name, step.ID, reasonResult)
+	}
+	return line, nil
 }
 
-func (r *recorder) invoke(ctx context.Context, rpc string, req, res proto.Message) error {
+// invalid lists a scenario that failed locally. The fixed reason keeps error
+// text, which can quote request values, out of the report.
+func (r *recorder) invalid(name, step, reason string) error {
+	r.result.Invalid = append(r.result.Invalid, refusal{r.safe(name), r.safe(step), reason})
+	return errInvalid
+}
+
+// invoke reports whether the call received a gRPC status from the server.
+func (r *recorder) invoke(ctx context.Context, rpc string, req, res proto.Message) (bool, error) {
 	if r.called && r.interval > 0 {
 		timer := time.NewTimer(r.interval)
 		defer timer.Stop()
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	r.called = true
-	r.result.Calls[callCategory(r.categories[rpc], r.categories != nil)]++
-	call, cancel := context.WithTimeout(ctx, 45*time.Second)
+	r.result.Calls[r.category(rpc)]++
+	var received atomic.Bool
+	call, cancel := context.WithTimeout(context.WithValue(ctx, statusKey{}, &received), callLimit)
 	defer cancel()
-	return r.conn.Invoke(call, "/"+rpc, req, res)
+	err := r.conn.Invoke(call, "/"+rpc, req, res)
+	return received.Load(), err
 }
 
 func callCategory(name string, byCategory bool) string {
@@ -189,21 +288,23 @@ func (r *recorder) refused(name, step string, err error) bool {
 		return false
 	}
 	reason = strings.TrimSpace(reason)
+	// Budget exhaustion and gateway-side refusals end the run.
 	if got.Code() != codes.PermissionDenied || strings.HasPrefix(reason, "job-budget:") ||
 		reason == "job-budget" || reason == "audit" || reason == "upstream" {
-		r.result.Incomplete = true
+		r.stop()
 	}
-	// Refusal text is report metadata. Keep identifiers out of it as well.
-	safe := func(value string) string {
-		data, _ := json.Marshal(value)
-		out, err := r.redactor.Redact(data)
-		if err != nil || r.redactor.Residual(out) || json.Unmarshal(out, &value) != nil {
-			return "[redacted]"
-		}
-		return value
-	}
-	r.result.Refused = append(r.result.Refused, refusal{safe(name), safe(step), safe(reason)})
+	r.result.Refused = append(r.result.Refused, refusal{r.safe(name), r.safe(step), r.safe(reason)})
 	return true
+}
+
+// safe keeps identifiers out of report metadata.
+func (r *recorder) safe(value string) string {
+	data, _ := json.Marshal(value)
+	out, err := r.redactor.Redact(data)
+	if err != nil || r.redactor.Residual(out) || json.Unmarshal(out, &value) != nil {
+		return "[redacted]"
+	}
+	return value
 }
 
 func (r *recorder) sweep(ctx context.Context, scenarioName string) bool {
@@ -212,7 +313,7 @@ func (r *recorder) sweep(ctx context.Context, scenarioName string) bool {
 	req := &smpb.ListSecretsRequest{Parent: parent, Filter: "name:" + prefix, PageSize: 100}
 	for range 5 {
 		res := new(smpb.ListSecretsResponse)
-		err := r.invoke(ctx, secretManagerService+"/ListSecrets", req, res)
+		_, err := r.invoke(ctx, secretManagerService+"/ListSecrets", req, res)
 		if r.refused(scenarioName, "sweep-list", err) || err != nil {
 			return false
 		}
@@ -233,7 +334,7 @@ func (r *recorder) sweep(ctx context.Context, scenarioName string) bool {
 				!validID || strings.Contains(id, "/") {
 				return false
 			}
-			err := r.invoke(ctx, secretManagerService+"/DeleteSecret", &smpb.DeleteSecretRequest{
+			_, err := r.invoke(ctx, secretManagerService+"/DeleteSecret", &smpb.DeleteSecretRequest{
 				Name: parent + "/" + path,
 			}, new(emptypb.Empty))
 			if r.refused(scenarioName, "sweep-delete", err) {
@@ -267,3 +368,26 @@ func (w redactedWriter) Write(line []byte) (int, error) {
 	}
 	return len(line), nil
 }
+
+type statusKey struct{}
+
+// statusTracker distinguishes a server's gRPC status from a local failure.
+type statusTracker struct{}
+
+func (statusTracker) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (statusTracker) HandleRPC(ctx context.Context, event stats.RPCStats) {
+	if _, ok := event.(*stats.InTrailer); ok {
+		if received, ok := ctx.Value(statusKey{}).(*atomic.Bool); ok {
+			received.Store(true)
+		}
+	}
+}
+
+func (statusTracker) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (statusTracker) HandleConn(context.Context, stats.ConnStats) {}

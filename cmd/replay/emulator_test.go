@@ -2,12 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	sm "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"google.golang.org/grpc"
 )
 
@@ -102,5 +106,104 @@ while :; do /bin/sleep 0.02; done
 	}
 	if elapsed := time.Since(started); elapsed < grace {
 		t.Fatalf("termination took %s, expected the %s grace period", elapsed, grace)
+	}
+}
+
+func TestStartProcessUsesMinimalEnvironment(t *testing.T) {
+	t.Setenv("REPLAY_TEST_PRIVATE", "private-value")
+	binary := script(t, `env > "$0.env"
+printf 'google-cloud-emulator listening on 127.0.0.1:1234\n'
+while :; do /bin/sleep 0.02; done
+`)
+	_, stop, err := startProcess(binary, 2*time.Second, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(readFile(t, binary+".env")), "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		env[key] = value
+	}
+	for key := range env {
+		switch key {
+		case "PATH", "HOME", "TMPDIR", "PWD", "OLDPWD", "SHLVL", "_":
+		default:
+			t.Errorf("unexpected variable %s in the emulator environment", key)
+		}
+	}
+	if env["PATH"] != os.Getenv("PATH") || env["HOME"] == "" || env["HOME"] == os.Getenv("HOME") || env["TMPDIR"] != env["HOME"] {
+		t.Fatalf("environment = %v", env)
+	}
+	if _, err := os.Stat(env["HOME"]); !os.IsNotExist(err) {
+		t.Fatalf("temporary home remains after stop: %v", err)
+	}
+}
+
+func TestStartProcessKillsProcessGroup(t *testing.T) {
+	binary := script(t, `(trap '' TERM; while :; do /bin/sleep 0.02; done) &
+printf '%s' "$!" > "$0.child"
+trap 'exit 0' TERM
+printf 'google-cloud-emulator listening on 127.0.0.1:1234\n'
+while :; do /bin/sleep 0.02; done
+`)
+	_, stop, err := startProcess(binary, 2*time.Second, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := strconv.Atoi(readFile(t, binary+".child"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(2 * time.Second); syscall.Kill(child, 0) == nil; {
+		if time.Now().After(deadline) {
+			syscall.Kill(child, syscall.SIGKILL)
+			t.Fatal("a process started by the emulator survived stop")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestReplayInterruptStopsEmulator(t *testing.T) {
+	f := newFixture(t)
+	for _, slug := range []string{"first", "second"} {
+		f.add(t, slug, "GetSecret", strings.ReplaceAll(getScenario, "%[1]s", slug), false, result("fetch", "GetSecret", "{}"))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	starts, stops := 0, 0
+	start := func(string) (*grpc.ClientConn, func() error, error) {
+		starts++
+		conn, stopServer, err := serve(t, secretServer{get: func(*sm.GetSecretRequest) (*sm.Secret, error) {
+			cancel()
+			return &sm.Secret{}, nil
+		}})
+		return conn, func() error { stops++; return stopServer() }, err
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runContext(ctx, f.args("holdout"), &stdout, &stderr, start); code != 2 || starts != 1 || stops != 1 {
+		t.Fatalf("exit %d, starts %d, stops %d, stderr %q", code, starts, stops, &stderr)
+	}
+	if !strings.HasPrefix(stderr.String(), "tool errors: ") || strings.Count(stderr.String(), "\n") != 1 {
+		t.Fatalf("holdout stderr = %q", &stderr)
+	}
+}
+
+func TestStartProcessRelativeBinary(t *testing.T) {
+	binary := script(t, `printf 'google-cloud-emulator listening on 127.0.0.1:1234\n'
+while :; do /bin/sleep 0.02; done
+`)
+	t.Chdir(filepath.Dir(filepath.Dir(binary)))
+	_, stop, err := startProcess("./"+filepath.Join(filepath.Base(filepath.Dir(binary)), "emulator"), 2*time.Second, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -60,6 +60,13 @@ var (
 	idPattern   = regexp.MustCompile(`^[a-z0-9-]+$`)
 )
 
+const (
+	// MaxFiles is the largest number of scenario files that Load reads.
+	MaxFiles = 1000
+	// MaxFileSize is the largest scenario file in bytes.
+	MaxFileSize = 64 << 10
+)
+
 func serviceDescriptor(name string) protoreflect.ServiceDescriptor {
 	desc, _ := protoregistry.GlobalFiles.FindDescriptorByName(protoreflect.FullName(name))
 	service, _ := desc.(protoreflect.ServiceDescriptor)
@@ -104,6 +111,7 @@ func load(dir, start string, checkStep func(Step, func(string, string, string)))
 	scenarios := []Scenario{}
 	violations := []Violation{}
 	names := make(map[string]string)
+	files := 0
 	root := os.DirFS(dir)
 	visit := func(file string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -115,6 +123,9 @@ func load(dir, start string, checkStep func(Step, func(string, string, string)))
 		ext := path.Ext(file)
 		if entry.IsDir() || (!strings.EqualFold(ext, ".yaml") && !strings.EqualFold(ext, ".yml")) {
 			return nil
+		}
+		if files++; files > MaxFiles {
+			return fmt.Errorf("more than %d scenario files", MaxFiles)
 		}
 		s := Scenario{Path: file}
 		expected := strings.TrimSuffix(file, ext)
@@ -134,9 +145,14 @@ func load(dir, start string, checkStep func(Step, func(string, string, string)))
 			scenarios = append(scenarios, s)
 			return nil
 		}
-		data, err := fs.ReadFile(root, file)
+		data, err := readLimited(root, file)
 		if err != nil {
 			return err
+		}
+		if len(data) > MaxFileSize {
+			report("", "size", fmt.Sprintf("scenario files are limited to %d bytes", MaxFileSize))
+			scenarios = append(scenarios, s)
+			return nil
 		}
 		sum := sha256.Sum256(data)
 		s.SHA256 = hex.EncodeToString(sum[:])
@@ -176,6 +192,16 @@ func load(dir, start string, checkStep func(Step, func(string, string, string)))
 		err = visit(start, fs.FileInfoToDirEntry(info), nil)
 	}
 	return scenarios, violations, err
+}
+
+// readLimited reads at most one byte past MaxFileSize so oversized files are detectable.
+func readLimited(root fs.FS, file string) ([]byte, error) {
+	f, err := root.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, MaxFileSize+1))
 }
 
 func (s *Scenario) validate(service, slug string, report func(string, string, string),

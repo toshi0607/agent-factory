@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 )
@@ -204,6 +205,8 @@ func (f *inputs) reflect() (string, []event) {
 	return decision.string("work_id"), []event{{"reflected", fields}}
 }
 
+var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 type externalRun struct {
 	mode, scenarioSet, pass string
 }
@@ -229,7 +232,20 @@ func (f *inputs) external() (string, []event) {
 	summary, _ := f.json("summary", "p0-external/summary.json")
 	reservation, _ := f.json("reservation", "p0-external/reservation.json")
 	reconcile, _ := f.json("reconcile", "p0-external/reconcile.json")
-	hash := f.hash("gateway_audit", "p0-external/audit.jsonl")
+	var hash string
+	var digest object
+	if f.externalRun.mode == "record" {
+		// The record-mode artifact holds at most a stripped audit copy. The
+		// digest file carries the hash of the original that reconcile read.
+		digest, _ = f.json("gateway_audit", "p0-external/audit-digest.json")
+		if sum := digest.string("sha256"); sha256Hex.MatchString(sum) {
+			hash = sum
+		} else if digest != nil {
+			f.unavailable("gateway_audit", errors.New("invalid audit digest"))
+		}
+	} else {
+		hash = f.hash("gateway_audit", "p0-external/audit.jsonl")
+	}
 	if summary == nil && reservation == nil && reconcile == nil && hash == "" {
 		return "", nil
 	}
@@ -262,12 +278,17 @@ func (f *inputs) external() (string, []event) {
 	case "match", "mismatch", "incomplete":
 		fields["outcome"] = outcome
 	}
+	// Holdout artifacts reduce the reconcile arrays to counts.
 	var leftovers []json.RawMessage
+	var leftoverCount *uint64
 	if json.Unmarshal(reconcile["leftover_resources"], &leftovers) == nil {
 		fields["leftover_resources"] = len(leftovers)
+	} else if json.Unmarshal(reconcile["leftover_resources"], &leftoverCount) == nil && leftoverCount != nil {
+		fields["leftover_resources"] = *leftoverCount
 	}
 	if hash != "" {
 		fields["audit_sha256"] = hash
+		copyFields[uint64](fields, object{"audit_lines": digest["lines"]}, "audit_lines")
 	}
 	return summary.string("work_id"), []event{{"external", fields}}
 }

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"google.golang.org/grpc/grpclog"
 
@@ -39,7 +42,11 @@ type trainingMetrics struct {
 
 func main() {
 	grpclog.SetLoggerV2(grpclog.NewLoggerV2(io.Discard, io.Discard, io.Discard))
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	// On SIGINT or SIGTERM, replay stops the current emulator before exiting.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := runContext(ctx, os.Args[1:], os.Stdout, os.Stderr, startEmulator)
+	stop()
+	os.Exit(code)
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -47,6 +54,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func runWithStarter(args []string, stdout, stderr io.Writer, start emulatorStarter) int {
+	return runContext(context.Background(), args, stdout, stderr, start)
+}
+
+func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, start emulatorStarter) int {
 	var opts options
 	flags := flag.NewFlagSet("replay", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -73,7 +84,7 @@ func runWithStarter(args []string, stdout, stderr io.Writer, start emulatorStart
 		return 1
 	}
 
-	report := replay(opts, start)
+	report := replay(ctx, opts, start)
 	var output any = report
 	if opts.mode == "holdout" {
 		output = report.summary

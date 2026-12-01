@@ -4,7 +4,8 @@ The corpus commands use local files and linked protobuf descriptors.
 
 ## Scenarios
 
-Store one YAML file per scenario at `<dir>/<service>/<slug>.yaml`. The name
+Store one YAML file per scenario at `<dir>/<service>/<slug>.yaml`. A corpus
+directory holds at most 1,000 scenario files of up to 64 KiB each. The name
 must match the path without its extension. Slugs match `[a-z0-9-]{3,60}`.
 The `secretmanager` service maps to
 `google.cloud.secretmanager.v1.SecretManagerService`.
@@ -51,27 +52,43 @@ An unresolved step has `skipped` with the value
 `unresolved: <variable>`. Requests and responses use protojson with sorted
 object keys. Readers reject unknown fields.
 
+A recording contains only results that the service returned. The recorder
+writes no file for a scenario when a step or cleanup step gets
+`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, or `CANCELLED`, or
+fails without a gRPC status from the server, such as at the recorder's own
+call timeout. See [External-call stage](external.md#record-mode) for the
+report fields.
+
 Redaction replaces configured originals in JSON strings. The default
 replacements are `example-project`, `123456789012`,
 `test-member@example-project.iam.gserviceaccount.com`, and
-`recorder@example-project.iam.gserviceaccount.com`. Residual checks are
-case-insensitive.
+`recorder@example-project.iam.gserviceaccount.com`. The run prefix becomes
+`r0` (`recording.ExampleRun`), so secret IDs read `r0-<slug>-…`. Residual
+checks are case-insensitive.
 
 ## Commands
 
 ```sh
-corpus check -scenarios <dir> -policy <file> [-min-per-rpc 7]
+corpus check -scenarios <dir> -policy <file> [-min-per-rpc 8]
 corpus split -scenarios <dir> -training-out <dir> -holdout-out <dir>
+corpus index -dir <holdout-scenario-dir>
 corpus double -a <pass-1-dir> -b <pass-2-dir> -policy <file>
 ```
 
 - `check` reports the file count, violations, and per-RPC counts as JSON.
   It checks request types and runs the gateway policy against sample
   substitutions. A denied condition evaluated with response placeholders
-  includes that fact in the report. Violations exit 1.
+  includes that fact in the report. When `-min-per-rpc` is positive, each
+  RPC also needs at least 5 training and 2 holdout scenarios after `split`;
+  a shortfall is a `split` violation. The default of 8 is the smallest
+  group that meets both. Violations exit 1.
 - `split` copies each RPC's first `max(2, ceil(0.3*n))` scenarios by
   ascending SHA-256 of the scenario name into holdout, up to the group size.
   The remaining files go into training. It prints both counts as JSON.
+- `index` writes `INDEX.json` in the directory for the `fetch-holdout`
+  format described in [Factory state](state.md#corpus-objects). Every file
+  must be a regular `<service>/<slug>.yaml` file of up to 64 KiB, and the
+  directory can hold at most 1,000. It prints the file count as JSON.
 - `double` pairs scenarios and reports the first difference per unstable
   scenario, with at most five field diffs. It counts the matching prefix
   of steps against the longer recording in each pair. The match rate is
@@ -82,3 +99,65 @@ Two skipped steps match. Field diffs use proto paths such as
 `secrets[0].name` and `labels["key"]`. Repeated elements are order-sensitive.
 Opaque values listed in `compare.opaque` must keep a one-to-one mapping
 across steps. Opaque timestamps must also keep their relative ordering.
+
+## Operator procedure
+
+The operator uses their own credentials for these steps. The workflow
+accounts cannot list or overwrite corpus objects. Replace each `<...>`
+placeholder.
+
+1. Split the full scenario set and check it.
+
+   ```sh
+   corpus check -scenarios <all-scenarios> -policy policy/google-cloud-emulator.yaml
+   corpus split -scenarios <all-scenarios> -training-out <training-dir> -holdout-out <holdout-dir>
+   ```
+
+   Commit `<training-dir>` to the caller repository as `corpus/scenarios`.
+   Keep `<holdout-dir>` out of every repository.
+2. Index the holdout set.
+
+   ```sh
+   corpus index -dir <holdout-dir>
+   ```
+
+3. Upload the holdout files and the index to the corpus prefix. The index
+   must land at `corpus/<corpus_name>/holdout/scenarios/INDEX.json` and each
+   scenario at `corpus/<corpus_name>/holdout/scenarios/<service>/<slug>.yaml`.
+   List the prefix afterwards to confirm the layout.
+
+   ```sh
+   gcloud storage cp --recursive <holdout-dir>/* \
+     gs://<bucket>/corpus/<corpus_name>/holdout/scenarios/
+   ```
+
+4. After both record passes, read each run's manifest. Its `report` shows
+   whether the run was incomplete.
+
+   ```sh
+   gcloud storage cat \
+     gs://<bucket>/corpus/<corpus_name>/<scenario_set>/recordings/pass-<pass>/<run_id>-<run_attempt>/MANIFEST.json
+   ```
+
+5. Download only the service directories of each pass. `double` and
+   `replay` read every `.jsonl` file under their directories, so leave
+   `gateway-audit.jsonl` and `MANIFEST.json` out.
+
+   ```sh
+   mkdir -p <recordings>/pass-<pass>
+   gcloud storage cp --recursive \
+     gs://<bucket>/corpus/<corpus_name>/<scenario_set>/recordings/pass-<pass>/<run_id>-<run_attempt>/secretmanager \
+     <recordings>/pass-<pass>/
+   ```
+
+   Each file must end up at `<recordings>/pass-<pass>/secretmanager/<slug>.jsonl`.
+   `double` and `replay` reject files at any other depth.
+
+6. Compare the passes, then replay. Run holdout replay only where the
+   requirements in [Replay](replay.md#holdout-isolation) hold.
+
+   ```sh
+   corpus double -a <recordings>/pass-1 -b <recordings>/pass-2 -policy policy/google-cloud-emulator.yaml
+   replay -scenarios <holdout-dir> -recordings <recordings>/pass-2 \
+     -policy policy/google-cloud-emulator.yaml -emulator <binary> -mode holdout
+   ```

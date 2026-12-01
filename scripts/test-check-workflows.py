@@ -1,5 +1,6 @@
 """Offline regression tests for the external-call and reconciliation workflows."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -82,7 +83,20 @@ def mutations(source):
     recorder = "900 docker run --name p0-ext-client --network p0-ext-net"
     for change in ("--env GITHUB_TOKEN", "--network host", "--privileged"):
         yield f"recorder with {change}", replace(source, recorder, f"{recorder} {change}")
-    yield "recorder without timeout", replace(source, "timeout --signal=TERM --kill-after=10 900 docker run", "docker run")
+    yield "recorder without timeout", replace(source, "timeout --signal=TERM --kill-after=75 900 docker run", "docker run")
+    yield "recorder without cleanup grace", replace(source, "--kill-after=75 900", "--kill-after=10 900")
+    yield "recorder without reservations", replace(
+        source, ' \\\n            -reserved-read "$RESERVED_READ" -reserved-write "$RESERVED_WRITE" 2>/dev/null', " 2>/dev/null"
+    )
+    yield "holdout audit in artifact", replace(source, 'elif [[ "$SCENARIO_SET" == training ]]; then\n                # Reconcile', 'else\n                # Reconcile')
+    yield "second audit copy", replace(
+        source, '          printf \'0\\n\' > "$dir/uploaded.json"\n',
+        '          printf \'0\\n\' > "$dir/uploaded.json"\n          cp -- "$RUNNER_TEMP/gateway-out/audit.jsonl" "$RUNNER_TEMP/external/audit.jsonl"\n',
+    )
+    yield "audit copy outside the pinned block", replace(
+        source, '              count \'uploaded objects\' uploaded.json \'.\'\n',
+        '              count \'uploaded objects\' uploaded.json \'.\'\n              cat "$RUNNER_TEMP/external/audit.jsonl" >&2\n',
+    )
     yield "recorder without stdout cap", replace(
         source, '| head -c 1048576 > "$private/report.json"', '> "$private/report.json"'
     )
@@ -323,6 +337,7 @@ git() {
     (recordings / "secretmanager/case-one.jsonl").write_text("recording")
     private_report = {
         "scenarios": 2, "recorded": 1, "refused": [{"scenario": "private-case", "step": "private-step", "reason": "private-reason"}],
+        "transient": [{"scenario": "private-case", "step": "private-step", "code": "UNAVAILABLE"}], "invalid": [],
         "residual": 0, "swept": 1, "incomplete": True, "calls": {"sm-read": 12},
     }
     publish_stub = r'''sudo() { return 0; }
@@ -339,7 +354,8 @@ exit 1
                                env=dict(env, SCENARIO_SET="holdout"), capture_output=True, text=True)
     assert (preflight.returncode, preflight.stdout, preflight.stderr) == (1, "Scenario violations: 1\n", "")
     corpus.write_text('''#!/bin/bash
-[[ "$1" == publish-recordings && "$3" == example && "$5" == "$SCENARIO_SET" && "$7" == 2 ]] || exit 9
+[[ "$1" == publish-recordings && "$3" == example && "$5" == "$SCENARIO_SET" && "$7" == 2 &&
+   "${12} ${13}" == "-gateway-audit $RUNNER_TEMP/gateway-out/audit.jsonl" ]] || exit 9
 printf '%s\n' "$5" >> "$RUNNER_TEMP/publications"
 printf '2\n'
 ''')
@@ -354,12 +370,13 @@ printf '2\n'
         step(publish, **params)
         public_report = (external / "client.json").read_text()
         assert "private-" not in public_report and json.loads(public_report)["refused"] == 1
+        assert json.loads(public_report)["transient"] == 1 and json.loads(public_report)["invalid"] == 0
         assert json.loads((external / "uploaded.json").read_text()) == expected_count
         assert recordings.is_dir() and not (external / "training-recordings").exists()
     summary.write_text("")
     step("Summarize the external calls", MODE="record")
     assert summary.read_text().splitlines() == [
-        "### P0 external recordings", "", "- recorded: 1", "- refused: 1", "- residual: 0",
+        "### P0 external recordings", "", "- recorded: 1", "- refused: 1", "- transient: 1", "- invalid: 0", "- residual: 0",
         "- swept: 1", "- incomplete: 1", "- uploaded objects: 2",
     ]
     step(publish, **dict(params, SCENARIO_SET="training"))
@@ -372,9 +389,37 @@ printf '2\n'
 printf '%s\n' '{"outcome":"incomplete","missing_in_cloud_logs":[{"resource":"private-case"}],"unexpected_in_cloud_logs":[{"resource":"private-case"}],"leftover_resources":["private-case"],"unreconciled_forwarded":[{"resource":"private-case"}],"unfinished_intents":[{"resource":"private-case"}]}' > "${@: -1}"
 exit 4
 ''')
-    step(RECONCILE, 4, MODE="record", RECORD_PROJECT="project", RECORD_PROJECT_NUMBER="1", RUN_PREFIX="run")
+    step(RECONCILE, 4, MODE="record", SCENARIO_SET="training", RECORD_PROJECT="project", RECORD_PROJECT_NUMBER="1", RUN_PREFIX="run")
     sanitized = (external / "reconcile.json").read_text()
     assert "private-case" not in sanitized and json.loads(sanitized)["leftover_resources"] == [None]
+    (private / "reconcile.json").unlink()
+    step(RECONCILE, 4, MODE="record", SCENARIO_SET="holdout", RECORD_PROJECT="project", RECORD_PROJECT_NUMBER="1", RUN_PREFIX="run")
+    aggregate = json.loads((external / "reconcile.json").read_text())
+    assert aggregate == {
+        "outcome": "incomplete", "expected": None, "actual": None, "polls": None, "missing_in_cloud_logs": 1,
+        "unexpected_in_cloud_logs": 1, "leftover_resources": 1, "unreconciled_forwarded": 1, "unfinished_intents": 1,
+    }, aggregate
+
+    # Holdout artifacts carry only the digest of the original gateway audit.
+    gateway_out = temp / "gateway-out"
+    gateway_out.mkdir()
+    original_audit = '{"seq":1,"resources":["private-case"]}\n{"seq":2,"resources":["private-case"]}\n'
+    (gateway_out / "audit.jsonl").write_text(original_audit)
+    (gateway_out / "summary.json").write_text('{"clean_shutdown":true}')
+    record_stop_stub = stop_stub + "sudo() { return 0; }\n"
+    digest = {"sha256": hashlib.sha256(original_audit.encode()).hexdigest(), "lines": 2}
+    for scenario_set, mode, staged in (("holdout", "record", None), ("training", "record", '{"seq":1}\n{"seq":2}\n'),
+                                       ("", "acceptance", original_audit)):
+        for name in ("audit.jsonl", "audit-digest.json", "summary.json"):
+            (external / name).unlink(missing_ok=True)
+        step("Stop and remove the containers", stub=record_stop_stub, STOP_STATUS="0", EXIT_CODE="0",
+             MODE=mode, SCENARIO_SET=scenario_set)
+        audit_copy = external / "audit.jsonl"
+        assert (audit_copy.read_text() if audit_copy.exists() else None) == staged, (scenario_set, mode)
+        assert (external / "summary.json").read_text() == '{"clean_shutdown":true}'
+        digest_file = external / "audit-digest.json"
+        assert (json.loads(digest_file.read_text()) if digest_file.exists() else None) == (digest if mode == "record" else None)
+        assert (gateway_out / "audit.jsonl").read_text() == original_audit
     print("workflow run blocks: passed (stubbed Docker and timeout)")
 
 

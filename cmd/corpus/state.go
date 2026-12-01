@@ -17,13 +17,14 @@ import (
 func stateCommand(command string, flags *flag.FlagSet, args []string, stdout io.Writer) error {
 	name := flags.String("corpus-name", "", "corpus name in the state bucket")
 	dir := flags.String("dir", "", "local scenario or recording directory")
-	var set, pass, reportPath *string
+	var set, pass, reportPath, auditPath *string
 	required := []*string{name, dir}
 	if command == "publish-recordings" {
 		set = flags.String("scenario-set", "", "training or holdout")
 		pass = flags.String("pass", "", "recording pass")
 		reportPath = flags.String("report", "", "recorder report JSON file")
-		required = append(required, set, pass, reportPath)
+		auditPath = flags.String("gateway-audit", "", "original gateway audit file")
+		required = append(required, set, pass, reportPath, auditPath)
 	}
 	flags.SetOutput(io.Discard)
 	if err := parse(flags, args, required...); err != nil {
@@ -45,7 +46,7 @@ func stateCommand(command string, flags *flag.FlagSet, args []string, stdout io.
 	if err != nil {
 		return err
 	}
-	n, err := store.PublishRecordings(ctx, *name, *set, *pass, *dir, report)
+	n, err := store.PublishRecordings(ctx, *name, *set, *pass, *dir, *auditPath, report)
 	_, printErr := fmt.Fprintln(stdout, n)
 	return errors.Join(err, printErr)
 }

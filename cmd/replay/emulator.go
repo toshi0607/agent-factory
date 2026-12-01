@@ -31,10 +31,19 @@ func startEmulator(binary string) (*grpc.ClientConn, func() error, error) {
 	return startProcess(binary, startupLimit, shutdownLimit)
 }
 
+// startProcess runs the emulator with only PATH and a private HOME and TMPDIR
+// in its own process group, so stop can end any processes it starts.
 func startProcess(binary string, startup, shutdown time.Duration) (*grpc.ClientConn, func() error, error) {
+	home, err := os.MkdirTemp("", "replay-emulator-")
+	if err != nil {
+		return nil, nil, err
+	}
 	cmd := exec.Command(binary, "-addr", "127.0.0.1:0")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	output, writer, err := os.Pipe()
 	if err != nil {
+		os.RemoveAll(home)
 		return nil, nil, err
 	}
 	cmd.Stdout = writer
@@ -42,6 +51,7 @@ func startProcess(binary string, startup, shutdown time.Duration) (*grpc.ClientC
 	writer.Close()
 	if err != nil {
 		output.Close()
+		os.RemoveAll(home)
 		return nil, nil, err
 	}
 
@@ -50,22 +60,32 @@ func startProcess(binary string, startup, shutdown time.Duration) (*grpc.ClientC
 		cmd.Wait()
 		close(done)
 	}()
-	stop := func() error {
-		defer output.Close()
-		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	group := -cmd.Process.Pid
+	// The group is ours, so EPERM means only zombies remain (as macOS reports).
+	signalGroup := func(sig syscall.Signal) error {
+		if err := syscall.Kill(group, sig); err != nil && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, syscall.EPERM) {
 			return err
+		}
+		return nil
+	}
+	stop := func() error {
+		defer os.RemoveAll(home)
+		defer output.Close()
+		if err := signalGroup(syscall.SIGTERM); err != nil {
+			return errors.Join(err, signalGroup(syscall.SIGKILL))
 		}
 		timer := time.NewTimer(shutdown)
 		defer timer.Stop()
 		select {
 		case <-done:
 		case <-timer.C:
-			if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			if err := signalGroup(syscall.SIGKILL); err != nil {
 				return err
 			}
 			<-done
 		}
-		return nil
+		// Processes the emulator started can outlive it.
+		return signalGroup(syscall.SIGKILL)
 	}
 
 	listening := make(chan string, 1)

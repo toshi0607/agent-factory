@@ -45,7 +45,7 @@ and `FACTORY_RECORD_TEST_MEMBER`.
 6. After settlement and reconciliation, the job fails if the gateway exited
    with a nonzero status or had to be killed.
 
-The artifact `p0-external` holds the audit file, summary, client report,
+In acceptance mode, the artifact `p0-external` holds the audit file, summary, client report,
 reconcile result, gateway exit status, and both container logs. The job summary
 shows fixed status labels and numeric counts.
 No step prints the project, service accounts, provider, or bucket.
@@ -72,14 +72,39 @@ violation count.
 `gateway reserve -job-budget record_job_calls` reserves 500 reads and 500
 writes against the monthly limits of 6,000 reads and 3,000 writes. The recorder
 runs for at most 15 minutes on the same internal network as the acceptance
-client. It reads the scenarios and policy from read-only mounts and writes
-redacted JSON Lines to its output directory. It uses the recorder account name
-to redact identifiers. Each scenario ends with its cleanup and a sweep through
-the gateway for secrets with the run prefix. Budget exhaustion or a sweep that
-cannot verify an empty prefix ends the run as incomplete.
+client and receives the reserved counts as `-reserved-read` and
+`-reserved-write`. It reads the scenarios and policy from read-only mounts and
+writes redacted JSON Lines to its output directory. It uses the recorder
+account name to redact identifiers. Each scenario ends with its cleanup and a
+sweep through the gateway for secrets with the run prefix.
 
-Reconciliation uses the original gateway audit. Record-mode artifacts omit
-resource names from the gateway audit and reconciliation result. The holdout
+The recorder counts its calls by policy category. Before it starts a
+scenario, the remaining reservation must cover every step and cleanup call
+plus a sweep reserve of one read and one write per CreateSecret step.
+Otherwise the run stops as incomplete without starting that scenario. A
+gateway budget refusal, any other gateway refusal that is not a policy denial,
+or a sweep that cannot verify an empty prefix also ends the run as incomplete.
+On SIGTERM, the recorder runs the current scenario's remaining cleanup and
+its sweep with a fresh 60-second limit, then exits. The workflow allows 75
+seconds after SIGTERM before it kills the container.
+
+The recorder report has these lists. Each entry names the scenario and step.
+
+- `refused`: gateway refusals, with the refusal reason.
+- `transient`: steps that got `UNAVAILABLE`, `DEADLINE_EXCEEDED`,
+  `RESOURCE_EXHAUSTED`, or `CANCELLED`, or no gRPC status from the server,
+  with the code only. The scenario is not recorded and the run is
+  incomplete, but later scenarios still run.
+- `invalid`: scenarios whose request or result could not be encoded, with a
+  fixed reason. Only that scenario is skipped, and the run is not marked
+  incomplete.
+
+Reconciliation and publication use the original gateway audit. The artifact
+holds `audit-digest.json` with the SHA-256 and line count of that original,
+and the stage's audit event records this hash as `audit_sha256`. For training,
+the artifact also holds the gateway audit and reconciliation result without
+resource names. For holdout, it holds no per-call audit or reconciliation
+detail: `reconcile.json` has only the outcome and numeric counts. The holdout
 recorder report contains counts only in the artifact, and the job summary
 contains counts for both scenario sets. Holdout scenarios and recordings stay
 out of workflow artifacts. Training recordings are staged for the artifact
@@ -87,7 +112,8 @@ after reconciliation and the residual check.
 
 A reconcile mismatch or a nonzero residual count blocks publication. When
 the runner has both a valid recorder report and a `match` or `incomplete`
-reconcile result, it creates the recording objects and writes the manifest last.
+reconcile result, it creates the recording objects and the original gateway
+audit, then writes the manifest last.
 The manifest's recorder report identifies incomplete runs even when every
 produced recording was uploaded successfully. See [Factory state](state.md)
 for the object layout.
@@ -107,7 +133,8 @@ referenced scenario files.
 
 | Permission | IAM resource name prefix |
 | --- | --- |
-| `storage.objects.create` | `projects/_/buckets/<bucket>/objects/corpus/` |
+| `storage.objects.create` | `projects/_/buckets/<bucket>/objects/corpus/<corpus_name>/training/recordings/` |
+| `storage.objects.create` | `projects/_/buckets/<bucket>/objects/corpus/<corpus_name>/holdout/recordings/` |
 | `storage.objects.get` | `projects/_/buckets/<bucket>/objects/corpus/<corpus_name>/holdout/scenarios/` |
 
 The existing ledger, stop flag, and audit permissions still apply. Corpus
