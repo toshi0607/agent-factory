@@ -39,7 +39,7 @@ func (s *Set) Write(dir string) (Metrics, []error) {
 		errs = append(errs, err)
 	}
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".md" {
 			continue
 		}
 		file := filepath.Join(open, entry.Name())

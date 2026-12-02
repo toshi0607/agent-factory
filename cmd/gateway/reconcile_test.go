@@ -618,13 +618,14 @@ func TestReconcileLongNamesAndUnloggedRejections(t *testing.T) {
 	lines := fmt.Sprintf(
 		`{"seq":1,"time":%[1]q,"decision":"forwarded","service":%[2]q,"method":"GetSecret","resources":[%[3]q],"upstream_code":"OK"}
 {"seq":2,"time":%[1]q,"decision":"forwarded","service":%[2]q,"method":"GetSecret","resources":[%[4]q],"upstream_code":"INVALID_ARGUMENT"}
+{"seq":3,"time":%[1]q,"decision":"forwarded","service":%[2]q,"method":"SetIamPolicy","resources":[%[4]q],"upstream_code":"ABORTED"}
 `, recStart.Format(time.RFC3339), secretManagerService, audited, secretName("a"))
 	audit := reconcileFixture(t, "audit.jsonl", lines)
 	logged := strings.Replace(long, "projects/"+recProject, "projects/"+number, 1)
 	entries := []map[string]any{entry("1", "GetSecret", logged, 0)}
 	google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any { return [][]map[string]any{entries} }}
 	run := runReconcile(t, google, "-audit", audit, "-project-number", number)
-	if run.code != 0 || run.err != nil || run.result.Outcome != "match" || run.result.UnloggedOptional != 1 ||
+	if run.code != 0 || run.err != nil || run.result.Outcome != "match" || run.result.UnloggedOptional != 2 ||
 		len(run.result.MissingInCloudLogs) != 0 || len(run.result.UnexpectedInCloudLogs) != 0 {
 		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 	}

@@ -132,7 +132,7 @@ for the object layout.
 
 Google documents that Secret Manager's `TestIamPermissions` produces no
 Cloud Audit Logs entry, and calls the service rejects with `INVALID_ARGUMENT`
-were mostly absent from the logs (observed 2026-12-01). Reconciliation accepts
+or `ABORTED` were mostly absent from the logs (observed 2026-12-01 and 2026-12-02). Reconciliation accepts
 the absence of these entries and reports their number as `unlogged_optional`;
 an entry that is logged must still match a forwarded call. The gateway audit
 shortens resource names to 200 bytes in `resources` and records the SHA-256

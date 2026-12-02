@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -176,6 +177,10 @@ func moduleVersions() map[string]string {
 	modules := make(map[string]string)
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, dep := range info.Deps {
+			// Only the modules that provide the service definitions belong in the header.
+			if !strings.HasPrefix(dep.Path, "cloud.google.com/go/") {
+				continue
+			}
 			if dep.Replace != nil {
 				if dep.Replace.Version != "" {
 					modules[dep.Path] = dep.Replace.Version
