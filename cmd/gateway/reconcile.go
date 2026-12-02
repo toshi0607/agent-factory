@@ -418,8 +418,7 @@ func loggedCalls(entries []gcprest.LogEntry, opts reconcileOptions, expected map
 // splitOptional separates missing calls that Cloud Audit Logs does not
 // reliably record: TestIamPermissions (documented as unlogged) and calls the
 // service rejected with INVALID_ARGUMENT or ABORTED (observed 2026-12-01 and
-// 2026-12-02: most INVALID_ARGUMENT calls and a SetIamPolicy etag conflict
-// were not logged). When such a call is logged, it must still match a forwarded call.
+// 2026-12-02: most such calls were not logged). When such a call is logged, it must still match a forwarded call.
 func splitOptional(missing []callCount) ([]callCount, int) {
 	required := []callCount{}
 	optional := 0
