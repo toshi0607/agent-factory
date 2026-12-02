@@ -476,13 +476,18 @@ jobs:
         run: |
           set -euo pipefail
           # Keep the original audit and the full reconcile result whatever the outcome.
-          if ! "$RUNNER_TEMP/bin/corpus" publish-evidence -corpus-name "$CORPUS_NAME" -scenario-set "$SCENARIO_SET" \
+          # The command prints only the number of stored files.
+          if ! stored="$("$RUNNER_TEMP/bin/corpus" publish-evidence -corpus-name "$CORPUS_NAME" -scenario-set "$SCENARIO_SET" \
               -pass "$PASS" -gateway-audit "$RUNNER_TEMP/gateway-out/audit.jsonl" \
-              -reconcile "$RUNNER_TEMP/recorder-private/reconcile.json" >/dev/null 2>&1; then
+              -reconcile "$RUNNER_TEMP/recorder-private/reconcile.json" 2>/dev/null)"; then
             printf 'Could not store the gateway evidence\n' >&2
             exit 1
           fi
-          printf 'Stored the gateway evidence\n'
+          if [[ "$stored" == 0 ]]; then
+            printf 'No gateway evidence to store\n'
+          else
+            printf 'Stored the gateway evidence\n'
+          fi
       - name: Check the gateway exit status
         if: always() && steps.reserve.outputs.reserved == 'true'
         run: |

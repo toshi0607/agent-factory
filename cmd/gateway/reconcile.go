@@ -213,6 +213,10 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 		principal, since.Add(-logWindowSlack).UTC().Format(time.RFC3339Nano))
 
 	deadline := c.now().Add(opts.wait)
+	// With no call that must appear, an early match proves nothing: wait the
+	// full period so that a call from outside the gateway can still show up.
+	_, optional := splitOptional(difference(expected, nil))
+	waitFull := optional == result.Expected
 	previousMatch := false
 	for {
 		entries, err := api.ListLogEntries(ctx, opts.project, filter)
@@ -229,7 +233,7 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 			break
 		}
 		matches := len(result.MissingInCloudLogs) == 0
-		if matches && previousMatch {
+		if matches && previousMatch && (!waitFull || !c.now().Before(deadline)) {
 			result.Matched = true
 			break
 		}

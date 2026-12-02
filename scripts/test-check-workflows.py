@@ -25,6 +25,8 @@ EVIDENCE = "Store the gateway evidence"
 EXIT_CHECK = "Check the gateway exit status"
 PINNED_ENV = "pin the keys and env of step"
 OUTSIDE_WRITE = "write artifact files only in the pinned steps of job external"
+OUTSIDE_PRIVATE = "name the private directories only in the pinned steps of job external"
+HOLDOUT, CHECK_SCENARIOS = "Download holdout scenarios", "Check record scenarios"
 ASSIGNMENT = "assign MODE and SCENARIO_SET only through step env in job external"
 
 
@@ -162,8 +164,8 @@ def mutations(source):
         "          if true; then\n            # Stage regular files",
     ), pinned_run(publish)
     yield "evidence command output in the log", replace(
-        source, '-reconcile "$RUNNER_TEMP/recorder-private/reconcile.json" >/dev/null 2>&1; then',
-        '-reconcile "$RUNNER_TEMP/recorder-private/reconcile.json"; then',
+        source, '-reconcile "$RUNNER_TEMP/recorder-private/reconcile.json" 2>/dev/null)"; then',
+        '-reconcile "$RUNNER_TEMP/recorder-private/reconcile.json")"; then',
     ), pinned_run(EVIDENCE)
     yield "summary writes through the artifact directory variable", replace(
         source, '          dir="$RUNNER_TEMP/external"\n          count() {',
@@ -186,6 +188,36 @@ def mutations(source):
     yield "acceptance output line in another step", replace(
         source, pull, pull_body + 'cat "$RUNNER_TEMP/gateway-out/audit.jsonl" \\\n            | head -c 1048576 > "$RUNNER_TEMP/external/client.json"'
     ), OUTSIDE_WRITE
+    yield "artifact path split by a line continuation", replace(
+        source, pull, pull_body + 'printf x > "$RUNNER_TEMP/exter\\\n          nal/client.log"'
+    ), OUTSIDE_WRITE
+    for name, command in (
+        ("holdout check result read in the pull step", 'cat "$RUNNER_TEMP/recorder-private/check.json"'),
+        ("gateway output read in the pull step", 'ls "$RUNNER_TEMP/gateway-out"'),
+        ("private path split by a line continuation", 'cat "$RUNNER_TEMP/recorder-pri\\\n          vate/check.json"'),
+    ):
+        yield name, replace(source, pull, pull_body + command), OUTSIDE_PRIVATE
+    yield "holdout listing in the gateway step", replace(
+        source, '          sudo chown -R 65534:65534 "$RUNNER_TEMP/gateway-out"\n',
+        '          sudo chown -R 65534:65534 "$RUNNER_TEMP/gateway-out"\n          ls "$RUNNER_TEMP/recorder-private/holdout"\n',
+    ), OUTSIDE_PRIVATE
+    yield "holdout download with a listing", replace(
+        source, '            -dir "$RUNNER_TEMP/recorder-private/holdout"\n',
+        '            -dir "$RUNNER_TEMP/recorder-private/holdout"\n          ls -R "$RUNNER_TEMP/recorder-private/holdout"\n',
+    ), pinned_run(HOLDOUT)
+    yield "scenario check result printed", replace(
+        source, "          printf 'Scenario violations: %s\\n' \"$count\"\n",
+        "          printf 'Scenario violations: %s\\n' \"$count\"\n          cat \"$RUNNER_TEMP/recorder-private/check.json\"\n",
+    ), pinned_run(CHECK_SCENARIOS)
+    yield "holdout download with an extra env", replace(
+        source, "          CORPUS_NAME: ${{ inputs.corpus_name }}\n          FACTORY_GCP_WIF_PROVIDER",
+        "          CORPUS_NAME: ${{ inputs.corpus_name }}\n          DEBUG: '1'\n          FACTORY_GCP_WIF_PROVIDER",
+    ), PINNED_ENV
+    reserve_step = "      - name: Reserve the job's external calls\n"
+    yield "extra upload-artifact step", replace(
+        source, reserve_step, "      - uses: actions/upload-artifact@v7.0.2\n        with:\n          name: debug\n"
+        "          path: ${{ runner.temp }}/recorder-private\n" + reserve_step,
+    ), "use only the checkout, setup-go, and upload-artifact actions in job external"
     pull_step = "      - name: Pull the container image\n        if: steps.reserve.outputs.reserved == 'true'\n"
     for name, field in (("env", "        env:\n          OUT: ${{ runner.temp }}/external\n"),
                         ("working-directory", "        working-directory: ${{ runner.temp }}/external\n")):
@@ -526,13 +558,15 @@ exit "$RECONCILE_STATUS"
     corpus.write_text('''#!/bin/bash
 [[ "$*" == "publish-evidence -corpus-name example -scenario-set holdout -pass 2 -gateway-audit $RUNNER_TEMP/gateway-out/audit.jsonl -reconcile $RUNNER_TEMP/recorder-private/reconcile.json" &&
    "$FACTORY_GCP_WIF_PROVIDER $FACTORY_GCP_SERVICE_ACCOUNT $FACTORY_STATE_BUCKET" == "provider account bucket" ]] || exit 9
-printf '2\n'
+printf '%s\n' "$EVIDENCE_COUNT"
 printf 'private-case diagnostic\n' >&2
 exit "$EVIDENCE_STATUS"
 ''')
-    for status, expected in ((0, (0, "Stored the gateway evidence\n", "")), (1, (1, "", "Could not store the gateway evidence\n"))):
+    for status, count, expected in ((0, "2", (0, "Stored the gateway evidence\n", "")),
+                                    (0, "0", (0, "No gateway evidence to store\n", "")),
+                                    (1, "1", (1, "", "Could not store the gateway evidence\n"))):
         run = subprocess.run(["bash", "-c", steps[EVIDENCE]], capture_output=True, text=True, env=dict(
-            env, CORPUS_NAME="example", SCENARIO_SET="holdout", PASS="2", EVIDENCE_STATUS=str(status),
+            env, CORPUS_NAME="example", SCENARIO_SET="holdout", PASS="2", EVIDENCE_STATUS=str(status), EVIDENCE_COUNT=count,
             FACTORY_GCP_WIF_PROVIDER="provider", FACTORY_GCP_SERVICE_ACCOUNT="account", FACTORY_STATE_BUCKET="bucket"))
         assert (run.returncode, run.stdout, run.stderr) == expected, run
     print("workflow run blocks: passed (stubbed Docker and timeout)")
@@ -577,30 +611,80 @@ def check_reconcile_steps(temp):
         return
 
     listing = next(step["run"] for step in jobs["reconcile"]["steps"] if step.get("id") == "workflow-runs")
-    env = dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_REPOSITORY="example/repo", GITHUB_OUTPUT=str(temp / "listing-outputs"))
-    stub = r'''
+    pages = temp / "run-pages"
+    env = dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_REPOSITORY="example/repo",
+               GITHUB_OUTPUT=str(temp / "listing-outputs"), PAGES=str(pages))
+    # GitHub runs bash steps with -e and pipefail; the listing reads page files and a total file.
+    stub = r"""
+date() { printf '%s\n' 2026-11-20T00:00:00Z; }
 gh() {
-  [[ "$*" == 'api --paginate repos/example/repo/actions/runs?created=>='*'&per_page=100' ]] || return 2
-  printf '%s\n' '{"total_count":3,"workflow_runs":[{"id":1,"run_attempt":1,"path":".github/workflows/factory-p0.yml","event":"schedule","head_branch":"main","status":"completed","conclusion":"failure","created_at":"2026-12-01T00:00:00Z","body":"hidden"}]}'
-  if [[ "$LIST_COMPLETE" == true ]]; then
-    printf '%s\n' '{"total_count":3,"workflow_runs":[{"id":2,"run_attempt":2,"path":".github/workflows/factory-p0.yml","event":"push","head_branch":null,"status":"completed","conclusion":null,"created_at":"2026-12-01T01:00:00Z","body":"hidden"}]}'
+  if [[ $# == 2 && "$2" == 'repos/example/repo/actions/runs?per_page=100&page='* ]]; then
+    printf '%s\n' "${2##*=}" >> "$PAGES/calls"
+    cat "$PAGES/${2##*=}.json"
+  elif [[ "$*" == 'api repos/example/repo/actions/runs?created=>=2026-11-20T00:00:00Z&per_page=1 --jq .total_count' ]]; then
+    cat "$PAGES/total"
   else
-    printf '%s\n' '{"total_count":3,"workflow_runs":null}'
+    return 2
   fi
 }
-'''
-    for complete in (True, False):
-        run = subprocess.run(["bash", "-o", "pipefail", "-c", stub + listing],
-                             env=dict(env, LIST_COMPLETE=str(complete).lower()), capture_output=True, text=True)
-        assert (run.returncode == 0) == complete, run.stderr
-        if complete:
-            runs = json.loads((temp / "runs.json").read_text())
-            assert [run["id"] for run in runs] == [1, 2]
-            assert runs[1]["conclusion"] is None and "body" not in runs[1]
-            assert runs[0]["head_branch"] == "main" and runs[1]["head_branch"] is None
-            outputs = (temp / "listing-outputs").read_text().splitlines()
-            assert outputs[0].startswith("since=") and outputs[1:] == ["total=3"], outputs
-        (temp / "listing-outputs").unlink()
+"""
+
+    def row(run_id, created_at, **fields):
+        return {"id": run_id, "run_attempt": 1, "path": ".github/workflows/factory-p0.yml", "event": "schedule",
+                "head_branch": "main", "status": "completed", "conclusion": "failure", "created_at": created_at,
+                "body": "hidden", **fields}
+
+    def newest_first(first_id, count, older_last=False):
+        rows = [row(first_id + i, f"2026-12-01T{23 - i // 60:02d}:{59 - i % 60:02d}:00Z") for i in range(count)]
+        if older_last:
+            rows[-1]["created_at"] = "2026-11-19T00:00:00Z"
+        return rows
+
+    full = newest_first(1, 100)
+    duplicate = newest_first(1, 100)
+    duplicate_next = [dict(duplicate[-1]), row(101, "2026-11-30T00:00:00Z")]
+    out_of_order = [row(1, "2026-11-30T00:00:00Z"), row(2, "2026-12-01T00:00:00Z")]
+    middle_older = newest_first(1, 100)
+    middle_older[50]["created_at"] = "2026-11-19T00:00:00Z"
+    malformed = "workflow run listing is malformed or out of order"
+    cases = (
+        ("stop on an older last row", [newest_first(1, 100, older_last=True)], "120", list(range(1, 100)), [1]),
+        ("stop on a short page", [full, [row(101, "2026-11-30T00:00:00Z"),
+                                         row(102, "2026-11-29T00:00:00Z", head_branch=None, conclusion=None)]],
+         "3", list(range(1, 103)), [1, 2]),
+        ("duplicate id across pages", [duplicate, duplicate_next], "0", list(range(1, 102)), [1, 2]),
+        ("non-array workflow_runs", [None], "3", "incomplete workflow run listing", [1]),
+        ("page limit", [newest_first(1, 100)] * 100, "3", "workflow run listing did not reach the start of the window",
+         list(range(1, 101))),
+        ("out-of-order created_at", [out_of_order], "3", malformed, [1]),
+        ("older middle row on a full page", [middle_older, [row(101, "2026-11-30T00:00:00Z")]], "3", malformed, [1, 2]),
+        ("non-string created_at", [[row(1, None)]], "3", malformed, [1]),
+        ("non-number id", [[row("1", "2026-12-01T00:00:00Z")]], "3", malformed, [1]),
+        ("negative total", [[row(1, "2026-12-01T00:00:00Z")]], "-1", "workflow run total is not a non-negative integer", [1]),
+        ("null total", [[row(1, "2026-12-01T00:00:00Z")]], "null", "workflow run total is not a non-negative integer", [1]),
+    )
+    for name, listed, total, expected, calls in cases:
+        shutil.rmtree(pages, ignore_errors=True)
+        pages.mkdir()
+        for number, runs in enumerate(listed, 1):
+            (pages / f"{number}.json").write_text(json.dumps({"total_count": 1, "workflow_runs": runs}))
+        (pages / "total").write_text(total + "\n")
+        (temp / "listing-outputs").unlink(missing_ok=True)
+        (temp / "runs.json").unlink(missing_ok=True)
+        run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", stub + listing], env=env, capture_output=True, text=True)
+        assert [int(call) for call in (pages / "calls").read_text().split()] == calls, name
+        if isinstance(expected, str):
+            assert run.returncode != 0 and expected in run.stderr, (name, run.stderr)
+            continue
+        assert run.returncode == 0, (name, run.stderr)
+        runs = json.loads((temp / "runs.json").read_text())
+        assert [item["id"] for item in runs] == expected, name
+        assert all("body" not in item for item in runs), name
+        if name == "stop on a short page":
+            assert runs[-1]["conclusion"] is None and runs[-1]["head_branch"] is None
+            assert runs[0]["head_branch"] == "main"
+        outputs = (temp / "listing-outputs").read_text().splitlines()
+        assert outputs == ["since=2026-11-20T00:00:00Z", f"total={total}"], (name, outputs)
     print("reconciliation run blocks: passed (stubbed GitHub listing)")
 
 

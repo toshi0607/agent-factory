@@ -32,8 +32,10 @@ and `FACTORY_RECORD_TEST_MEMBER`.
    intents, it reports the first audit resource when one is available.
    When these local checks pass, it compares the forwarded calls with Cloud
    Audit Logs entries by the recording service account. The counts must match
-   in both directions on two consecutive polls. It then checks that no secret
-   with the run prefix remains.
+   in both directions on two consecutive polls. When every forwarded call is
+   one that Cloud Audit Logs may omit, it polls for the full `-wait` before
+   concluding, so a call from outside the gateway can still appear. It then
+   checks that no secret with the run prefix remains.
    A mismatch exits 1 and triggers the stop flag. An unclean gateway summary
    without an unfinished intent or an unexpected Cloud Audit Logs entry is
    incomplete (exit 4); its Cloud Audit Logs are still read when the gateway

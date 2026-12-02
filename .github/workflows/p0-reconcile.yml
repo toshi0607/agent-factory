@@ -101,16 +101,16 @@ jobs:
         run: |
           since="$(date -u -d '14 days ago' '+%Y-%m-%dT%H:%M:%SZ')"
           printf 'since=%s\n' "$since" >> "$GITHUB_OUTPUT"
-          # The created filter is answered from an index that lags behind new
-          # runs, so the listing is read unfiltered, newest first, until a page
-          # reaches the start of the window.
+          # The created filter has been observed to omit recent runs while its
+          # total_count matched that shorter listing, so it is read unfiltered, newest first,
+          # until a page's last row is older than the window or the page is short.
           : > "$RUNNER_TEMP/run-pages.jsonl"
           complete=false
           for page in $(seq 1 100); do
             gh api "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=100&page=${page}" > "$RUNNER_TEMP/run-page.json"
             jq -c 'if (.workflow_runs | type) != "array" then error("incomplete workflow run listing") else .workflow_runs[] end' \
               "$RUNNER_TEMP/run-page.json" >> "$RUNNER_TEMP/run-pages.jsonl"
-            if jq -e --arg since "$since" '(.workflow_runs | length) < 100 or any(.workflow_runs[]; .created_at < $since)' \
+            if jq -e --arg since "$since" '(.workflow_runs | length) < 100 or (.workflow_runs[-1].created_at | type == "string" and . < $since)' \
               "$RUNNER_TEMP/run-page.json" > /dev/null; then
               complete=true
               break
@@ -120,10 +120,23 @@ jobs:
             echo "workflow run listing did not reach the start of the window" >&2
             exit 1
           fi
+          # Fail closed when a row is malformed or the newest-first order does not hold.
+          if ! jq -s -e 'all(.[]; (.created_at | type) == "string" and (.id | type) == "number") and
+            ([.[].created_at] as $times | all(range(1; $times | length); $times[. - 1] >= $times[.]))' \
+            "$RUNNER_TEMP/run-pages.jsonl" > /dev/null; then
+            echo "workflow run listing is malformed or out of order" >&2
+            exit 1
+          fi
           jq -s --arg since "$since" '[.[] | select(.created_at >= $since) |
             {id, run_attempt, path, event, head_branch, status, conclusion, created_at}] | unique_by(.id)' \
             "$RUNNER_TEMP/run-pages.jsonl" > "$RUNNER_TEMP/runs.json"
-          printf 'total=%s\n' "$(jq 'length' "$RUNNER_TEMP/runs.json")" >> "$GITHUB_OUTPUT"
+          # The filtered total undercounts recent runs, so it is a lower bound for the listing.
+          total="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?created=>=${since}&per_page=1" --jq '.total_count')"
+          if [[ ! "$total" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+            echo "workflow run total is not a non-negative integer" >&2
+            exit 1
+          fi
+          printf 'total=%s\n' "$total" >> "$GITHUB_OUTPUT"
       - name: Reconcile factory records
         id: reconcile
         working-directory: factory

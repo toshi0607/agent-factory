@@ -9,11 +9,17 @@ first run. Set the state and Claude repository variables used by the caller.
 The workflow runs every six hours and can also be started manually.
 Scheduled runs skip Claude. Manual runs check it by default.
 The workflow provides 14 days of GitHub run metadata, the listing start
-time (`-runs-from`), and GitHub's `total_count` for the listing
-(`-runs-total`) to the CLI. When `runs_since` is earlier than the listing
-start, or fewer runs are listed than `total_count`, the run check is
-`partial`. The CLI reads audit objects from the current and previous UTC
-months, and more months for older trailer commits (below).
+time (`-runs-from`), and a lower bound for the number of runs
+(`-runs-total`) to the CLI. GitHub's `created` filter has been observed to
+omit recent runs while its `total_count` matched the shortened listing,
+so the workflow reads the listing unfiltered, newest first, until it
+passes the start of the window. It fails when a row is malformed or the
+rows are not newest first. `-runs-total` is the `total_count` of a
+separate `created`-filtered query. It undercounts like that listing, so
+the CLI uses it as a lower bound. When `runs_since` is earlier than the
+listing start, or fewer runs are listed than `-runs-total`, the run check
+is `partial`. The CLI reads audit objects from the current and previous
+UTC months, and more months for older trailer commits (below).
 
 - Commits after the anchor are checked on main's first-parent history.
   Factory trailers must match a verified reflection record. Other commits

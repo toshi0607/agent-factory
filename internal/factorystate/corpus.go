@@ -265,7 +265,7 @@ func (s *Store) recordingPrefix(name, set, pass string) (string, error) {
 // PublishEvidence creates the original gateway audit and the full reconcile
 // result under this run attempt's evidence directory, whatever the reconcile
 // outcome. A file that does not exist is skipped. It returns the number of
-// confirmed creates.
+// confirmed creates, which is 0 when neither file exists.
 func (s *Store) PublishEvidence(ctx context.Context, name, set, pass, gatewayAudit, reconcile string) (int, error) {
 	prefix, err := s.recordingPrefix(name, set, pass)
 	if err != nil {

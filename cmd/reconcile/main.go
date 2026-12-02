@@ -176,7 +176,7 @@ func (c command) run(ctx context.Context, args []string) (mismatch bool, runErr 
 	flags.StringVar(&opt.ref, "ref", "refs/remotes/origin/main", "product ref")
 	flags.StringVar(&opt.runs, "runs", "", "workflow runs JSON file")
 	flags.StringVar(&opt.runsFrom, "runs-from", "", "RFC3339 start time of the workflow run listing")
-	flags.IntVar(&opt.runsTotal, "runs-total", -1, "total_count GitHub reported for the workflow run listing")
+	flags.IntVar(&opt.runsTotal, "runs-total", -1, "lower bound for the run count: total_count of GitHub's created-filtered listing")
 	flags.StringVar(&opt.branch, "branch", "main", "product default branch name")
 	flags.StringVar(&opt.factory, "factory", "", "factory checkout directory")
 	flags.StringVar(&opt.sessions, "sessions", "check", "check or skip Claude sessions")

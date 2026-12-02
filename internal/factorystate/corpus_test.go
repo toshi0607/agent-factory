@@ -243,6 +243,7 @@ func TestPublishEvidenceKeepsAuditAndReconcileResult(t *testing.T) {
 	const reconcileBody = `{"outcome":"mismatch","unexpected_in_cloud_logs":[{"resource":"private-resource"}]}` + "\n"
 	for _, tc := range []struct {
 		name, reject  string
+		noAudit       bool
 		noReconcile   bool
 		linkReconcile bool
 		want          []string
@@ -250,6 +251,7 @@ func TestPublishEvidenceKeepsAuditAndReconcileResult(t *testing.T) {
 	}{
 		{name: "both files", want: []string{prefix + EvidenceAuditObject, prefix + EvidenceReconcileObject}, ok: true},
 		{name: "no reconcile result", noReconcile: true, want: []string{prefix + EvidenceAuditObject}, ok: true},
+		{name: "neither file", noAudit: true, noReconcile: true, ok: true},
 		{name: "failed audit create", reject: prefix + EvidenceAuditObject},
 		{name: "linked reconcile result", linkReconcile: true, want: []string{prefix + EvidenceAuditObject}},
 	} {
@@ -259,8 +261,10 @@ func TestPublishEvidenceKeepsAuditAndReconcileResult(t *testing.T) {
 			store.runID, store.runAttempt = "42", "3"
 			dir := t.TempDir()
 			audit, reconcile := filepath.Join(dir, "audit.jsonl"), filepath.Join(dir, "reconcile.json")
-			if err := os.WriteFile(audit, []byte(auditBody), 0o600); err != nil {
-				t.Fatal(err)
+			if !tc.noAudit {
+				if err := os.WriteFile(audit, []byte(auditBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			switch {
 			case tc.linkReconcile:
@@ -301,7 +305,7 @@ func TestPublishEvidenceKeepsAuditAndReconcileResult(t *testing.T) {
 				err != nil && strings.Contains(err.Error(), "private") {
 				t.Fatalf("published = %d, %v, creates %v", count, err, creates)
 			}
-			if tc.ok {
+			if tc.ok && !tc.noAudit {
 				if string(g.objects[prefix+EvidenceAuditObject].data) != auditBody {
 					t.Fatalf("audit object = %q", g.objects[prefix+EvidenceAuditObject].data)
 				}

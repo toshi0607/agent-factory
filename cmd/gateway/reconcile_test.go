@@ -631,6 +631,38 @@ func TestReconcileLongNamesAndUnloggedRejections(t *testing.T) {
 	}
 }
 
+func TestReconcileWaitsFullPeriodWithoutRequiredCalls(t *testing.T) {
+	lines := fmt.Sprintf(
+		`{"seq":1,"time":%[1]q,"decision":"forwarded","service":%[2]q,"method":"GetSecret","resources":[%[3]q],"upstream_code":"INVALID_ARGUMENT"}
+{"seq":2,"time":%[1]q,"decision":"forwarded","service":%[2]q,"method":"TestIamPermissions","resources":[%[3]q],"upstream_code":"OK"}
+`, recStart.Format(time.RFC3339), secretManagerService, secretName("a"))
+	for _, tc := range []struct {
+		name         string
+		wait         string
+		lateFromPoll int
+		code, polls  int
+		outcome      string
+	}{
+		{"nothing logged", "60s", 0, 0, 7, "match"},
+		{"outside call on a late poll", "60s", 5, 1, 5, "mismatch"},
+		{"no wait", "0s", 0, 0, 2, "match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			google := &fakeGoogle{t: t, logPages: func(poll int) [][]map[string]any {
+				if tc.lateFromPoll > 0 && poll >= tc.lateFromPoll {
+					return [][]map[string]any{{entry("1", "GetSecret", secretName("a"), 0)}}
+				}
+				return [][]map[string]any{{}}
+			}}
+			run := runReconcile(t, google, "-audit", reconcileFixture(t, "audit.jsonl", lines), "-wait", tc.wait)
+			if run.code != tc.code || run.err != nil || run.result.Outcome != tc.outcome || run.result.Polls != tc.polls ||
+				run.result.UnloggedOptional != 2 {
+				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+			}
+		})
+	}
+}
+
 // digestAudit writes forwarded records in the current audit format, with the
 // SHA-256 of each full resource name.
 func digestAudit(t *testing.T, calls ...[3]string) string {
