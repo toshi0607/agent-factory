@@ -46,13 +46,14 @@ func newAuditIndex() auditIndex {
 }
 
 type reflection struct {
-	Commit      string `json:"commit"`
-	Pushed      bool   `json:"pushed"`
-	TargetRef   string `json:"target_ref"`
-	Parent      string `json:"parent"`
-	PatchSHA256 string `json:"patch_sha256"`
-	object      string
-	at          time.Time
+	Commit          string `json:"commit"`
+	Pushed          bool   `json:"pushed"`
+	TargetRef       string `json:"target_ref"`
+	Parent          string `json:"parent"`
+	PatchSHA256     string `json:"patch_sha256"`
+	GatePatchSHA256 string `json:"gate_patch_sha256"`
+	object          string
+	at              time.Time
 }
 
 func monthStart(t time.Time) time.Time {

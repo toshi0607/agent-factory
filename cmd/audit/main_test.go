@@ -100,6 +100,22 @@ func runRecord(t *testing.T, cmd command, stage string, files map[string]string)
 	return lines, rec, log, runErr
 }
 
+func TestReflectAuditGateHash(t *testing.T) {
+	gate := strings.Repeat("a", 64)
+	lines, _, _, err := runRecord(t, testCommand(), "reflect", map[string]string{
+		"p0-reflect/decision.json": fmt.Sprintf(`{"task":"ticket:fixture-issue.md","gate_patch_sha256":%q}`, gate),
+		"p0-reflect/commit.json":   `{"commit":"fixture-commit","parent":"fixture-parent"}`,
+		"p0-reflect/push.json":     `{"commit":"fixture-commit","target_ref":"refs/heads/main","pushed":true}`,
+	})
+	if err != nil || len(lines) < 2 || lines[1].Event != "reflected" {
+		t.Fatal("missing reflect audit event")
+	}
+	var fields map[string]any
+	if json.Unmarshal(lines[1].Data, &fields) != nil || fields["gate_patch_sha256"] != gate {
+		t.Fatal("reflect audit did not record the gate patch hash")
+	}
+}
+
 func TestStageArtifacts(t *testing.T) {
 	const result = `{"check_passed":true,"patch_sha256":"patch","regression":{"status":"passed","log_tail":"PRIVATE"},"error":"PRIVATE","failures":[{"message":"PRIVATE"}]}`
 	const decision = `{"work_id":"work-1","role":"fixer","task":"bad task","base_commit":"base","patch_sha256":"patch","gen_patch_sha256":null,"policy_sha256":"policy","reason":"PRIVATE","paths":["PRIVATE"]}`

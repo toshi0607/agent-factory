@@ -194,7 +194,7 @@ func (f *inputs) reflect() (string, []event) {
 	fields := map[string]any{}
 	if decision != nil {
 		fields["decision_sha256"] = hash
-		copyFields[string](fields, decision, "work_id", "role", "task", "base_commit", "patch_sha256", "gen_patch_sha256", "policy_sha256")
+		copyFields[string](fields, decision, "work_id", "role", "task", "base_commit", "patch_sha256", "gen_patch_sha256", "gate_patch_sha256", "policy_sha256")
 		if raw, ok := decision["gen_patch_sha256"]; ok && string(raw) == "null" {
 			fields["gen_patch_sha256"] = nil
 		}

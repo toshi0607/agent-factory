@@ -65,6 +65,7 @@ func TestReflectPolicyValidation(t *testing.T) {
 		{"too many patterns", "write: [services/*/*.go]", "write: [" + strings.Join(slices.Repeat([]string{"foo"}, 65), ", ") + "]", "at most 64"},
 		{"bad generated", "docs/coverage/**", "docs/?", "reflect.generated"},
 		{"bad generated output", "docs/coverage/*.md", "docs/?", "reflect.generated_outputs"},
+		{"bad gate output", "issues/open/*.md", "issues/../*.md", "reflect.gate_outputs"},
 		{"missing generated outputs", "  generated_outputs:\n    - docs/coverage/*.md\n    - internal/protos/protos.gen.go\n    - services/register.gen.go\n    - services/*/elements.gen.go\n    - services/*/register.gen.go\n    - services/*/snapshot.json\n    - services/*/unimplemented.json\n", "", "reflect.generated_outputs is required"},
 		{"bad dependency", "dependency_files: [go.mod,", "dependency_files: ['[',", "reflect.dependency_files"},
 		{"bad protected", "- Makefile", "- /Makefile", "reflect.protected"},
@@ -116,6 +117,7 @@ func TestReflectPolicyPermissions(t *testing.T) {
 		".github/workflows/test.yml", "AGENTS.md", "a/b/AGENTS.md", "CLAUDE.md", "a/CLAUDE.md",
 		".claude/settings.json", "a/.claude/settings.json", ".codex/config.toml", "a/.codex/config.toml",
 		".git/config", ".gitmodules", ".gitattributes", "a/.gitattributes",
+		"corpus/fixture/input.json", "issues/open/fixture.md", "issues/closed/fixture.md", "metrics/loop.jsonl",
 	} {
 		if !p.Protected(path) || p.RoleMayWrite("fixer", path) {
 			t.Errorf("built-in protection missing for %q", path)
@@ -133,6 +135,23 @@ func TestReflectPolicyPermissions(t *testing.T) {
 	}
 	if p.DependencyFile("a/xgo.mod") || p.Protected("CLAUDE.md.backup") || !p.RoleMayWrite("fixer", "claude.md") {
 		t.Fatal("path patterns did not respect case or segment boundaries")
+	}
+}
+
+func TestGateOutputs(t *testing.T) {
+	p, err := Load("../../policy/google-cloud-emulator.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"issues/open/fixture.md", "issues/closed/fixture.md", "metrics/loop.jsonl"} {
+		if !p.GateOutput(path) || !p.Protected(path) {
+			t.Errorf("expected a protected gate output: %q", path)
+		}
+	}
+	for _, path := range []string{"issues/open/sub/fixture.md", "issues/closed/fixture.txt", "metrics/extra.jsonl", "corpus/fixture.json"} {
+		if p.GateOutput(path) {
+			t.Errorf("unexpected gate output: %q", path)
+		}
 	}
 }
 

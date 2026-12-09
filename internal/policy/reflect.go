@@ -13,11 +13,12 @@ type Reflect struct {
 	RequireRegression    bool     `yaml:"require_regression"`
 	Generated            []string `yaml:"generated"`
 	GeneratedOutputs     []string `yaml:"generated_outputs"`
+	GateOutputs          []string `yaml:"gate_outputs"`
 	DependencyFiles      []string `yaml:"dependency_files"`
 	Protected            []string `yaml:"protected"`
 }
 
-const builtInProtected = ".github/** AGENTS.md **/AGENTS.md CLAUDE.md **/CLAUDE.md .claude/** **/.claude/** .codex/** **/.codex/** .git/** .gitmodules .gitattributes **/.gitattributes"
+const builtInProtected = ".github/** AGENTS.md **/AGENTS.md CLAUDE.md **/CLAUDE.md .claude/** **/.claude/** .codex/** **/.codex/** .git/** .gitmodules .gitattributes **/.gitattributes corpus/** issues/** metrics/**"
 
 func (p Policy) RoleMayWrite(role, path string) bool {
 	return !p.Protected(path) && !p.Generated(path) && !p.DependencyFile(path) && matchesAny(p.Roles[role].Write, path)
@@ -31,13 +32,17 @@ func (p Policy) GeneratedOutput(path string) bool {
 	return matchesAny(p.Reflect.GeneratedOutputs, path)
 }
 
+func (p Policy) GateOutput(path string) bool {
+	return matchesAny(p.Reflect.GateOutputs, path)
+}
+
 func (p Policy) Protected(path string) bool {
 	for pattern := range strings.FieldsSeq(builtInProtected) {
 		if MatchPath(pattern, path) {
 			return true
 		}
 	}
-	return matchesAny(p.Reflect.Protected, path)
+	return p.GateOutput(path) || matchesAny(p.Reflect.Protected, path)
 }
 
 func (p Policy) DependencyFile(path string) bool {
@@ -60,6 +65,7 @@ func (p Policy) validateReflect() error {
 	}{
 		{"reflect.generated", p.Reflect.Generated},
 		{"reflect.generated_outputs", p.Reflect.GeneratedOutputs},
+		{"reflect.gate_outputs", p.Reflect.GateOutputs},
 		{"reflect.dependency_files", p.Reflect.DependencyFiles},
 		{"reflect.protected", p.Reflect.Protected},
 	} {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/toshi0607/agent-factory/internal/factorystate"
 	"github.com/toshi0607/agent-factory/internal/policy"
+	"github.com/toshi0607/agent-factory/internal/work"
 )
 
 const (
@@ -236,8 +237,9 @@ func (r *report) checkCommit(ctx context.Context, repo repository, hash string, 
 			return err
 		}
 		patch, patchCount := trailer(trailers, "Factory-Patch-Sha256")
-		if !loaded || patchCount != 1 || !patchHash.MatchString(patch) ||
-			!commitHash.MatchString(parent) || !hasReflection(scan.byCommit[hash], parent, patch) {
+		gatePatch, validGate := gateTrailer(trailers)
+		if !loaded || patchCount != 1 || !patchHash.MatchString(patch) || !validGate ||
+			!commitHash.MatchString(parent) || !hasReflection(scan.byCommit[hash], parent, patch, gatePatch) {
 			r.commitDisagreement("commit-without-record", hash, committed, scan)
 		}
 		return nil
@@ -274,9 +276,21 @@ func trailer(trailers, key string) (value string, count int) {
 	return value, count
 }
 
-func hasReflection(records []reflection, parent, patch string) bool {
+func gateTrailer(trailers string) (string, bool) {
+	taskID, tasks := trailer(trailers, "Factory-Task")
+	key, keys := trailer(trailers, "Ticket-Key")
+	gatePatch, gatePatches := trailer(trailers, "Gate-Patch-Sha256")
+	if !strings.HasPrefix(taskID, "ticket:") && keys == 0 && gatePatches == 0 {
+		return "", true
+	}
+	task, ok := work.Parse(taskID)
+	return gatePatch, ok && task.Ticket != "" && tasks == 1 && keys == 1 && key != "" &&
+		gatePatches == 1 && patchHash.MatchString(gatePatch)
+}
+
+func hasReflection(records []reflection, parent, patch, gatePatch string) bool {
 	for _, rec := range records {
-		if strings.EqualFold(rec.Parent, parent) && rec.PatchSHA256 == patch {
+		if strings.EqualFold(rec.Parent, parent) && rec.PatchSHA256 == patch && rec.GatePatchSHA256 == gatePatch {
 			return true
 		}
 	}

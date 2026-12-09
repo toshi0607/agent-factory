@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/toshi0607/agent-factory/internal/patchcheck"
-	"github.com/toshi0607/agent-factory/judge/google-cloud-emulator/p0"
+	"github.com/toshi0607/agent-factory/internal/work"
 )
 
 type commitResult struct {
@@ -48,8 +48,24 @@ func commit(opt options) *failure {
 	if !objectID.MatchString(d.BaseCommit) || !objectID.MatchString(d.TreeSHA) {
 		return reject("invalid decision base or tree id")
 	}
-	if problem := d.checkJudgedTree(); problem != nil {
-		return problem
+	task, ok := work.Parse(d.Task)
+	if !ok {
+		return reject("unknown decision task")
+	}
+	if task.Ticket == "" {
+		if patches.gateHash != "" || d.GatePatchSHA256 != "" || d.TicketKey != "" {
+			return reject("P0 work must not include gate patch or ticket metadata")
+		}
+		if problem := d.checkJudgedTree(); problem != nil {
+			return problem
+		}
+	} else {
+		if patches.gateHash == "" {
+			return reject("ticket work requires a gate patch")
+		}
+		if patches.gateHash != d.GatePatchSHA256 {
+			return reject("decision gate patch hash mismatch")
+		}
 	}
 	if !objectID.MatchString(opt.factoryCommit) || !workID.MatchString(d.WorkID) {
 		return reject("invalid factory commit or work id")
@@ -68,17 +84,16 @@ func commit(opt options) *failure {
 	if problem := checkRole(p, d.Role); problem != nil {
 		return problem
 	}
-	task, ok := p0.Lookup(d.Task)
-	if !ok {
-		return reject("unknown decision P0 task")
-	}
-	wantTree := d.TreeSHA
+	wantTree, wantKey := d.TreeSHA, d.TicketKey
 	clone, problem := repo.inspect(p, task, patches, &d)
 	if problem != nil {
 		return problem
 	}
 	if d.TreeSHA != wantTree {
 		return reject("decision tree mismatch")
+	}
+	if d.TicketKey != wantKey {
+		return reject("decision ticket key mismatch")
 	}
 
 	id, err := createCommit(clone, d.TreeSHA, d.BaseCommit, commitMessage(d, opt.factoryCommit))
@@ -126,7 +141,11 @@ func createCommit(dir, tree, parent, message string) (string, error) {
 
 func commitMessage(d decision, factoryCommit string) string {
 	var message strings.Builder
-	fmt.Fprintf(&message, "factory(%s): %s\n\n", d.Role, d.Task)
+	subject := d.Task
+	if d.TicketKey != "" {
+		subject = strings.TrimSuffix(strings.TrimPrefix(d.Task, "ticket:"), ".md")
+	}
+	fmt.Fprintf(&message, "factory(%s): %s\n\n", d.Role, subject)
 	fmt.Fprintf(&message, "Factory-Work-Id: %s\n", d.WorkID)
 	fmt.Fprintf(&message, "Factory-Role: %s\n", d.Role)
 	fmt.Fprintf(&message, "Factory-Task: %s\n", d.Task)
@@ -137,5 +156,8 @@ func commitMessage(d decision, factoryCommit string) string {
 	}
 	fmt.Fprintf(&message, "Factory-Policy-Sha256: %s\n", d.PolicySHA256)
 	fmt.Fprintf(&message, "Factory-Commit: %s\n", factoryCommit)
+	if d.TicketKey != "" {
+		fmt.Fprintf(&message, "Ticket-Key: %s\nGate-Patch-Sha256: %s\n", d.TicketKey, d.GatePatchSHA256)
+	}
 	return message.String()
 }

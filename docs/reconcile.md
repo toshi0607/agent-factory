@@ -22,9 +22,14 @@ is `partial`. The CLI reads audit objects from the current and previous
 UTC months, and more months for older trailer commits (below).
 
 - Commits after the anchor are checked on main's first-parent history.
-  Factory trailers must match a verified reflection record. Other commits
-  must stay outside the configured paths. Pushed reflection records must
-  point to commits reachable from main. Commit IDs are compared without
+  A commit with `Factory-Work-Id` must match a verified reflection record
+  by commit ID, first parent, and `Factory-Patch-Sha256`. For
+  [ticket work](ticket-work.md#reflect), the commit must also carry a valid
+  `ticket:` task ID, `Ticket-Key`, and `Gate-Patch-Sha256`. Reconcile matches
+  the gate patch hash against the same record. Reflect validates the gate
+  outputs before committing them. Commits without `Factory-Work-Id` are
+  checked against `reconcile.factory_paths`. Pushed reflection records
+  must point to commits reachable from main. Commit IDs are compared without
   regard to case. For a trailer commit whose committer time is outside the
   loaded months, the CLI also reads the audit objects of the month the
   commit time names and the following month, up to 12 extra months per

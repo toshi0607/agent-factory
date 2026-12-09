@@ -120,6 +120,60 @@ func TestCommitReconciliation(t *testing.T) {
 	}
 }
 
+func TestTicketCommitReconciliation(t *testing.T) {
+	gate := strings.Repeat("b", 64)
+	for _, tc := range []struct {
+		name, task, gateTrailer, gateAudit string
+		wantFinding                        bool
+	}{
+		{"matching", "ticket:fixture-issue.md", gate, gate, false},
+		{"wrong gate hash", "ticket:fixture-issue.md", gate, testPatch, true},
+		{"missing audit gate hash", "ticket:fixture-issue.md", gate, "", true},
+		{"missing gate trailer", "ticket:fixture-issue.md", "", gate, true},
+		{"bad task ID", "ticket:../fixture-issue.md", gate, gate, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			message := "factory(fixer): fixture-issue\n\nFactory-Work-Id: fixture-run\n" +
+				"Factory-Patch-Sha256: " + testPatch + "\nFactory-Task: " + tc.task + "\nTicket-Key: fixture:issue\n"
+			if tc.gateTrailer != "" {
+				message += "Gate-Patch-Sha256: " + tc.gateTrailer + "\n"
+			}
+			write(t, filepath.Join(string(f.repo), factoryPath), privateText)
+			write(t, filepath.Join(string(f.repo), "metrics/loop.jsonl"), "{}\n")
+			f.git("add", "--", factoryPath, "metrics/loop.jsonl")
+			hash := f.commit("issues/closed/fixture-issue.md", message)
+			fields := map[string]any{
+				"commit": hash, "patch_sha256": testPatch, "target_ref": mainTarget, "parent": f.anchor, "pushed": true,
+			}
+			if tc.gateAudit != "" {
+				fields["gate_patch_sha256"] = tc.gateAudit
+			}
+			f.audit("2026-12", "1", "1", "reflect", "reflected", fields)
+			got, mismatch, err := f.run("skip")
+			if err != nil || mismatch != tc.wantFinding || len(got.Deferred) != 0 {
+				t.Fatalf("mismatch = %t, error = %v, deferred = %d", mismatch, err, len(got.Deferred))
+			}
+			if tc.wantFinding {
+				requireFindings(t, got, finding{"commit-without-record", hash})
+			} else {
+				requireFindings(t, got)
+			}
+		})
+	}
+}
+
+func TestHumanTicketAndCorpusHistory(t *testing.T) {
+	f := newFixture(t)
+	f.commit("issues/open/fixture-human.md", "Open fixture ticket")
+	f.commit("corpus/fixture/data.json", "Add fixture recording")
+	got, mismatch, err := f.run("skip")
+	if err != nil || mismatch || got.Counts["commits"] != 2 || len(got.Deferred) != 0 {
+		t.Fatalf("mismatch = %t, error = %v, commits = %d, deferred = %d", mismatch, err, got.Counts["commits"], len(got.Deferred))
+	}
+	requireFindings(t, got)
+}
+
 func (f *fixture) replaceAnchor(hash string) {
 	f.t.Helper()
 	path := filepath.Join(f.dir, "policy.yaml")

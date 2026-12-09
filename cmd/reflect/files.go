@@ -34,9 +34,9 @@ func rejectPath(category, name string) *failure {
 }
 
 type patchData struct {
-	role, generated []byte
-	roleHash        string
-	generatedHash   *string
+	role, generated, gate []byte
+	roleHash, gateHash    string
+	generatedHash         *string
 }
 
 func readPatches(opt options) (patchData, *failure) {
@@ -47,14 +47,20 @@ func readPatches(opt options) (patchData, *failure) {
 		return patches, problem
 	}
 	patches.roleHash = digest(patches.role)
-	if opt.genPatch == "" {
-		return patches, nil
+	if opt.genPatch != "" {
+		patches.generated, problem = readLimited(opt.genPatch, "generated patch", maxPatchSize)
+		if problem != nil {
+			return patches, problem
+		}
+		patches.generatedHash = new(digest(patches.generated))
 	}
-	patches.generated, problem = readLimited(opt.genPatch, "generated patch", maxPatchSize)
-	if problem != nil {
-		return patches, problem
+	if opt.gatePatch != "" {
+		patches.gate, problem = readLimited(opt.gatePatch, "gate patch", maxPatchSize)
+		if problem != nil {
+			return patches, problem
+		}
+		patches.gateHash = digest(patches.gate)
 	}
-	patches.generatedHash = new(digest(patches.generated))
 	return patches, nil
 }
 

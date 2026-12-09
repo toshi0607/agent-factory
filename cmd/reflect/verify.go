@@ -11,6 +11,7 @@ import (
 
 	"github.com/toshi0607/agent-factory/internal/patchcheck"
 	"github.com/toshi0607/agent-factory/internal/policy"
+	"github.com/toshi0607/agent-factory/internal/work"
 	"github.com/toshi0607/agent-factory/judge/google-cloud-emulator/p0"
 	"github.com/toshi0607/agent-factory/poc/record"
 )
@@ -24,6 +25,8 @@ type decision struct {
 	BaseCommit             string   `json:"base_commit"`
 	PatchSHA256            string   `json:"patch_sha256"`
 	GenPatchSHA256         *string  `json:"gen_patch_sha256"`
+	GatePatchSHA256        string   `json:"gate_patch_sha256,omitempty"`
+	TicketKey              string   `json:"ticket_key,omitempty"`
 	Paths                  []string `json:"paths"`
 	GenPaths               []string `json:"gen_paths"`
 	PolicySHA256           string   `json:"policy_sha256"`
@@ -67,6 +70,7 @@ func verifyPatch(opt options, d *decision) *failure {
 	}
 	patches, problem := readPatches(opt)
 	d.PatchSHA256, d.GenPatchSHA256 = patches.roleHash, patches.generatedHash
+	d.GatePatchSHA256 = patches.gateHash
 	if problem != nil {
 		return problem
 	}
@@ -78,15 +82,18 @@ func verifyPatch(opt options, d *decision) *failure {
 	if problem := checkRole(p, opt.role); problem != nil {
 		return problem
 	}
-	if problem := checkJudge(opt.judge, patches, d, p.Reflect.RequireRegression); problem != nil {
-		return problem
-	}
-	task, ok := p0.Lookup(opt.task)
+	task, ok := work.Parse(opt.task)
 	if !ok {
-		return failed("unknown P0 task")
+		return failed("unknown task")
+	}
+	if problem := checkJudge(opt.judge, task, patches, d, p.Reflect.RequireRegression); problem != nil {
+		return problem
 	}
 	if _, problem := repo.inspect(p, task, patches, d); problem != nil {
 		return problem
+	}
+	if task.Ticket != "" {
+		return nil
 	}
 	return d.checkJudgedTree()
 }
@@ -111,7 +118,7 @@ func checkRole(p policy.Policy, role string) *failure {
 	return nil
 }
 
-func checkJudge(name string, patches patchData, d *decision, requireRegression bool) *failure {
+func checkJudge(name string, task work.Task, patches patchData, d *decision, requireRegression bool) *failure {
 	data, problem := readLimited(name, "judge result", maxJudgeSize)
 	if problem != nil {
 		return problem
@@ -161,6 +168,22 @@ func checkJudge(name string, patches patchData, d *decision, requireRegression b
 		return reject("judge result has no judged tree")
 	}
 	d.JudgedTree = new(judge.JudgedTree)
+	if task.Ticket != "" {
+		var verdict struct {
+			Pass bool `json:"pass"`
+		}
+		if json.Unmarshal(judge.GateVerdict, &verdict) != nil || !verdict.Pass {
+			return reject("ticket work requires a passing gate verdict")
+		}
+		if patches.gateHash == "" {
+			return reject("ticket work requires a gate patch")
+		}
+		if judge.GatePatchSHA256 != patches.gateHash {
+			return reject("judge gate patch hash mismatch")
+		}
+	} else if patches.gateHash != "" || judge.GatePatchSHA256 != "" || len(judge.GateVerdict) != 0 {
+		return reject("P0 work must not include a gate patch or verdict")
+	}
 	if patches.generatedHash == nil {
 		if judge.GenPatchSHA256 != nil || len(judge.GenChangedPaths) != 0 {
 			return reject("judge result requires a generated patch")
@@ -177,11 +200,29 @@ func checkJudge(name string, patches patchData, d *decision, requireRegression b
 	return nil
 }
 
-func (r *repository) inspect(p policy.Policy, task p0.Task, patches patchData, d *decision) (string, *failure) {
+func (r *repository) inspect(p policy.Policy, task work.Task, patches patchData, d *decision) (string, *failure) {
+	if task.Ticket != "" && d.Role != work.TicketRole {
+		return "", reject("ticket work requires the fixer role")
+	}
 	clone, problem := r.clone()
 	if problem != nil {
 		return "", problem
 	}
+	if problem := inspectCandidate(clone, p, task, patches, d); problem != nil {
+		return "", problem
+	}
+	if task.Ticket != "" {
+		if problem := d.checkJudgedTree(); problem != nil {
+			return "", problem
+		}
+		if problem := inspectGate(clone, p, task.Ticket, patches.gate, d); problem != nil {
+			return "", problem
+		}
+	}
+	return clone, nil
+}
+
+func inspectCandidate(clone string, p policy.Policy, task work.Task, patches patchData, d *decision) *failure {
 	roleAllowed := func(name string) string {
 		switch {
 		case p.Protected(name):
@@ -192,7 +233,7 @@ func (r *repository) inspect(p policy.Policy, task p0.Task, patches patchData, d
 			return "generated path in role patch"
 		case !p.RoleMayWrite(d.Role, name):
 			return "path outside role's writable paths"
-		case !p0.PathAllowed(task, name):
+		case task.Ticket == "" && !p0.PathAllowed(task.P0, name):
 			return "path outside task's writable paths"
 		}
 		return ""
@@ -200,24 +241,24 @@ func (r *repository) inspect(p policy.Policy, task p0.Task, patches patchData, d
 
 	rolePaths, problem := inspectPatch(clone, d.BaseCommit, patches.role, roleAllowed)
 	if problem != nil {
-		return "", problem
+		return problem
 	}
 	d.Paths = rolePaths
 	if _, err := patchcheck.Git(clone, nil, "checkout", "--detach", d.BaseCommit); err != nil {
-		return "", failed("cannot check out base in local clone")
+		return failed("cannot check out base in local clone")
 	}
-	roleTree, problem := applyPatch(clone, d.BaseCommit, "role", patches.role, rolePaths)
+	roleTree, _, problem := applyPatch(clone, d.BaseCommit, "role", patches.role, rolePaths)
 	if problem != nil {
-		return "", problem
+		return problem
 	}
 	if patches.generatedHash == nil {
 		d.TreeSHA = roleTree
-		return clone, nil
+		return nil
 	}
 
 	roleCommit, err := createCommit(clone, roleTree, d.BaseCommit, "Apply role patch for inspection\n")
 	if err != nil {
-		return "", failed("cannot record role tree in local clone")
+		return failed("cannot record role tree in local clone")
 	}
 	generatedAllowed := func(name string) string {
 		switch {
@@ -240,15 +281,15 @@ func (r *repository) inspect(p policy.Policy, task p0.Task, patches patchData, d
 
 	genPaths, problem := inspectPatch(clone, roleCommit, patches.generated, generatedAllowed)
 	if problem != nil {
-		return "", problem
+		return problem
 	}
 	d.GenPaths = genPaths
-	tree, problem := applyPatch(clone, roleCommit, "generated", patches.generated, genPaths)
+	tree, _, problem := applyPatch(clone, roleCommit, "generated", patches.generated, genPaths)
 	if problem != nil {
-		return "", problem
+		return problem
 	}
 	d.TreeSHA = tree
-	return clone, nil
+	return nil
 }
 
 func inspectPatch(dir, base string, patch []byte, category func(string) string) ([]string, *failure) {
@@ -281,53 +322,59 @@ func inspectPatch(dir, base string, patch []byte, category func(string) string) 
 	return nil, reject("invalid or empty patch")
 }
 
-func applyPatch(dir, base, label string, patch []byte, paths []string) (string, *failure) {
+func applyPatch(dir, base, label string, patch []byte, paths []string) (string, []treeChange, *failure) {
 	if _, err := patchcheck.Git(dir, patch, "apply", "--index", "--"); err != nil {
 		if patchcheck.GitRejectionCode(err) == 1 {
-			return "", reject(label + " patch does not apply cleanly")
+			return "", nil, reject(label + " patch does not apply cleanly")
 		}
-		return "", failed("cannot apply " + label + " patch")
+		return "", nil, failed("cannot apply " + label + " patch")
 	}
 	id, err := patchcheck.Git(dir, nil, "write-tree")
 	tree := strings.TrimSpace(string(id))
 	if err != nil || !objectID.MatchString(tree) {
-		return "", failed("cannot write " + label + " tree")
+		return "", nil, failed("cannot write " + label + " tree")
 	}
 	// Verify the actual tree delta as well as Git's interpretation of patch headers.
 	delta, err := patchcheck.Git(dir, nil, "diff-tree", "-r", "--no-commit-id", "--raw",
 		"--no-renames", "--no-ext-diff", "--no-textconv", "-z", base, tree, "--")
 	if err != nil {
-		return "", failed("cannot inspect " + label + " tree delta")
+		return "", nil, failed("cannot inspect " + label + " tree delta")
 	}
-	if problem := checkDelta(string(delta), paths, label); problem != nil {
-		return "", problem
-	}
-	return tree, nil
+	changes, problem := checkDelta(string(delta), paths, label)
+	return tree, changes, problem
 }
 
-func checkDelta(delta string, paths []string, label string) *failure {
+type treeChange struct {
+	path, oldMode, newMode, oldBlob, newBlob string
+}
+
+const absentMode = "000000"
+
+func checkDelta(delta string, paths []string, label string) ([]treeChange, *failure) {
+	var changes []treeChange
 	for delta != "" {
 		header, rest, _ := strings.Cut(delta, "\x00")
 		name, next, ok := strings.Cut(rest, "\x00")
-		oldMode, fields, _ := strings.Cut(strings.TrimPrefix(header, ":"), " ")
-		newMode, _, _ := strings.Cut(fields, " ")
-		if !ok || name == "" {
-			return failed("invalid Git tree delta")
+		fields := strings.Fields(strings.TrimPrefix(header, ":"))
+		if !ok || name == "" || len(fields) != 5 {
+			return nil, failed("invalid Git tree delta")
 		}
+		oldMode, newMode := fields[0], fields[1]
 		if _, found := slices.BinarySearch(paths, name); !found {
-			return rejectPath("unexpected path in "+label+" tree", name)
+			return nil, rejectPath("unexpected path in "+label+" tree", name)
 		}
 		if !regularOrAbsent(oldMode) || !regularOrAbsent(newMode) {
-			return rejectPath("special file mode in "+label+" tree", name)
+			return nil, rejectPath("special file mode in "+label+" tree", name)
 		}
-		if oldMode != "000000" && newMode != "000000" && oldMode != newMode {
-			return rejectPath("mode change in "+label+" tree", name)
+		if oldMode != absentMode && newMode != absentMode && oldMode != newMode {
+			return nil, rejectPath("mode change in "+label+" tree", name)
 		}
+		changes = append(changes, treeChange{name, oldMode, newMode, fields[2], fields[3]})
 		delta = next
 	}
-	return nil
+	return changes, nil
 }
 
 func regularOrAbsent(mode string) bool {
-	return mode == "000000" || mode == "100644" || mode == "100755"
+	return mode == absentMode || mode == "100644" || mode == "100755"
 }

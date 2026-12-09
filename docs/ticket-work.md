@@ -62,4 +62,48 @@ be applied in that order.
 
 ## Reflect
 
-To be written.
+Use the Docker judge result for reflection. Pass its JSON result and
+`gate-patch.diff` to `reflect verify` with the original candidate patch. If
+the judge produced `gen-patch.diff`, pass it as `-gen-patch` to both reflect
+commands. Use the full factory policy and the product checkout at the
+manifest's clean base commit. Set `work_id` to the factory run ID in the
+existing `p0-YYYYMMDDTHHMMSSZ-xxxxxxxx` format.
+
+```sh
+reflect verify -policy policy/google-cloud-emulator.yaml -product "$product" \
+  -base "$base" -role fixer -task ticket:fixture-issue.md -work-id "$work_id" \
+  -judge "$judge_result" -patch "$candidate_patch" \
+  -gate-patch "$scratch/judge/gate-patch.diff" -out "$scratch/decision.json"
+reflect commit -policy policy/google-cloud-emulator.yaml -product "$product" \
+  -target-ref "$target_ref" -factory-commit "$factory_commit" \
+  -decision "$scratch/decision.json" -patch "$candidate_patch" \
+  -gate-patch "$scratch/judge/gate-patch.diff" -out "$scratch/commit.json"
+```
+
+Verify checks the judge's passing gate verdict and the gate patch SHA-256.
+It applies the candidate and generation patches in a temporary checkout and
+matches their combined tree to the judge's `judged_tree`. Then it applies
+the gate patch and checks the resulting changes against `reflect.gate_outputs`.
+
+- `issues/open/*.md` files may be added or rewritten. A deletion must add a
+  file of the same name and byte-identical contents in `issues/closed/`.
+- `issues/closed/*.md` accepts only those paired additions. Existing closed
+  files are immutable.
+- `metrics/loop.jsonl` gains exactly one newline-terminated line. The gate
+  may create the file or add a newline separator after an unterminated last
+  line. The existing bytes must be preserved.
+
+P0 verification requires the gate patch to be absent. For ticket work the
+decision records the gate patch hash, the ticket key from the committed
+front matter, and the final tree. Commit rechecks the patch hashes and
+reconstructs the same tree by applying the candidate, generation, and gate
+patches in that order. It creates one commit on the product base with the
+subject `factory(fixer): fixture-issue`. After the existing factory
+trailers it writes `Ticket-Key: <key>` and `Gate-Patch-Sha256: <sha256>`.
+`Factory-Task` keeps the full `ticket:fixture-issue.md` ID.
+
+The reflect audit records the gate patch hash. Reconcile requires a valid
+ticket task ID, a ticket key trailer, and a gate patch hash matching the
+audited reflection for that commit. Commits without factory trailers are
+checked against the existing `reconcile.factory_paths` policy. See
+[Factory reconciliation](reconcile.md) for the history scan and audit window.

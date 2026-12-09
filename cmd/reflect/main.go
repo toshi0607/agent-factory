@@ -8,11 +8,11 @@ import (
 )
 
 type options struct {
-	policy, product, patch, genPatch, out string
-	role, task, base, workID, judge       string
-	decision, targetRef, factoryCommit    string
-	result, remote                        string
-	allowDependencies                     bool
+	policy, product, patch, genPatch, gatePatch, out string
+	role, task, base, workID, judge                  string
+	decision, targetRef, factoryCommit               string
+	result, remote                                   string
+	allowDependencies                                bool
 }
 
 func main() {
@@ -35,6 +35,7 @@ func run(args []string, stderr io.Writer) int {
 	if command != "push" {
 		flags.StringVar(&opt.patch, "patch", "", "role patch")
 		flags.StringVar(&opt.genPatch, "gen-patch", "", "optional generated patch")
+		flags.StringVar(&opt.gatePatch, "gate-patch", "", "gate patch for ticket work")
 		required = append(required, &opt.patch)
 	}
 	if command != "verify" {
@@ -47,7 +48,7 @@ func run(args []string, stderr io.Writer) int {
 		check = verify
 		flags.BoolVar(&opt.allowDependencies, "allow-dependency-changes", false, "allow generated dependency changes")
 		flags.StringVar(&opt.role, "role", "", "policy role")
-		flags.StringVar(&opt.task, "task", "", "P0 task ID")
+		flags.StringVar(&opt.task, "task", "", "P0 or ticket task ID")
 		flags.StringVar(&opt.base, "base", "", "base commit")
 		flags.StringVar(&opt.workID, "work-id", "", "factory work ID")
 		flags.StringVar(&opt.judge, "judge", "", "judge result JSON file")

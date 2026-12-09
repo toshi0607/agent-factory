@@ -74,6 +74,10 @@ reflect:
     - services/*/register.gen.go
     - services/*/snapshot.json
     - services/*/unimplemented.json
+  gate_outputs:
+    - issues/open/*.md
+    - issues/closed/*.md
+    - metrics/loop.jsonl
   dependency_files: [go.mod, go.sum, go.work, go.work.sum, "**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum"]
   protected:
     - Makefile
