@@ -3,7 +3,8 @@
 ```sh
 replay -scenarios <dir> -recordings <dir> -policy <file> \
   -emulator <binary> -mode training|holdout \
-  [-issues <dir>] [-corpus-commit <sha>] [-out <metrics.json>]
+  [-emulator-arg <arg>]... [-issues <dir>] [-corpus-commit <sha>] \
+  [-out <metrics.json>] [-steps-out <steps.json>]
 ```
 
 See [Corpus](corpus.md) for the YAML and JSONL layouts. Replay pairs each
@@ -14,6 +15,10 @@ and processes the pairs in scenario name order. `-policy` supplies the
 Each scenario starts a fresh emulator with `-addr 127.0.0.1:0`. Its
 environment contains only `PATH` and a new temporary directory as `HOME` and
 `TMPDIR`. The emulator runs in its own process group.
+In either mode, each `-emulator-arg` appends one argument after the address
+arguments, in the order supplied. For example, use
+`-emulator-arg=-project-number -emulator-arg=example-project=123456789012`
+to append the flag and its value as two arguments.
 Replay waits up to 5 seconds for `google-cloud-emulator listening on <addr>`
 on stdout, then uses insecure gRPC to the announced port on `127.0.0.1`.
 Calls have a 10-second limit. Local transport failures produce `UNAVAILABLE`.
@@ -47,15 +52,25 @@ validated scenario/recording pairs. The match rate divides matching steps
 by all non-cleanup steps, including pending steps. An empty run has rate 0.
 
 Replay executes every step and then cleanup. It scores the matching prefix
-before the first non-cleanup difference and marks the remaining non-cleanup
-steps as pending. Cleanup contributes no scores or tickets.
+and the first non-cleanup difference. Subsequent non-cleanup steps are
+pending. Cleanup contributes no scores or tickets.
 
 - Training also emits `pending_steps`, `per_rpc` (steps and matching steps
   grouped by `rpc_under_test`), `tickets` (`open`, `by_kind`, `stale`), and
   `tool_errors` (diagnostic strings).
 - Holdout emits only the five shared fields. On tool errors, stderr contains
   only the error count. Otherwise stderr is empty. `-issues` is invalid in
-  holdout mode.
+  holdout mode, as is `-steps-out`.
+
+### Step results
+
+In training, `-steps-out` writes a JSON array in scenario name order and then
+in each scenario's step order. Each object has `scenario` (the full
+`<service>/<slug>` name), `step` (the step ID), `rpc` (the short method name),
+and `result` (`match`, `mismatch`, or `pending`). The array covers the steps
+counted in `steps`, except that a scenario with a tool error contributes no
+entries. Replay still exits 2 on tool errors. Use a separate file from
+`-out` when preparing results for [Gate](gate.md).
 
 ## Tickets
 
@@ -76,11 +91,14 @@ and `opaque`.
 The **Baseline** and **Emulator** sections use the first occurrence for each
 key. Each excerpt is limited to 2048 bytes and shows the outcome, the error
 including details, or the protojson field value. Opaque violations use fixed
-text. Emulator field excerpts omit opaque values.
+text. Emulator field excerpts omit opaque values. The two excerpts and
+their headings together stay below 8 KiB.
 
 Replay overwrites current tickets and reports stale keys from existing open
 tickets kept on disk. An unreadable or malformed open ticket is a tool error.
-The `closed/` directory is outside this workflow.
+When `-steps-out` is also supplied, training metrics include `tickets.opened`
+if replay wrote any keys absent from `open/` before this run. Replay leaves
+`closed/` alone.
 
 ## Exit codes
 

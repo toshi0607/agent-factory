@@ -12,11 +12,13 @@ import (
 
 	"google.golang.org/grpc/grpclog"
 
+	"github.com/toshi0607/agent-factory/internal/delivery"
 	"github.com/toshi0607/agent-factory/internal/ticket"
 )
 
 type options struct {
-	scenarios, recordings, policy, emulator, mode, issues, corpusCommit, out string
+	scenarios, recordings, policy, emulator, mode, issues, corpusCommit, out, stepsOut string
+	emulatorArgs                                                                       []string
 }
 
 type summary struct {
@@ -38,6 +40,14 @@ type trainingMetrics struct {
 	PerRPC       map[string]rpcMetrics `json:"per_rpc"`
 	Tickets      ticket.Metrics        `json:"tickets"`
 	ToolErrors   []string              `json:"tool_errors"`
+	stepResults  []stepResult
+}
+
+type stepResult struct {
+	Scenario string `json:"scenario"`
+	Step     string `json:"step"`
+	RPC      string `json:"rpc"`
+	Result   string `json:"result"`
 }
 
 func main() {
@@ -65,22 +75,27 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, st
 	flags.StringVar(&opts.recordings, "recordings", "", "recording directory")
 	flags.StringVar(&opts.policy, "policy", "", "policy file")
 	flags.StringVar(&opts.emulator, "emulator", "", "emulator binary")
+	flags.Func("emulator-arg", "append an emulator argument", func(arg string) error {
+		opts.emulatorArgs = append(opts.emulatorArgs, arg)
+		return nil
+	})
 	flags.StringVar(&opts.mode, "mode", "", "training or holdout")
 	flags.StringVar(&opts.issues, "issues", "", "training issue directory")
 	flags.StringVar(&opts.corpusCommit, "corpus-commit", "unknown", "corpus commit SHA")
 	flags.StringVar(&opts.out, "out", "", "metrics JSON file")
+	flags.StringVar(&opts.stepsOut, "steps-out", "", "training step results JSON file")
 
 	parseErr := flags.Parse(args)
-	issuesSet := false
+	invalidTrainingFlag := false
 	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "issues" {
-			issuesSet = true
+		if (f.Name == "issues" || f.Name == "steps-out") && (opts.mode == "holdout" || f.Value.String() == "") {
+			invalidTrainingFlag = true
 		}
 	})
 	if parseErr != nil || flags.NArg() != 0 || opts.scenarios == "" || opts.recordings == "" ||
 		opts.policy == "" || opts.emulator == "" || (opts.mode != "training" && opts.mode != "holdout") ||
-		(issuesSet && (opts.mode == "holdout" || opts.issues == "")) {
-		fmt.Fprintln(stderr, "usage: replay -scenarios <dir> -recordings <dir> -policy <file> -emulator <binary> -mode training|holdout [-issues <dir>] [-corpus-commit <sha>] [-out <metrics.json>]")
+		invalidTrainingFlag {
+		fmt.Fprintln(stderr, "usage: replay -scenarios <dir> -recordings <dir> -policy <file> -emulator <binary> -mode training|holdout [-emulator-arg <arg>]... [-issues <dir>] [-corpus-commit <sha>] [-out <metrics.json>] [-steps-out <steps.json>]")
 		return 1
 	}
 
@@ -107,6 +122,15 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, st
 		count++
 		if opts.mode == "training" {
 			fmt.Fprintf(stderr, "replay: write metrics: %v\n", err)
+		}
+	}
+	if opts.stepsOut != "" {
+		err := delivery.WriteAtomic(opts.stepsOut, func(w io.Writer) error {
+			return json.NewEncoder(w).Encode(report.stepResults)
+		})
+		if err != nil {
+			count++
+			fmt.Fprintln(stderr, "replay: write step results failed")
 		}
 	}
 	if count != 0 {

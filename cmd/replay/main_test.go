@@ -203,9 +203,12 @@ func TestReplayMatchAndHoldout(t *testing.T) {
 			// A malformed extra scenario must not affect replay of the selected recordings.
 			writeFile(t, filepath.Join(f.scenarios, "secretmanager/unselected.yaml"), "not a scenario")
 			calls := make(chan string, 3)
-			start := func(binary string) (*grpc.ClientConn, func() error, error) {
+			start := func(binary string, args ...string) (*grpc.ClientConn, func() error, error) {
 				if binary != "fake-emulator" {
 					t.Fatalf("emulator binary = %q", binary)
+				}
+				if !slices.Equal(args, []string{"-fixture", "one value"}) {
+					t.Fatalf("emulator args = %q", args)
 				}
 				return serve(t, secretServer{
 					get: func(req *sm.GetSecretRequest) (*sm.Secret, error) {
@@ -230,7 +233,7 @@ func TestReplayMatchAndHoldout(t *testing.T) {
 					},
 				})
 			}
-			args := f.args(tc.mode)
+			args := f.args(tc.mode, "-emulator-arg=-fixture", "-emulator-arg=one value")
 			out := filepath.Join(t.TempDir(), "metrics.json")
 			if tc.toFile {
 				args = append(args, "-out", out)
@@ -310,7 +313,7 @@ cleanup:
 		var stdout, stderr bytes.Buffer
 		calls := make(chan string, 4)
 		started, stopped := 0, 0
-		start := func(string) (*grpc.ClientConn, func() error, error) {
+		start := func(string, ...string) (*grpc.ClientConn, func() error, error) {
 			started++
 			conn, stop, err := serve(t, secretServer{
 				list: func(req *sm.ListSecretsRequest) (*sm.ListSecretsResponse, error) {
@@ -330,7 +333,8 @@ cleanup:
 			}
 			return conn, func() error { stopped++; return stop() }, nil
 		}
-		args := f.args("training", "-issues", f.issues, "-corpus-commit", "abc123")
+		args := f.args("training", "-issues", f.issues, "-corpus-commit", "abc123",
+			"-steps-out", filepath.Join(t.TempDir(), "steps.json"))
 		if code := runWithStarter(args, &stdout, &stderr, start); code != 0 || stderr.Len() != 0 {
 			t.Fatalf("exit %d, stdout %q, stderr %q", code, &stdout, &stderr)
 		}
@@ -338,6 +342,14 @@ cleanup:
 		var metrics trainingMetrics
 		if err := json.Unmarshal(stdout.Bytes(), &metrics); err != nil {
 			t.Fatal(err)
+		}
+		wantOpened := []string{keyUnimplemented, keyMismatch, keyExtra}
+		slices.Sort(wantOpened)
+		if run != 0 {
+			wantOpened = nil
+		}
+		if !slices.Equal(metrics.Tickets.Opened, wantOpened) {
+			t.Fatalf("opened keys = %q, want %q", metrics.Tickets.Opened, wantOpened)
 		}
 		if metrics.Scenarios != 3 || metrics.Steps != 4 || metrics.MatchingSteps != 0 || metrics.PendingSteps != 1 ||
 			metrics.MatchRate != 0 || metrics.PerRPC["GetSecret"] != (rpcMetrics{Steps: 2}) ||
@@ -411,7 +423,7 @@ func TestReplayToolErrors(t *testing.T) {
 					result("fetch", "GetSecret", "{}"))
 			}
 			var starts int
-			start := func(string) (*grpc.ClientConn, func() error, error) {
+			start := func(string, ...string) (*grpc.ClientConn, func() error, error) {
 				starts++
 				return serve(t, secretServer{get: func(*sm.GetSecretRequest) (*sm.Secret, error) {
 					return &sm.Secret{}, nil
@@ -461,7 +473,7 @@ func TestReplayRPCOutcomes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
 			f.add(t, "outcomes", "GetSecret", fmt.Sprintf(getScenario, "outcomes"), false, tc.baseline)
-			start := func(string) (*grpc.ClientConn, func() error, error) {
+			start := func(string, ...string) (*grpc.ClientConn, func() error, error) {
 				if tc.get != nil {
 					return serve(t, secretServer{get: tc.get})
 				}
@@ -511,7 +523,7 @@ func TestReplayUnresolvedVariables(t *testing.T) {
 			cleanup.Cleanup = true
 			f.add(t, slug, "UpdateSecret", fmt.Sprintf(chainScenario, slug), false,
 				result("fetch", "GetSecret", "{}"), update, cleanup)
-			start := func(string) (*grpc.ClientConn, func() error, error) {
+			start := func(string, ...string) (*grpc.ClientConn, func() error, error) {
 				return serve(t, secretServer{get: func(*sm.GetSecretRequest) (*sm.Secret, error) {
 					return &sm.Secret{}, nil
 				}})
@@ -576,7 +588,7 @@ func TestReplayOpaqueTicket(t *testing.T) {
 	f.add(t, slug, "UpdateSecret", fmt.Sprintf(chainScenario, slug), false,
 		result("fetch", "GetSecret", `{"etag":"recorded"}`),
 		result("update", "UpdateSecret", `{"etag":"recorded"}`), cleanup)
-	start := func(string) (*grpc.ClientConn, func() error, error) {
+	start := func(string, ...string) (*grpc.ClientConn, func() error, error) {
 		return serve(t, secretServer{
 			get: func(*sm.GetSecretRequest) (*sm.Secret, error) {
 				return &sm.Secret{Etag: "initial-opaque"}, nil

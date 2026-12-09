@@ -53,11 +53,12 @@ func TestStartProcess(t *testing.T) {
 
 func TestStartProcessTerminatesEmulator(t *testing.T) {
 	binary := script(t, `[ "$1" = "-addr" ] && [ "$2" = "127.0.0.1:0" ] || exit 1
+[ "$#" -eq 4 ] && [ "$3" = "-fixture" ] && [ "$4" = "one value" ] || exit 1
 trap 'printf "terminated" > "$0.term"; exit 0' TERM
 printf 'startup log\ngoogle-cloud-emulator listening on 127.0.0.1:1234\n'
 while :; do /bin/sleep 0.02; done
 `)
-	conn, stop, err := startProcess(binary, 2*time.Second, time.Second)
+	conn, stop, err := startProcess(binary, 2*time.Second, time.Second, "-fixture", "one value")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +78,7 @@ func TestReplayEmulatorStartupFailure(t *testing.T) {
 	f.add(t, "startup", "GetSecret", strings.ReplaceAll(getScenario, "%[1]s", "startup"), false,
 		result("fetch", "GetSecret", "{}"))
 	binary := script(t, "printf 'private child stdout\\n'\nprintf 'private child stderr\\n' >&2\nexec /bin/sleep 30\n")
-	start := func(string) (*grpc.ClientConn, func() error, error) {
+	start := func(string, ...string) (*grpc.ClientConn, func() error, error) {
 		return startProcess(binary, 100*time.Millisecond, 100*time.Millisecond)
 	}
 	var stdout, stderr bytes.Buffer
@@ -177,7 +178,7 @@ func TestReplayInterruptStopsEmulator(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	starts, stops := 0, 0
-	start := func(string) (*grpc.ClientConn, func() error, error) {
+	start := func(string, ...string) (*grpc.ClientConn, func() error, error) {
 		starts++
 		conn, stopServer, err := serve(t, secretServer{get: func(*sm.GetSecretRequest) (*sm.Secret, error) {
 			cancel()

@@ -1,0 +1,128 @@
+package main
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"os"
+	"slices"
+	"strings"
+)
+
+type stepID struct {
+	Scenario string `json:"scenario"`
+	Step     string `json:"step"`
+}
+
+type stepResults map[stepID]string
+
+func compareStepIDs(a, b stepID) int {
+	return cmp.Or(cmp.Compare(a.Scenario, b.Scenario), cmp.Compare(a.Step, b.Step))
+}
+
+func (s stepResults) sameSet(other stepResults) bool {
+	if len(s) != len(other) {
+		return false
+	}
+	for id := range s {
+		if _, ok := other[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func readSteps(path string) (stepResults, error) {
+	var entries []struct {
+		stepID
+		RPC    string `json:"rpc"`
+		Result string `json:"result"`
+	}
+	if err := readJSON(path, &entries); err != nil {
+		return nil, err
+	}
+	if entries == nil {
+		return nil, errors.New("expected a step result array")
+	}
+	results := make(stepResults, len(entries))
+	for _, entry := range entries {
+		service, slug, _ := strings.Cut(entry.Scenario, "/")
+		if service == "" || slug == "" || strings.Contains(slug, "/") ||
+			entry.Step == "" || entry.RPC == "" || strings.Contains(entry.RPC, "/") {
+			return nil, errors.New("invalid step identity or RPC")
+		}
+		switch entry.Result {
+		case "match", "mismatch", "pending":
+		default:
+			return nil, errors.New("invalid step result")
+		}
+		if _, ok := results[entry.stepID]; ok {
+			return nil, errors.New("duplicate step")
+		}
+		results[entry.stepID] = entry.Result
+	}
+	return results, nil
+}
+
+type afterMetrics struct {
+	Mode    string `json:"mode"`
+	Tickets struct {
+		Open   *int     `json:"open"`
+		Stale  []string `json:"stale"`
+		Opened []string `json:"opened"`
+	} `json:"tickets"`
+	ToolErrors []string `json:"tool_errors"`
+}
+
+func readMetrics(path string) (afterMetrics, error) {
+	var report afterMetrics
+	if err := readJSON(path, &report); err != nil {
+		return report, err
+	}
+	t := &report.Tickets
+	if report.Mode != "training" || report.ToolErrors == nil || t.Open == nil ||
+		t.Stale == nil || *t.Open < len(t.Opened) {
+		return report, errors.New("invalid training metrics")
+	}
+	slices.Sort(t.Stale)
+	slices.Sort(t.Opened)
+	seen := make(map[string]bool)
+	for _, keys := range [][]string{t.Stale, t.Opened} {
+		for _, key := range keys {
+			if strings.TrimSpace(key) == "" || seen[key] {
+				return report, errors.New("invalid stale or opened key")
+			}
+			seen[key] = true
+		}
+	}
+	return report, nil
+}
+
+func (m afterMetrics) matchesOpen(open []string) bool {
+	if len(open)-len(m.Tickets.Stale) != *m.Tickets.Open {
+		return false
+	}
+	for _, keys := range [][]string{m.Tickets.Stale, m.Tickets.Opened} {
+		for _, key := range keys {
+			if _, ok := slices.BinarySearch(open, key); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func readJSON(path string, dest any) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("expected a regular JSON file")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, dest)
+}

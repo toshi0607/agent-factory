@@ -32,6 +32,7 @@ type Metrics struct {
 	Open   int            `json:"open"`
 	ByKind map[string]int `json:"by_kind"`
 	Stale  []string       `json:"stale"`
+	Opened []string       `json:"opened,omitempty"`
 }
 
 // Set groups the first failing step of each scenario by ticket key.

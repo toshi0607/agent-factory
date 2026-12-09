@@ -24,20 +24,51 @@ func (s *Set) Write(dir string) (Metrics, []error) {
 	if err := os.MkdirAll(open, 0o755); err != nil {
 		return metrics, []error{err}
 	}
-	info, err := os.Lstat(open)
+
+	existing, errs, err := readOpen(open)
 	if err != nil {
 		return metrics, []error{err}
 	}
-	if !info.IsDir() {
-		return metrics, []error{fmt.Errorf("%s must be an open ticket directory", open)}
-	}
-
-	var errs []error
 	stale := make(map[string]bool)
+	previous := make(map[string]bool, len(existing))
+	for _, file := range existing {
+		previous[file.key] = true
+		if _, current := s.issues[file.key]; !current {
+			stale[file.key] = true
+		}
+	}
+	metrics.Stale = append(metrics.Stale, slices.Sorted(maps.Keys(stale))...)
+
+	for _, key := range slices.Sorted(maps.Keys(s.issues)) {
+		i := s.issues[key]
+		file := filepath.Join(open, i.filename())
+		if err := writeTicket(dir, file, i.render(s.commit)); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", file, err))
+		} else if !previous[key] {
+			metrics.Opened = append(metrics.Opened, key)
+		}
+	}
+	return metrics, errs
+}
+
+type openTicket struct {
+	name, key string
+}
+
+func readOpen(open string) ([]openTicket, []error, error) {
+	info, err := os.Lstat(open)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.IsDir() {
+		return nil, nil, fmt.Errorf("%s must be an open ticket directory", open)
+	}
 	entries, err := os.ReadDir(open)
 	if err != nil {
-		errs = append(errs, err)
+		return nil, []error{err}, nil
 	}
+	var files []openTicket
+	var errs []error
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".md" {
 			continue
@@ -48,20 +79,9 @@ func (s *Set) Write(dir string) (Metrics, []error) {
 			errs = append(errs, fmt.Errorf("%s: %w", file, err))
 			continue
 		}
-		if _, current := s.issues[key]; !current {
-			stale[key] = true
-		}
+		files = append(files, openTicket{entry.Name(), key})
 	}
-	metrics.Stale = append(metrics.Stale, slices.Sorted(maps.Keys(stale))...)
-
-	for _, key := range slices.Sorted(maps.Keys(s.issues)) {
-		i := s.issues[key]
-		file := filepath.Join(open, i.filename())
-		if err := writeTicket(dir, file, i.render(s.commit)); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", file, err))
-		}
-	}
-	return metrics, errs
+	return files, errs, nil
 }
 
 func readKey(file string, mode fs.FileMode) (string, error) {

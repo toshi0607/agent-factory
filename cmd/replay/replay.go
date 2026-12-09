@@ -33,10 +33,11 @@ var errInterrupted = errors.New("interrupted")
 
 func replay(ctx context.Context, opts options, start emulatorStarter) trainingMetrics {
 	report := trainingMetrics{
-		summary:    summary{Mode: opts.mode},
-		PerRPC:     make(map[string]rpcMetrics),
-		Tickets:    ticket.Metrics{ByKind: make(map[string]int), Stale: []string{}},
-		ToolErrors: []string{},
+		summary:     summary{Mode: opts.mode},
+		PerRPC:      make(map[string]rpcMetrics),
+		Tickets:     ticket.Metrics{ByKind: make(map[string]int), Stale: []string{}},
+		ToolErrors:  []string{},
+		stepResults: []stepResult{},
 	}
 	p, err := policy.Load(opts.policy)
 	if err != nil {
@@ -77,7 +78,10 @@ func replay(ctx context.Context, opts options, start emulatorStarter) trainingMe
 		}
 		report.Scenarios++
 		report.Steps += len(s.Steps)
-		matching, pending, errs := replayScenario(ctx, opts.emulator, start, s, recorded, p.Compare, issues)
+		matching, pending, results, errs := replayScenario(ctx, opts, start, s, recorded, p.Compare, issues)
+		if len(errs) == 0 {
+			report.stepResults = append(report.stepResults, results...)
+		}
 		report.MatchingSteps += matching
 		report.PendingSteps += pending
 		group := report.PerRPC[s.RPCUnderTest]
@@ -93,6 +97,9 @@ func replay(ctx context.Context, opts options, start emulatorStarter) trainingMe
 	}
 	if issues != nil {
 		metrics, errs := issues.Write(opts.issues)
+		if opts.stepsOut == "" {
+			metrics.Opened = nil
+		}
 		report.Tickets = metrics
 		for _, err := range errs {
 			report.ToolErrors = append(report.ToolErrors, err.Error())
@@ -158,12 +165,12 @@ func loadPair(scenarios string, root fs.FS, name string) (scenario.Scenario, map
 	return s, recorded, nil
 }
 
-func replayScenario(ctx context.Context, binary string, start emulatorStarter, s scenario.Scenario, recorded map[string]recording.Step,
+func replayScenario(ctx context.Context, opts options, start emulatorStarter, s scenario.Scenario, recorded map[string]recording.Step,
 	rules *policy.Compare, issues *ticket.Set,
-) (matching, pending int, errs []error) {
-	conn, stop, err := start(binary)
+) (matching, pending int, results []stepResult, errs []error) {
+	conn, stop, err := start(opts.emulator, opts.emulatorArgs...)
 	if err != nil {
-		return 0, 0, []error{err}
+		return 0, 0, nil, []error{err}
 	}
 	defer func() {
 		if err := stop(); err != nil {
@@ -173,17 +180,26 @@ func replayScenario(ctx context.Context, binary string, start emulatorStarter, s
 
 	session := compare.NewSession(rules)
 	responses := make(map[string]proto.Message)
+	if opts.stepsOut != "" {
+		results = make([]stepResult, len(s.Steps))
+	}
 	failed := false
 	for group, steps := range [][]scenario.Step{s.Steps, s.Cleanup} {
 		cleanup := group == 1
-		for _, step := range steps {
+		for i, step := range steps {
 			candidate, err := execute(ctx, conn, step, cleanup, responses)
 			// A cancelled call says nothing about the emulator. Stop without scoring it.
 			if ctx.Err() != nil {
-				return matching, pending, append(errs, fmt.Errorf("step %s: %w", step.ID, errInterrupted))
+				return matching, pending, nil, append(errs, fmt.Errorf("step %s: %w", step.ID, errInterrupted))
 			}
 			if err != nil {
 				errs = append(errs, fmt.Errorf("step %s: %w", step.ID, err))
+			}
+			var score *stepResult
+			if !cleanup && opts.stepsOut != "" {
+				_, rpc, _ := strings.Cut(step.RPC, "/")
+				results[i] = stepResult{s.Name, step.ID, rpc, "pending"}
+				score = &results[i]
 			}
 			if !cleanup && failed {
 				pending++
@@ -198,9 +214,15 @@ func replayScenario(ctx context.Context, binary string, start emulatorStarter, s
 			}
 			if len(diffs) == 0 {
 				matching++
+				if score != nil {
+					score.Result = "match"
+				}
 				continue
 			}
 			failed = true
+			if score != nil {
+				score.Result = "mismatch"
+			}
 			if issues != nil {
 				if err := issues.Add(s.Name, baseline, candidate, diffs); err != nil {
 					errs = append(errs, fmt.Errorf("step %s: %w", step.ID, err))
@@ -208,7 +230,7 @@ func replayScenario(ctx context.Context, binary string, start emulatorStarter, s
 			}
 		}
 	}
-	return matching, pending, errs
+	return matching, pending, results, errs
 }
 
 func execute(ctx context.Context, conn *grpc.ClientConn, step scenario.Step, cleanup bool, responses map[string]proto.Message) (recording.Step, error) {

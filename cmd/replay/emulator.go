@@ -19,7 +19,7 @@ import (
 	"google.golang.org/grpc/stats"
 )
 
-type emulatorStarter func(binary string) (*grpc.ClientConn, func() error, error)
+type emulatorStarter func(binary string, args ...string) (*grpc.ClientConn, func() error, error)
 
 const (
 	startupLimit  = 5 * time.Second
@@ -27,18 +27,18 @@ const (
 	listeningLine = "google-cloud-emulator listening on "
 )
 
-func startEmulator(binary string) (*grpc.ClientConn, func() error, error) {
-	return startProcess(binary, startupLimit, shutdownLimit)
+func startEmulator(binary string, args ...string) (*grpc.ClientConn, func() error, error) {
+	return startProcess(binary, startupLimit, shutdownLimit, args...)
 }
 
 // startProcess runs the emulator with only PATH and a private HOME and TMPDIR
 // in its own process group, so stop can end any processes it starts.
-func startProcess(binary string, startup, shutdown time.Duration) (*grpc.ClientConn, func() error, error) {
+func startProcess(binary string, startup, shutdown time.Duration, args ...string) (*grpc.ClientConn, func() error, error) {
 	home, err := os.MkdirTemp("", "replay-emulator-")
 	if err != nil {
 		return nil, nil, err
 	}
-	cmd := exec.Command(binary, "-addr", "127.0.0.1:0")
+	cmd := exec.Command(binary, append([]string{"-addr", "127.0.0.1:0"}, args...)...)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	output, writer, err := os.Pipe()
