@@ -12,9 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/toshi0607/agent-factory/internal/patchcheck"
-	"github.com/toshi0607/agent-factory/judge/google-cloud-emulator/p0"
+	"github.com/toshi0607/agent-factory/internal/work"
 	"github.com/toshi0607/agent-factory/poc/record"
 )
 
@@ -22,6 +23,7 @@ type options struct {
 	product, taskID, p0check, work, patch, script, genScript     string
 	archive, runner, image, modcache, buildScript, regressScript string
 	noPatch                                                      bool
+	ticketOptions
 }
 
 const (
@@ -45,7 +47,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (record.CheckResu
 	flags := flag.NewFlagSet("checkpatch", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {
-		fmt.Fprintln(stderr, "usage: checkpatch (-product <dir> | -product-archive <tar.gz>) -task <id> -p0check <bin> -work <dir> (-patch <file> | -no-patch) [-gen-script <file>] (-runner direct [-script <file>] | -runner docker -image <ref> -modcache <dir> [-build-script <file>] [-regress-script <file>])")
+		fmt.Fprintln(stderr, "usage: checkpatch (-product <dir> | -product-archive <tar.gz>) -task <id> -p0check <bin> -work <dir> (-patch <file> | -no-patch) [-gen-script <file>] (-runner direct [-script <file>] | -runner docker -image <ref> -modcache <dir> [-build-script <file>] [-regress-script <file>])\n       ticket work uses -manifest <file> -replay <bin> -gate <bin> -policy <file> -work-id <id> [-now <RFC3339>] [-emubox <bin> for Docker] in place of -p0check")
 	}
 	flags.StringVar(&opt.product, "product", "", "product repository")
 	flags.StringVar(&opt.archive, "product-archive", "", "product Git archive (.tar.gz)")
@@ -62,16 +64,30 @@ func run(ctx context.Context, args []string, stderr io.Writer) (record.CheckResu
 	flags.StringVar(&opt.image, "image", "", "Docker image for the check")
 	flags.StringVar(&opt.modcache, "modcache", "", "populated Go module cache for Docker")
 
+	flags.StringVar(&opt.manifest, "manifest", "", "prepare manifest for ticket work")
+	flags.StringVar(&opt.replay, "replay", "", "trusted replay binary")
+	flags.StringVar(&opt.gate, "gate", "", "trusted gate binary")
+	flags.StringVar(&opt.policy, "policy", "", "trusted replay comparison policy")
+	flags.StringVar(&opt.emubox, "emubox", "", "trusted Docker emulator wrapper")
+	flags.StringVar(&opt.workID, "work-id", "", "ticket work identifier")
+	flags.StringVar(&opt.now, "now", time.Now().UTC().Truncate(time.Second).Format(time.RFC3339), "gate timestamp")
+
 	parseErr := flags.Parse(args)
 	out := record.CheckResult{Task: opt.taskID, GenChangedPaths: []string{}, Failures: []record.Failure{}}
 	if parseErr != nil {
 		out.Error = parseErr.Error()
 		return out, 2
 	}
-	if flags.NArg() != 0 || (opt.product == "") == (opt.archive == "") || opt.taskID == "" || opt.p0check == "" ||
+	task, known := work.Parse(opt.taskID)
+	isTicket := known && task.Ticket != ""
+	if isTicket && opt.regressScript == "" {
+		opt.regressScript = "scripts/p0-regress-tree.sh"
+	}
+	if flags.NArg() != 0 || (opt.product == "") == (opt.archive == "") || opt.taskID == "" ||
+		(!isTicket && opt.p0check == "") || (isTicket && (!opt.ticketOptions.valid(opt.runner) || opt.buildScript == "")) ||
 		opt.work == "" || opt.genScript == "" || opt.noPatch == (opt.patch != "") ||
 		(opt.runner != "direct" && opt.runner != "docker") ||
-		(opt.runner == "direct" && (opt.script == "" || opt.regressScript != "")) ||
+		(opt.runner == "direct" && !isTicket && (opt.script == "" || opt.regressScript != "")) ||
 		(opt.runner == "docker" && (opt.image == "" || strings.HasPrefix(opt.image, "-") || opt.modcache == "" || opt.buildScript == "")) {
 		flags.Usage()
 		out.Error = "invalid arguments"
@@ -81,7 +97,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (record.CheckResu
 	if opt.runner == "docker" && opt.regressScript == "" {
 		out.Regression.Status = "skipped"
 	}
-	for _, name := range []*string{&opt.product, &opt.work, &opt.p0check, &opt.script, &opt.genScript, &opt.modcache, &opt.buildScript, &opt.regressScript} {
+	for _, name := range []*string{&opt.product, &opt.work, &opt.p0check, &opt.script, &opt.genScript, &opt.modcache, &opt.buildScript, &opt.regressScript, &opt.replay, &opt.gate, &opt.policy, &opt.emubox} {
 		if *name == "" {
 			continue
 		}
@@ -93,15 +109,14 @@ func run(ctx context.Context, args []string, stderr io.Writer) (record.CheckResu
 		*name = abs
 	}
 
-	code, err := check(ctx, opt, &out, stderr)
+	code, err := check(ctx, opt, task, known, &out, stderr)
 	if err != nil {
 		out.Error = err.Error()
 	}
 	return out, code
 }
 
-func check(ctx context.Context, opt options, out *record.CheckResult, stderr io.Writer) (int, error) {
-	task, known := p0.Lookup(opt.taskID)
+func check(ctx context.Context, opt options, task work.Task, known bool, out *record.CheckResult, stderr io.Writer) (int, error) {
 	var patch []byte
 	if !opt.noPatch {
 		var err error
@@ -130,8 +145,21 @@ func check(ctx context.Context, opt options, out *record.CheckResult, stderr io.
 	}
 	baseCommit := strings.TrimSpace(string(head))
 	if !opt.noPatch {
-		if code, err := inspectPatch(privateRepo, baseCommit, task, patch); err != nil {
+		var code int
+		if task.Ticket != "" {
+			code, err = inspectTicketPatch(privateRepo, baseCommit, patch)
+		} else {
+			code, err = inspectPatch(privateRepo, baseCommit, task.P0, patch)
+		}
+		if err != nil {
 			return code, err
+		}
+	}
+	var input ticketInput
+	if task.Ticket != "" {
+		input, err = loadTicketInput(opt, privateRepo, baseCommit, task.Ticket)
+		if err != nil {
+			return 2, err
 		}
 	}
 	out.PathsOK = true
@@ -149,6 +177,9 @@ func check(ctx context.Context, opt options, out *record.CheckResult, stderr io.
 	}
 	if !opt.noPatch {
 		if _, err := patchcheck.GitWithEnv(tree, patch, env, "apply", "--index", "--"); err != nil {
+			if task.Ticket != "" {
+				return patchcheck.GitRejectionCode(err), fmt.Errorf("cannot apply ticket patch")
+			}
 			return patchcheck.GitRejectionCode(err), err
 		}
 		if _, err := patchcheck.GitWithEnv(tree, nil, env, "-c", gitName, "-c", gitEmail,
@@ -157,7 +188,7 @@ func check(ctx context.Context, opt options, out *record.CheckResult, stderr io.
 		}
 	}
 	out.ApplyOK = true
-	return judge(ctx, opt, tree, env, out, stderr)
+	return judge(ctx, opt, tree, env, input, out, stderr)
 }
 
 func prepareRepository(opt options) (string, error) {

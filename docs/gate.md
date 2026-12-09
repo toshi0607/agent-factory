@@ -38,6 +38,34 @@ including the issue directory, the scenario and handler sources, the
 replay results, the metrics log, and the verdict. Give gate exclusive
 write access to its outputs and the issue directory while it runs.
 
+## Judge integration
+
+For [ticket work](ticket-work.md), checkpatch builds the base emulator and the
+patched emulator after generation and regression checks. Both replays use the
+base scenarios, recordings, and corpus commit, with separate copies of the base
+issues. Checkpatch passes both step reports, the after metrics and issues, and
+the patched handler directory to gate. Gate appends its metrics line to a scratch
+copy of `metrics/loop.jsonl`, or creates the scratch file if the tree has none.
+
+With the Docker runner, trusted replay and gate run on the host. Builds and
+regression use the existing network-disabled build environment. The base and
+candidate builds each have a separate writable build cache. For each
+scenario, replay launches the trusted `emubox` wrapper, which starts a container
+with `--network none`, dropped capabilities, no new privileges, a read-only
+root filesystem, a 1024 PID limit, and a 4 GiB memory limit. The two mounts
+are the build directory (read-only) and a fresh per-scenario socket directory
+(read-write). The product must listen with `-addr unix:/sock/emu.sock` and print
+`google-cloud-emulator listening on unix:/sock/emu.sock`. The wrapper announces
+the socket's host path, forwards termination, and removes the container and
+socket directory. The P0 internal bridge uses an isolated gateway, which
+prevents the host from connecting to it.
+
+The emulator container has no mounts for the corpus, step reports, issue
+copies, metrics, verdict, or gate patch. The wrapper forwards only the
+translated readiness line and discards the other emulator output. With the
+direct runner, intended for local development, replay starts the emulator as
+a plain child process with the host user's file access.
+
 ## Verdict rules
 
 Gate passes when all of the following conditions hold. The reason codes

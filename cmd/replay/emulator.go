@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -94,21 +96,17 @@ func startProcess(binary string, startup, shutdown time.Duration, args ...string
 	defer timer.Stop()
 	select {
 	case addr, ok := <-listening:
-		host, port, err := net.SplitHostPort(addr)
-		portNumber, portErr := strconv.ParseUint(port, 10, 16)
-		switch {
-		case !ok:
-			err = errors.New("emulator stdout closed before the listening line")
-		case err != nil || host != "127.0.0.1" || portErr != nil || portNumber == 0:
-			err = errors.New("emulator listening address must be 127.0.0.1 with a nonzero numeric port")
-		default:
-			conn, err := newEmulatorClient(addr)
-			if err == nil {
-				return conn, func() error { return errors.Join(conn.Close(), stop()) }, nil
-			}
+		if !ok {
+			return nil, nil, errors.Join(errors.New("emulator stdout closed before the listening line"), stop())
+		}
+		if err := validateListeningAddress(addr); err != nil {
 			return nil, nil, errors.Join(err, stop())
 		}
-		return nil, nil, errors.Join(err, stop())
+		conn, err := newEmulatorClient(addr)
+		if err != nil {
+			return nil, nil, errors.Join(err, stop())
+		}
+		return conn, func() error { return errors.Join(conn.Close(), stop()) }, nil
 	case <-timer.C:
 		return nil, nil, errors.Join(errors.New("timed out waiting for emulator listening line"), stop())
 	}
@@ -130,6 +128,21 @@ func readListeningAddress(output io.Reader, listening chan<- string) {
 	}
 }
 
+func validateListeningAddress(addr string) error {
+	if socket, ok := strings.CutPrefix(addr, "unix:"); ok {
+		if !filepath.IsAbs(socket) || strings.ContainsRune(socket, 0) {
+			return errors.New("emulator Unix socket path must be absolute")
+		}
+		return nil
+	}
+	host, port, err := net.SplitHostPort(addr)
+	portNumber, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || host != "127.0.0.1" || portErr != nil || portNumber == 0 {
+		return errors.New("emulator listening address must be 127.0.0.1 with a nonzero numeric port")
+	}
+	return nil
+}
+
 func newEmulatorClient(addr string, options ...grpc.DialOption) (*grpc.ClientConn, error) {
 	defaults := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -138,7 +151,11 @@ func newEmulatorClient(addr string, options ...grpc.DialOption) (*grpc.ClientCon
 		grpc.WithDisableRetry(),
 		grpc.WithStatsHandler(statusTracker{}),
 	}
-	return grpc.NewClient("passthrough:///"+addr, append(defaults, options...)...)
+	target := "passthrough:///" + addr
+	if socket, ok := strings.CutPrefix(addr, "unix:"); ok {
+		target = (&url.URL{Scheme: "unix", Path: socket}).String()
+	}
+	return grpc.NewClient(target, append(defaults, options...)...)
 }
 
 type statusKey struct{}

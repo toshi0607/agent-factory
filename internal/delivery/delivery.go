@@ -15,9 +15,10 @@ import (
 const ManifestName = "manifest.json"
 
 type Manifest struct {
-	Task       string `json:"task"`
-	BaseCommit string `json:"base_commit"`
-	Files      []File `json:"files"`
+	Task         string `json:"task"`
+	BaseCommit   string `json:"base_commit"`
+	CorpusCommit string `json:"corpus_commit,omitempty"`
+	Files        []File `json:"files"`
 }
 
 type File struct {
@@ -36,7 +37,19 @@ func (m Manifest) Write(w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "{\"task\":%s,\"base_commit\":%s,\"files\":[\n", task, base); err != nil {
+	if _, err := fmt.Fprintf(w, "{\"task\":%s,\"base_commit\":%s,", task, base); err != nil {
+		return err
+	}
+	if m.CorpusCommit != "" {
+		commit, err := json.Marshal(m.CorpusCommit)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "\"corpus_commit\":%s,", commit); err != nil {
+			return err
+		}
+	}
+	if _, err := io.WriteString(w, "\"files\":[\n"); err != nil {
 		return err
 	}
 	for i, file := range m.Files {

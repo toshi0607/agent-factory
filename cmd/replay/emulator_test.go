@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,6 +16,9 @@ import (
 
 	sm "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 func script(t *testing.T, source string) string {
@@ -206,5 +212,70 @@ while :; do /bin/sleep 0.02; done
 	}
 	if err := stop(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStartProcessDialsUnixSocket(t *testing.T) {
+	// Unix socket paths are limited to about 100 bytes.
+	dir, err := os.MkdirTemp("/tmp", "replay-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "emu space.sock")
+	lis, err := net.Listen("unix", socket)
+	if errors.Is(err, os.ErrPermission) {
+		t.Skipf("Unix bind restricted: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	sm.RegisterSecretManagerServiceServer(server, secretServer{})
+	go server.Serve(lis)
+	t.Cleanup(server.Stop)
+	binary := script(t, "printf '%s%s\\n' 'google-cloud-emulator listening on unix:' \"$3\"\nexec /bin/sleep 30\n")
+	conn, stop, err := startProcess(binary, 2*time.Second, time.Second, socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, err = sm.NewSecretManagerServiceClient(conn).GetSecret(ctx, &sm.GetSecretRequest{})
+	if status.Code(err) != codes.Unimplemented {
+		t.Fatalf("Unix RPC returned %v", err)
+	}
+}
+
+func TestUnixEmulatorClientDialAddress(t *testing.T) {
+	const socket = "/fixture/emu space.sock"
+	lis := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	sm.RegisterSecretManagerServiceServer(server, secretServer{})
+	go server.Serve(lis)
+	t.Cleanup(server.Stop)
+	conn, err := newEmulatorClient("unix:"+socket, grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+		if addr != "unix://"+socket {
+			return nil, fmt.Errorf("unexpected Unix address: %q", addr)
+		}
+		return lis.DialContext(ctx)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if got := conn.Target(); got != "unix:///fixture/emu%20space.sock" {
+		t.Fatalf("client target = %q", got)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, err = sm.NewSecretManagerServiceClient(conn).GetSecret(ctx, &sm.GetSecretRequest{})
+	if status.Code(err) != codes.Unimplemented {
+		t.Fatalf("Unix target RPC returned %v", err)
 	}
 }

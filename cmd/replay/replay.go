@@ -39,7 +39,7 @@ func replay(ctx context.Context, opts options, start emulatorStarter) trainingMe
 		ToolErrors:  []string{},
 		stepResults: []stepResult{},
 	}
-	p, err := policy.Load(opts.policy)
+	rules, err := loadComparePolicy(opts.policy, opts.mode)
 	if err != nil {
 		report.ToolErrors = append(report.ToolErrors, err.Error())
 		return report
@@ -64,7 +64,7 @@ func replay(ctx context.Context, opts options, start emulatorStarter) trainingMe
 	slices.Sort(names)
 	var issues *ticket.Set
 	if opts.issues != "" {
-		issues = ticket.NewSet(opts.corpusCommit, p.Compare)
+		issues = ticket.NewSet(opts.corpusCommit, rules)
 	}
 	for _, name := range names {
 		if ctx.Err() != nil {
@@ -78,7 +78,7 @@ func replay(ctx context.Context, opts options, start emulatorStarter) trainingMe
 		}
 		report.Scenarios++
 		report.Steps += len(s.Steps)
-		matching, pending, results, errs := replayScenario(ctx, opts, start, s, recorded, p.Compare, issues)
+		matching, pending, results, errs := replayScenario(ctx, opts, start, s, recorded, rules, issues)
 		if len(errs) == 0 {
 			report.stepResults = append(report.stepResults, results...)
 		}

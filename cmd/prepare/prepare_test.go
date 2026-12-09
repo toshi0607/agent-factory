@@ -19,6 +19,7 @@ import (
 
 	"github.com/toshi0607/agent-factory/internal/delivery"
 	"github.com/toshi0607/agent-factory/internal/policy"
+	"go.yaml.in/yaml/v3"
 )
 
 type transportFunc func(*http.Request) (*http.Response, error)
@@ -297,4 +298,120 @@ func mustRead(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+func TestPrepareTicket(t *testing.T) {
+	product, _ := gitProduct(t)
+	t.Chdir("../..")
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := commandOutput(exec.CommandContext(t.Context(), "git", append([]string{"-C", product}, args...)...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(out)
+	}
+	commit := func(message string) string {
+		t.Helper()
+		git("add", "-A")
+		git("-c", "user.name=Fixture", "-c", "user.email=fixture", "commit", "--no-gpg-sign", "-m", message)
+		return git("rev-parse", "HEAD")
+	}
+	if err := os.Mkdir(filepath.Join(product, "corpus"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(product, "corpus", "test.txt"), "invented corpus\n")
+	corpus := commit("corpus")
+	if err := os.MkdirAll(filepath.Join(product, "issues/open"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const name = "fixture-issue.md"
+	const body = "---\r\nkey: fixture-key\r\n---\r\n\r\n```\r\nfixture data\r\n```"
+	mustWrite(t, filepath.Join(product, "issues/open", name), body)
+	base := commit("ticket")
+	out := t.TempDir()
+	replay := filepath.Join(t.TempDir(), "binary")
+	mustWrite(t, replay, "fake replay bytes")
+	cfg, err := policy.Load("policy/google-cloud-emulator.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := preparer{
+		proxyBase: "https://proxy.example.invalid",
+		goList:    func(context.Context, string) (string, error) { return "", nil },
+		http: &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("unexpected HTTP request")
+			return nil, nil
+		})},
+	}
+	// Seed a verified cached toolchain in the output directory.
+	const cachedToolchain = "toolchain bytes"
+	policyPath := filepath.Join(t.TempDir(), "policy.yaml")
+	policyText := mustRead(t, "policy/google-cloud-emulator.yaml")
+	policyText = strings.Replace(policyText, cfg.Toolchain.Go.SHA256, fmt.Sprintf("%x", sha256.Sum256([]byte(cachedToolchain))), 1)
+	mustWrite(t, policyPath, policyText)
+	mustWrite(t, filepath.Join(out, cfg.Toolchain.Go.Filename), cachedToolchain)
+	args := []string{"-policy", policyPath, "-product", product, "-task", "ticket:" + name, "-out", out, "-replay", replay}
+	if err := p.run(t.Context(), append(slices.Clone(args), "-role", "probe")); err == nil {
+		t.Fatal("prepare accepted a non-fixer role")
+	}
+	if err := p.run(t.Context(), args); err != nil {
+		t.Fatal(err)
+	}
+	var manifest delivery.Manifest
+	if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(out, delivery.ManifestName))), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Task != "ticket:"+name || manifest.BaseCommit != base || manifest.CorpusCommit != corpus {
+		t.Fatalf("unexpected manifest metadata: %+v", manifest)
+	}
+	for _, name := range []string{"task.md", "replay", "compare-policy.yaml"} {
+		file, err := delivery.Inspect(filepath.Join(out, name))
+		if err != nil || !slices.Contains(manifest.Files, file) || file.Bytes == 0 {
+			t.Fatalf("delivery entry for %s: %+v (%v)", name, file, err)
+		}
+	}
+	task := mustRead(t, filepath.Join(out, "task.md"))
+	for _, want := range []string{"DATA", "AGENTS.md", "-emulator-arg -project-number -emulator-arg example-project=123456789012",
+		"-mode training -scenarios corpus/scenarios -recordings corpus/recordings", "compare-policy.yaml",
+		"Never point it at the repository's issues/", "````\n" + body + "\n````\n"} {
+		if !strings.Contains(task, want) {
+			t.Errorf("task prompt missing %q", want)
+		}
+	}
+	if got := mustRead(t, filepath.Join(out, "replay")); got != "fake replay bytes" {
+		t.Fatal("replay was not copied")
+	}
+	var compare map[string]policy.Compare
+	if err := yaml.Unmarshal([]byte(mustRead(t, filepath.Join(out, "compare-policy.yaml"))), &compare); err != nil {
+		t.Fatal(err)
+	}
+	if len(compare) != 1 || !slices.Equal(compare["compare"].Opaque, cfg.Compare.Opaque) {
+		t.Fatal("delivery policy should contain only the comparison rules")
+	}
+}
+
+func TestTaskIDValidation(t *testing.T) {
+	for _, tc := range []struct {
+		id      string
+		invalid bool
+	}{
+		{"sm-create-get", false},
+		{"long-session", false},
+		{"conditions-probe", false},
+		{"ticket:fixture-issue.md", false},
+		{"ticket:Fixture.md", true},
+		{"ticket:../fixture.md", true},
+		{"../task", true},
+		{"task id", true},
+	} {
+		err := preparer{}.run(t.Context(), []string{"-policy", filepath.Join(t.TempDir(), "missing.yaml"),
+			"-product", t.TempDir(), "-task", tc.id, "-out", t.TempDir(), "-replay", "replay"})
+		if err == nil {
+			t.Fatalf("%q: run succeeded with a missing policy", tc.id)
+		}
+		if got := err.Error() == "invalid task ID"; got != tc.invalid {
+			t.Errorf("%q: invalid task ID = %v, want %v (error %q)", tc.id, got, tc.invalid, err)
+		}
+	}
 }

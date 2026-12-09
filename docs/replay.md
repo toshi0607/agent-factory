@@ -10,7 +10,8 @@ replay -scenarios <dir> -recordings <dir> -policy <file> \
 See [Corpus](corpus.md) for the YAML and JSONL layouts. Replay pairs each
 recording with its same-name scenario, checks the SHA-256 of the YAML bytes,
 and processes the pairs in scenario name order. `-policy` supplies the
-`compare.opaque` rules.
+`compare.opaque` rules. Training also accepts a policy whose only top-level
+key is `compare`, as delivered by [ticket prepare](ticket-work.md).
 
 Each scenario starts a fresh emulator with `-addr 127.0.0.1:0`. Its
 environment contains only `PATH` and a new temporary directory as `HOME` and
@@ -20,7 +21,10 @@ arguments, in the order supplied. For example, use
 `-emulator-arg=-project-number -emulator-arg=example-project=123456789012`
 to append the flag and its value as two arguments.
 Replay waits up to 5 seconds for `google-cloud-emulator listening on <addr>`
-on stdout, then uses insecure gRPC to the announced port on `127.0.0.1`.
+on stdout, then opens an insecure gRPC connection. The announced address can be
+a nonzero port on `127.0.0.1` or `unix:<absolute-path>`. Replay uses the gRPC
+`unix://<absolute-path>` target for a Unix socket. A wrapper can accept replay's
+TCP address argument and announce the host path of a Unix socket instead.
 Calls have a 10-second limit. Local transport failures produce `UNAVAILABLE`.
 At the end of the scenario, replay sends SIGTERM to the process group, sends
 SIGKILL after 5 seconds if the emulator is still running, then sends SIGKILL

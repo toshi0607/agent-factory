@@ -19,6 +19,7 @@ import (
 	"github.com/toshi0607/agent-factory/internal/claude"
 	"github.com/toshi0607/agent-factory/internal/delivery"
 	"github.com/toshi0607/agent-factory/internal/policy"
+	"github.com/toshi0607/agent-factory/internal/work"
 )
 
 const (
@@ -75,6 +76,9 @@ func (r runner) start(ctx context.Context, policyPath, roleName, candidate, file
 	manifest, err := parseManifest(manifestData, cfg.Toolchain.Go)
 	if err != nil {
 		return err
+	}
+	if strings.HasPrefix(manifest.Task, "ticket:") && roleName != work.TicketRole {
+		return errors.New("ticket work requires the fixer role")
 	}
 	if probeRole(roleName) && !slices.ContainsFunc(manifest.Files, func(file delivery.File) bool {
 		return file.Name == probeScriptName
@@ -214,6 +218,13 @@ func parseManifest(data []byte, goTool policy.Go) (delivery.Manifest, error) {
 	required := map[string]bool{
 		"setup.sh": false, "finish.sh": false, probeScriptName: false, "task.md": false, "product.tar.gz": false,
 		goTool.Filename: false, "modproxy.tar.gz": false,
+	}
+	if strings.HasPrefix(m.Task, "ticket:") {
+		if _, ok := work.Parse(m.Task); !ok || !work.ValidCommit(m.CorpusCommit) {
+			return m, errors.New("invalid ticket manifest task or corpus commit")
+		}
+		required[work.ReplayFile] = false
+		required[work.CompareFile] = false
 	}
 	for _, item := range m.Files {
 		seen, allowed := required[item.Name]

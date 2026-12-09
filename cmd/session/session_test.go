@@ -22,6 +22,7 @@ import (
 	"github.com/toshi0607/agent-factory/internal/claude"
 	"github.com/toshi0607/agent-factory/internal/claudeauth"
 	"github.com/toshi0607/agent-factory/internal/delivery"
+	"github.com/toshi0607/agent-factory/internal/policy"
 	"github.com/toshi0607/agent-factory/poc/record"
 )
 
@@ -1328,5 +1329,36 @@ func TestOutputFilesSelectsExactNamesAndLatestCandidate(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(ids, map[string]string{patchName: "new", pathsName: "last"}) ||
 		!slices.Equal(notes, []string{"patch.diff had 2 candidates", "changed-paths.txt had 3 candidates"}) {
 		t.Fatalf("outputFiles = %v, %v, %v", ids, notes, err)
+	}
+}
+
+func TestParseTicketDeliveryManifest(t *testing.T) {
+	tool := policy.Go{Filename: "go1.26.11.linux-amd64.tar.gz", SHA256: strings.Repeat("a", 64)}
+	manifest := delivery.Manifest{
+		Task: "ticket:fixture-issue.md", BaseCommit: strings.Repeat("a", 40), CorpusCommit: strings.Repeat("b", 40),
+	}
+	for _, name := range []string{"setup.sh", "finish.sh", "task.md", "product.tar.gz", tool.Filename, "replay", "compare-policy.yaml"} {
+		manifest.Files = append(manifest.Files, delivery.File{Name: name, SHA256: tool.SHA256, Bytes: 1})
+	}
+	parse := func(manifest delivery.Manifest) error {
+		t.Helper()
+		var data bytes.Buffer
+		if err := manifest.Write(&data); err != nil {
+			t.Fatal(err)
+		}
+		_, err := parseManifest(data.Bytes(), tool)
+		return err
+	}
+	if err := parse(manifest); err != nil {
+		t.Fatal(err)
+	}
+	missing := manifest
+	missing.Files = missing.Files[:len(missing.Files)-1]
+	if err := parse(missing); err == nil {
+		t.Fatal("ticket manifest accepted without compare policy")
+	}
+	manifest.CorpusCommit = "not-a-commit"
+	if err := parse(manifest); err == nil {
+		t.Fatal("ticket manifest accepted an invalid corpus commit")
 	}
 }

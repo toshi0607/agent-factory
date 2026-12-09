@@ -16,12 +16,15 @@ import (
 
 	"github.com/toshi0607/agent-factory/internal/delivery"
 	"github.com/toshi0607/agent-factory/internal/policy"
+	"github.com/toshi0607/agent-factory/internal/work"
 )
 
 const publicProxy = "https://proxy.golang.org"
 
+var plainTaskID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+
 type options struct {
-	policy, product, task, out string
+	policy, product, task, out, replay, role string
 }
 
 type preparer struct {
@@ -40,14 +43,14 @@ func main() {
 	}
 }
 
-var taskID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
-
 func (p preparer) run(ctx context.Context, args []string) error {
 	var opts options
 	flags := flag.NewFlagSet("prepare", flag.ContinueOnError)
 	flags.StringVar(&opts.policy, "policy", "", "policy file")
 	flags.StringVar(&opts.product, "product", "", "product checkout")
 	flags.StringVar(&opts.task, "task", "", "task ID")
+	flags.StringVar(&opts.replay, "replay", "", "caller-built static linux/amd64 replay binary for ticket work")
+	flags.StringVar(&opts.role, "role", work.TicketRole, "agent role")
 	flags.StringVar(&opts.out, "out", "", "delivery directory")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -55,13 +58,18 @@ func (p preparer) run(ctx context.Context, args []string) error {
 	if flags.NArg() != 0 || opts.policy == "" || opts.product == "" || opts.task == "" || opts.out == "" {
 		return errors.New("usage: prepare -policy <file> -product <dir> -task <id> -out <dir>")
 	}
-	if !taskID.MatchString(opts.task) {
+	task, ok := work.Parse(opts.task)
+	// Diagnostic tasks have a task file but no judge entry.
+	if !ok && (strings.HasPrefix(opts.task, "ticket:") || !plainTaskID.MatchString(opts.task)) {
 		return errors.New("invalid task ID")
 	}
-	return p.prepare(ctx, opts)
+	if task.Ticket != "" && (opts.role != work.TicketRole || opts.replay == "") {
+		return errors.New("ticket work requires the fixer role and -replay")
+	}
+	return p.prepare(ctx, opts, task)
 }
 
-func (p preparer) prepare(ctx context.Context, opts options) error {
+func (p preparer) prepare(ctx context.Context, opts options, task work.Task) error {
 	cfg, err := policy.Load(opts.policy)
 	if err != nil {
 		return err
@@ -89,10 +97,23 @@ func (p preparer) prepare(ctx context.Context, opts options) error {
 		return err
 	}
 
+	base = strings.TrimSpace(base)
+	manifest := delivery.Manifest{Task: opts.task, BaseCommit: base}
+	taskFiles := []string{"task.md"}
+	if task.Ticket != "" {
+		if _, ok := cfg.Roles[work.TicketRole]; !ok {
+			return errors.New("ticket work requires a fixer role in policy")
+		}
+		manifest.CorpusCommit, err = prepareTicket(ctx, opts, base, task.Ticket, out, cfg.Compare)
+		if err != nil {
+			return err
+		}
+		taskFiles = append(taskFiles, work.ReplayFile, work.CompareFile)
+	}
+
 	if err := p.prepareToolchain(ctx, out, cfg.Toolchain.Go); err != nil {
 		return err
 	}
-	base = strings.TrimSpace(base)
 	// Archive the same revision whose ID goes in the manifest.
 	archive := exec.CommandContext(ctx, "git", "-C", opts.product, "archive", "--format=tar.gz",
 		"-o", filepath.Join(out, "product.tar.gz"), base)
@@ -113,17 +134,21 @@ func (p preparer) prepare(ctx context.Context, opts options) error {
 		{"sandbox/setup.sh", "setup.sh"},
 		{"sandbox/finish.sh", "finish.sh"},
 		{"sandbox/probe.sh", "probe.sh"},
-		{filepath.Join("poc", "tasks", opts.task+".md"), "task.md"},
 	} {
 		if err := copyFile(item.source, filepath.Join(out, item.name)); err != nil {
 			return err
 		}
 	}
-	names := []string{"setup.sh", "finish.sh", "probe.sh", "task.md", "product.tar.gz", cfg.Toolchain.Go.Filename}
+	if task.Ticket == "" {
+		if err := copyFile(filepath.Join("poc", "tasks", opts.task+".md"), filepath.Join(out, "task.md")); err != nil {
+			return err
+		}
+	}
+	names := append([]string{"setup.sh", "finish.sh", "probe.sh"}, taskFiles...)
+	names = append(names, "product.tar.gz", cfg.Toolchain.Go.Filename)
 	if hasProxy {
 		names = append(names, "modproxy.tar.gz")
 	}
-	manifest := delivery.Manifest{Task: opts.task, BaseCommit: base}
 	for _, name := range names {
 		file, err := delivery.Inspect(filepath.Join(out, name))
 		if err != nil {

@@ -15,7 +15,7 @@ import (
 	"github.com/toshi0607/agent-factory/poc/record"
 )
 
-func judge(ctx context.Context, opt options, tree string, env []string, out *record.CheckResult, stderr io.Writer) (int, error) {
+func judge(ctx context.Context, opt options, tree string, env []string, input ticketInput, out *record.CheckResult, stderr io.Writer) (int, error) {
 	genOut := filepath.Join(opt.work, "gen-out")
 	genLog := filepath.Join(opt.work, "gen-script.log")
 	code, err := runGeneration(ctx, opt, tree, genOut, genLog)
@@ -29,6 +29,9 @@ func judge(ctx context.Context, opt options, tree string, env []string, out *rec
 	}
 	if err := snapshotGeneration(opt.work, tree, env, out); err != nil {
 		return 2, fmt.Errorf("snapshot generated worktree: %w", err)
+	}
+	if input.key != "" {
+		return judgeTicket(ctx, opt, tree, env, input, out)
 	}
 
 	checkOut, checkLog := filepath.Join(opt.work, "out"), filepath.Join(opt.work, "check-script.log")
@@ -54,7 +57,7 @@ func runGeneration(ctx context.Context, opt options, tree, output, logPath strin
 		return 2, fmt.Errorf("create output directory: %w", err)
 	}
 	if opt.runner == "docker" {
-		if err := os.Mkdir(filepath.Join(opt.work, "gen-gocache"), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(opt.work, "gen-gocache"), 0o755); err != nil {
 			return 2, fmt.Errorf("create Go build cache: %w", err)
 		}
 		return runToLogs(ctx, logPath, logPath, 0, "docker", generationDockerArgs(opt, tree, output, os.Getuid(), os.Getgid())...)
@@ -111,18 +114,21 @@ func (log *cappedLog) Write(data []byte) (int, error) {
 }
 
 func runCommand(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) (int, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+	return runLoggedCommand(ctx, exec.CommandContext(ctx, name, args...), stdout, stderr, 2*time.Second)
+}
+
+func runLoggedCommand(ctx context.Context, cmd *exec.Cmd, stdout, stderr io.Writer, waitDelay time.Duration) (int, error) {
 	cmd.Stdout, cmd.Stderr = stdout, stderr
-	cmd.WaitDelay = 2 * time.Second
+	cmd.WaitDelay = waitDelay
 	runErr := cmd.Run()
 	if err := ctx.Err(); err != nil {
-		return 2, fmt.Errorf("run %s: %w", name, err)
+		return 2, fmt.Errorf("run %s: %w", filepath.Base(cmd.Path), err)
 	}
 	if exited, ok := errors.AsType[*exec.ExitError](runErr); ok {
 		return exited.ExitCode(), nil
 	}
 	if runErr != nil {
-		return 2, fmt.Errorf("run %s: %w", name, runErr)
+		return 2, fmt.Errorf("run %s: %w", filepath.Base(cmd.Path), runErr)
 	}
 	return 0, nil
 }

@@ -92,12 +92,20 @@ func readKey(file string, mode fs.FileMode) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return ParseKey(data)
+}
+
+// ParseKey reads the key from a ticket document.
+func ParseKey(data []byte) (string, error) {
 	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	data, ok := bytes.CutPrefix(data, []byte("---\n"))
 	if !ok {
 		return "", errors.New("missing ticket front matter")
 	}
-	front, _, ok := bytes.Cut(append(data, '\n'), []byte("\n---\n"))
+	front, _, ok := bytes.Cut(data, []byte("\n---\n"))
+	if !ok {
+		front, ok = bytes.CutSuffix(data, []byte("\n---"))
+	}
 	if !ok {
 		return "", errors.New("unterminated ticket front matter")
 	}
