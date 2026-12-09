@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 import yaml
@@ -18,6 +19,8 @@ RUN_WORKFLOW = Path(".github/workflows/p0-run.yml")
 CHECK_WORKFLOW = Path(".github/workflows/p0-check-only.yml")
 REFLECT_WORKFLOW = Path(".github/workflows/p0-reflect.yml")
 HOLDOUT_WORKFLOW = Path(".github/workflows/p0-holdout.yml")
+RERECORD_WORKFLOW = Path(".github/workflows/p0-rerecord.yml")
+RERECORD_CALLER = Path("poc/caller/factory-rerecord.yml")
 AUDIT_WORKFLOWS = (RUN_WORKFLOW, CHECK_WORKFLOW, WORKFLOW, REFLECT_WORKFLOW)
 GUARD = "always() && steps.reserve.outputs.reserved == 'true'"
 SETTLE = "Settle the reservation"
@@ -329,6 +332,8 @@ def check_parsers(source, temp):
                 assert run.stderr.startswith(f"{RECONCILE_WORKFLOW}:"), (name, parser, run.stderr)
         print(name, *codes, sep="\t")
 
+    (temp / RECONCILE_WORKFLOW).write_text(reconcile)
+
     holdout = (ROOT / HOLDOUT_WORKFLOW).read_text()
     for name, before, after, message in (
         ("holdout top-level permissions", "permissions: {}", "permissions: read-all", "set top-level permissions to {}"),
@@ -340,8 +345,19 @@ def check_parsers(source, temp):
         ("holdout replay exposes stderr", '-out "$private/summary.json" >/dev/null 2>&1; then',
          '-out "$private/summary.json" >/dev/null; then', "pinned holdout replay command"),
         ("holdout replay uses training mode", "-mode holdout", "-mode training", "pinned holdout replay command"),
-        ("holdout has an unpinned image", "CHECK_IMAGE: golang:1.26.11-bookworm@sha256:",
-         "CHECK_IMAGE: image:latest #", "pin the measure image"),
+        ("holdout measure has an unpinned image", "      id-token: write\n    env:\n      CHECK_IMAGE: golang:1.26.11-bookworm@sha256:",
+         "      id-token: write\n    env:\n      CHECK_IMAGE: image:latest #", "pin the measure image"),
+        ("holdout build has an unpinned image", "      CHECK_IMAGE: golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0\n    outputs:",
+         "      CHECK_IMAGE: image:latest\n    outputs:", "pin the baseline build runner, image and job keys"),
+        ("holdout emulator bypasses build script", '"$CHECK_IMAGE" bash /p0-build-tree.sh /tree /out',
+         'go build -o "$tools/product/emulator" ./cmd/google-cloud-emulator', "use the pinned run text"),
+        ("holdout factory build uses host networking",
+         'tools="$RUNNER_TEMP/baseline-tools"\n          docker run --rm --network none',
+         'tools="$RUNNER_TEMP/baseline-tools"\n          docker run --rm --network host', "use the pinned run text"),
+        ("holdout ignores the resolved baseline", "name: Write the holdout metric\n        env:\n          BASELINE: ${{ needs.build.outputs.baseline }}",
+         "name: Write the holdout metric\n        env:\n          BASELINE: ${{ inputs.baseline }}", "use the resolved build baseline"),
+        ("holdout does not read the product baseline pointer", "pointer=corpus/HOLDOUT_BASELINE",
+         "pointer=corpus/OTHER", "use the pinned run text"),
         ("holdout uploads private files", "path: ${{ runner.temp }}/holdout-metric.json",
          "path: ${{ runner.temp }}/holdout-private", "upload only the holdout metric file"),
     ):
@@ -355,6 +371,54 @@ def check_parsers(source, temp):
         print(name, *codes, sep="\t")
     (temp / HOLDOUT_WORKFLOW).write_text(holdout)
 
+    rerecord = (ROOT / RERECORD_WORKFLOW).read_text()
+    caller = (ROOT / RERECORD_CALLER).read_text()
+    holdout_report = '-report "$RUNNER_TEMP/rerecord-holdout.json" >/dev/null 2>&1; then'
+    replay = '          "${replay[@]}" -regenerate-tickets'
+    ticket_permissions = ("  tickets:\n    needs: [build, training]\n    runs-on: ubuntu-24.04\n"
+                          "    timeout-minutes: 45\n    permissions:\n      contents: read\n")
+    for file, original, name, before, after, reason in (
+        (RERECORD_WORKFLOW, rerecord, "tickets can mint tokens", ticket_permissions,
+         ticket_permissions + "      id-token: write\n", "pinned permissions for job tickets"),
+        (RERECORD_WORKFLOW, rerecord, "holdout checks out product", '      - name: Prepare the holdout baseline\n',
+         '      - uses: actions/checkout@v7.0.1\n        with:\n          persist-credentials: false\n'
+         '      - name: Prepare the holdout baseline\n', "pinned steps in holdout"),
+        (RERECORD_WORKFLOW, rerecord, "holdout shell traces its commands", '      - name: Prepare the holdout baseline\n',
+         '      - name: Prepare the holdout baseline\n        shell: bash -x {0}\n', "pin the keys and env"),
+        (RERECORD_WORKFLOW, rerecord, "holdout leaks command stderr", holdout_report,
+         holdout_report.replace(" 2>&1", ""), "use the pinned run text"),
+        (RERECORD_WORKFLOW, rerecord, "holdout uploads private files", 'path: ${{ runner.temp }}/rerecord-holdout.json',
+         'path: ${{ runner.temp }}/holdout-private', "upload only the counts report"),
+        (RERECORD_WORKFLOW, rerecord, "holdout cleanup is conditional", '        if: always()\n',
+         '        if: success()\n', "pin the keys and env"),
+        (RERECORD_WORKFLOW, rerecord, "training runs the product emulator", '          mkdir -p corpus/recordings "$output"\n',
+         '          mkdir -p corpus/recordings "$output"\n          ./untrusted-product-code\n', "use the pinned run text"),
+        (RERECORD_WORKFLOW, rerecord, "tickets skip regeneration", replay,
+         '          "${replay[@]}"', "use the pinned run text"),
+        (RERECORD_WORKFLOW, rerecord, "tickets accept a failed before replay", ' || exit "$status"\n',
+         ' || true\n', "use the pinned run text"),
+        (RERECORD_WORKFLOW, rerecord, "land uses the holdout report", 'training_report="$RUNNER_TEMP/rerecord-training/report.json"',
+         'training_report="$RUNNER_TEMP/rerecord-holdout/rerecord-holdout.json"', "use the pinned run text"),
+        (RERECORD_WORKFLOW, rerecord, "re-recording factory build uses host networking",
+         'tools="$RUNNER_TEMP/baseline-tools"\n          docker run --rm --network none',
+         'tools="$RUNNER_TEMP/baseline-tools"\n          docker run --rm --network host', "use the pinned run text"),
+        (RERECORD_WORKFLOW, rerecord, "land can mint tokens", '      contents: write\n',
+         '      contents: write\n      id-token: write\n', "pinned permissions for job land"),
+        (RERECORD_WORKFLOW, rerecord, "land executes checked-out code", '          git add -u\n',
+         '          git add -u\n          ./untrusted-product-code\n', "use the pinned run text"),
+        (RERECORD_CALLER, caller, "caller uses the weekly account", "vars.FACTORY_GCP_RERECORD_SERVICE_ACCOUNT",
+         "vars.FACTORY_GCP_HOLDOUT_SERVICE_ACCOUNT", "use the re-recording service account"),
+    ):
+        (temp / file).write_text(replace(original, before, after))
+        codes = []
+        for parser, env in zip(("Python", "Ruby"), envs):
+            run = subprocess.run(["bash", "scripts/check-workflows.sh"], cwd=temp, env=env, capture_output=True, text=True)
+            codes.append(run.returncode)
+            assert run.returncode == 1 and run.stderr.startswith(f"{file}:"), (name, parser, run.returncode, run.stderr)
+            assert reason in run.stderr, (name, parser, run.stderr)
+        (temp / file).write_text(original)
+        print(name, *codes, sep="\t")
+
 
 def check_holdout_steps(temp):
     workflow = yaml.safe_load((ROOT / HOLDOUT_WORKFLOW).read_text())
@@ -363,6 +427,39 @@ def check_holdout_steps(temp):
         for step in job["steps"]:
             if "run" in step:
                 subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
+
+    resolver = next(step["run"] for step in jobs["build"]["steps"] if step.get("id") == "baseline")
+    checkout = temp / "holdout-resolver"
+    (checkout / "corpus").mkdir(parents=True)
+    pointer = checkout / "corpus/HOLDOUT_BASELINE"
+    output = checkout / "output"
+    date = checkout / "date"
+    date.write_text(f"""#!{sys.executable}
+import datetime
+import sys
+assert sys.argv[1:3] == ["-u", "-d"] and sys.argv[-1] == "+%F"
+print(datetime.date.fromisoformat(sys.argv[3]).isoformat())
+""")
+    date.chmod(0o755)
+    for contents, fallback, expected in (
+        (None, "2026-12-01", "2026-12-01"),
+        (b"2026-12-08\n", "bad fallback", "2026-12-08"),
+        (b"2026-12-08", "", "2026-12-08"),
+        (b"2026-02-30\n", "2026-12-01", None),
+        (b"2026-12-08\n\n", "2026-12-01", None),
+        (b"", "2026-12-01", None),
+        (None, "bad fallback", None),
+    ):
+        if contents is None:
+            pointer.unlink(missing_ok=True)
+        else:
+            pointer.write_bytes(contents)
+        output.write_text("")
+        env = dict(os.environ, PATH=f"{checkout}{os.pathsep}{os.environ['PATH']}",
+                   BASELINE=fallback, GITHUB_OUTPUT=str(output))
+        run = subprocess.run(["bash", "-e", "-c", resolver], cwd=checkout, env=env, capture_output=True, text=True)
+        assert run.returncode == (0 if expected else 1), (contents, run)
+        assert output.read_text() == (f"baseline={expected}\n" if expected else ""), (contents, run)
 
     runner = temp / "holdout-runner"
     tools = runner / "holdout-tools"
@@ -424,6 +521,182 @@ exit "$STUB_STATUS"
     )
     assert git(remote, "diff", "--name-only", "main^", "main").strip() == str(metrics_path)
     print("holdout run blocks: passed (stubbed replay and concurrent local pushes)")
+
+
+def check_rerecord_steps(temp):
+    jobs = yaml.safe_load((ROOT / RERECORD_WORKFLOW).read_text())["jobs"]
+    steps = {step["name"]: step for job in jobs.values() for step in job["steps"] if "run" in step}
+    for step in steps.values():
+        subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
+
+    runner = temp / "rerecord-runner"
+    tools = runner / "rerecord-tools"
+    tools.mkdir(parents=True)
+    corpus = tools / "corpus"
+    corpus.write_text("""#!/bin/bash
+set -e
+case "$1" in
+    fetch-*) phase=download ;;
+    rerecord)
+        phase=compare
+        [[ "$2" == -mode && "$3" == holdout ]]
+        printf '{"mode":"holdout","scenarios":1,"excluded_count":0,"steps":1,"changed_steps":0,"new_steps":0}\n' > "${!#}"
+        ;;
+    publish-baseline) phase=publish ;;
+    pack-rerecord) touch "${!#}"; exit 0 ;;
+    apply-rerecord)
+        rm -- corpus/recordings/secretmanager/old.jsonl
+        printf 'pass one\n' > corpus/recordings/secretmanager/new.jsonl
+        mkdir -p issues/closed
+        mv -- issues/open/stale.md issues/closed/stale.md
+        if [[ "${EXTRA_PATH:-}" ]]; then printf 'unexpected\n' > "$EXTRA_PATH"; fi
+        exit 0
+        ;;
+    *) exit 9 ;;
+esac
+printf 'private stdout\n'
+printf 'private stderr\n' >&2
+[[ "$STUB_FAIL" != "$phase" ]]
+""")
+    corpus.chmod(0o755)
+    env = dict(os.environ, RUNNER_TEMP=str(runner), CORPUS_NAME="example",
+               PASS1="1-1", PASS2="2-1", BASELINE="2026-12-09", PREVIOUS_BASELINE="2026-12-01")
+
+    def run_step(name, cwd, **extra_env):
+        step = steps[name]
+        literals = {key: value for key, value in step.get("env", {}).items() if not value.startswith("${{")}
+        return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], cwd=cwd,
+                              env=dict(env, **literals, **extra_env), capture_output=True, text=True)
+
+    for phase, message in (("", ""), ("download", "holdout download failed"),
+                           ("compare", "holdout re-recording failed"), ("publish", "holdout publication failed")):
+        result = run_step("Prepare the holdout baseline", temp, STUB_FAIL=phase)
+        assert (result.returncode, result.stdout, result.stderr) == (
+            (1, "", message + "\n") if phase else (0, "", "")
+        ), result
+        assert run_step("Remove private holdout files", temp).returncode == 0
+        assert not (runner / "holdout-private").exists()
+
+    def git(directory, *args):
+        return subprocess.run(["git", "-C", str(directory), *args], check=True, capture_output=True, text=True).stdout
+
+    remote, seed, product = (temp / name for name in ("rerecord-remote", "rerecord-seed", "rerecord-product"))
+    git(temp, "init", "--bare", "--initial-branch=main", str(remote))
+    git(temp, "clone", str(remote), str(seed))
+    git(seed, "checkout", "-b", "main")
+    recordings = seed / "corpus/recordings/secretmanager"
+    recordings.mkdir(parents=True)
+    (recordings / "old.jsonl").write_text("old recording\n")
+    (seed / "issues/open").mkdir(parents=True)
+    (seed / "issues/open/stale.md").write_text("old issue\n")
+    (seed / "README.md").write_text("preserve\n")
+    (seed / "metrics/rerecord").mkdir(parents=True)
+    previous_report = "metrics/rerecord/2026-12-01.json"
+    (seed / previous_report).write_text('{"mode":"training"}\n')
+    git(seed, "add", ".")
+    git(seed, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "initial")
+    git(seed, "push", "origin", "main")
+    git(temp, "clone", str(remote), str(product))
+    base = git(product, "rev-parse", "HEAD").strip()
+    line = '{"metric":"stubbed"}\n'
+    (runner / "rerecord-metric.json").write_text(line)
+
+    replay = tools / "replay"
+    replay.write_text("""#!/bin/bash
+if [[ " $* " == *" -regenerate-tickets "* ]]; then
+    printf '{"steps":1,"matching_steps":1}\n' > "${!#}"
+    exit "$AFTER_EXIT"
+fi
+if [[ -n "$BEFORE_JSON" ]]; then printf '%s' "$BEFORE_JSON" > "${!#}"; fi
+exit "$BEFORE_EXIT"
+""")
+    (tools / "emubox").touch()
+    (tools / "product").mkdir()
+    (tools / "product/emulator").touch()
+    (tools / "product-commit.txt").write_text(base + "\n")
+    training = runner / "rerecord-training"
+    training.mkdir()
+    summary = '{"mode":"training","steps":1,"matching_steps":0,"tool_errors":["stale recording"]}'
+    for name, before_exit, before_json, after_exit, want in (
+        ("clean before", 0, summary, 0, 0),
+        ("stale before", 2, summary, 0, 0),
+        ("failed before", 1, summary, 0, 1),
+        ("missing before", 2, "", 0, 1),
+        ("invalid before", 0, "{", 0, 1),
+        ("missing count", 2, '{"steps":1}', 0, 1),
+        ("fractional count", 2, '{"steps":1,"matching_steps":0.5}', 0, 1),
+        ("boolean count", 2, '{"steps":true,"matching_steps":0}', 0, 1),
+        ("multiple summaries", 2, summary + "\n" + summary, 0, 1),
+        ("failed after", 2, summary, 2, 2),
+    ):
+        result = run_step("Replay training and regenerate tickets", product, PRODUCT_COMMIT=base,
+                          GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1", CHECK_IMAGE="stub",
+                          BEFORE_EXIT=str(before_exit), BEFORE_JSON=before_json, AFTER_EXIT=str(after_exit))
+        assert result.returncode == want, (name, result)
+        patch = runner / "rerecord-patch"
+        assert (patch / "patch.tar").exists() == (want == 0), name
+        if want == 0:
+            assert json.loads((patch / "before.json").read_text()) == {"mode": "training", "steps": 1, "matching_steps": 0}
+        shutil.rmtree(patch)
+        shutil.rmtree(runner / "rerecord-sock")
+        (runner / "rerecord-before.json").unlink(missing_ok=True)
+        git(product, "reset", "--hard")
+        git(product, "clean", "-fd")
+
+    commit = "Commit the re-recorded baseline"
+    moved = run_step(commit, product, PRODUCT_COMMIT="a" * 40)
+    assert (moved.returncode, moved.stderr) == (1, "product moved during re-recording\n"), moved
+    assert git(product, "status", "--porcelain") == ""
+    training_report = training / "report.json"
+    for invalid in (None, '{"mode":"holdout"}', '{"mode":"training"}{"more":true}', '{"mode":"training","bad":NaN}',
+                    '{"mode":"training"}' + " " * (1 << 20)):
+        if invalid is not None:
+            training_report.write_text(invalid)
+        result = run_step(commit, product, PRODUCT_COMMIT=base)
+        assert result.returncode == 1 and git(product, "status", "--porcelain") == "", result
+    real_report = training / "real.json"
+    training_line = '{"mode":"training","changed":[{"step":"training-step"}]}\n'
+    real_report.write_text(training_line)
+    training_report.unlink()
+    training_report.symlink_to(real_report)
+    result = run_step(commit, product, PRODUCT_COMMIT=base)
+    assert result.returncode == 1 and git(product, "status", "--porcelain") == "", result
+    training_report.unlink()
+    training_report.write_text(training_line)
+    for extra_path in ("README.md", previous_report, "metrics/rerecord/other.json"):
+        outside = run_step(commit, product, PRODUCT_COMMIT=base, EXTRA_PATH=extra_path)
+        assert (outside.returncode, outside.stderr) == (1, "unexpected path modified during re-recording\n"), outside
+        assert git(product, "rev-parse", "HEAD").strip() == base
+        git(product, "reset", "--hard")
+        git(product, "clean", "-fd")
+    done = run_step(commit, product, PRODUCT_COMMIT=base)
+    assert done.returncode == 0, done
+
+    push = "Push the re-recording commit"
+    push_env = {"PRODUCT_COMMIT": base, "GITHUB_TOKEN": "stub", "DEFAULT_BRANCH": "main"}
+    git(seed, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-m", "concurrent change")
+    git(seed, "push", "origin", "main")
+    rejected = run_step(push, product, **push_env)
+    assert (rejected.returncode, rejected.stderr) == (1, "could not push re-recording commit\n"), rejected
+    git(remote, "update-ref", "refs/heads/main", base)
+    pushed = run_step(push, product, **push_env)
+    assert pushed.returncode == 0, pushed
+    assert git(remote, "rev-parse", "main^").strip() == base
+    assert git(remote, "log", "-1", "--format=%an%n%B", "main").strip() == (
+        "github-actions[bot]\ncorpus: re-record baseline 2026-12-09"
+    )
+    assert git(remote, "show", "main:corpus/HOLDOUT_BASELINE") == "2026-12-09\n"
+    assert git(remote, "show", "main:metrics/rerecord.jsonl") == line
+    assert git(remote, "show", "main:metrics/rerecord/2026-12-09.json") == training_line
+    assert git(remote, "show", "main:" + previous_report) == '{"mode":"training"}\n'
+    assert git(remote, "show", "main:corpus/recordings/secretmanager/new.jsonl") == "pass one\n"
+    assert git(remote, "show", "main:issues/closed/stale.md") == "old issue\n"
+    assert sorted(git(remote, "diff", "--name-only", "--no-renames", "main^", "main").splitlines()) == [
+        "corpus/HOLDOUT_BASELINE", "corpus/recordings/secretmanager/new.jsonl",
+        "corpus/recordings/secretmanager/old.jsonl", "issues/closed/stale.md",
+        "issues/open/stale.md", "metrics/rerecord.jsonl", "metrics/rerecord/2026-12-09.json",
+    ]
+    print("re-recording run blocks: passed (private output and guarded local push)")
 
 
 def check_run_steps(source, temp):
@@ -885,3 +1158,4 @@ if __name__ == "__main__":
         check_reconcile_steps(temp)
         check_ticket_steps(temp)
         check_holdout_steps(temp)
+        check_rerecord_steps(temp)

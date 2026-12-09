@@ -33,6 +33,10 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      CHECK_IMAGE: golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0
+    outputs:
+      baseline: ${{ steps.baseline.outputs.baseline }}
     steps:
       - name: Validate factory ref
         shell: bash
@@ -43,21 +47,37 @@ jobs:
             printf 'factory_ref must be a full lowercase commit SHA\n' >&2
             exit 1
           fi
-      - name: Validate baseline date
-        shell: bash
-        env:
-          BASELINE: ${{ inputs.baseline }}
-        run: |
-          if [[ ! "$BASELINE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ||
-                "$(date -u -d "$BASELINE" +%F 2>/dev/null)" != "$BASELINE" ]]; then
-            printf 'baseline must be a valid YYYY-MM-DD date\n' >&2
-            exit 1
-          fi
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           path: product
           persist-credentials: false
+      - name: Resolve baseline date
+        id: baseline
+        shell: bash
+        working-directory: product
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          pointer=corpus/HOLDOUT_BASELINE
+          if [[ -e "$pointer" || -L "$pointer" ]]; then
+            if [[ -L corpus || -L "$pointer" || ! -f "$pointer" || "$(wc -c < "$pointer")" -gt 11 ]]; then
+              printf 'baseline pointer must contain one YYYY-MM-DD date\n' >&2
+              exit 1
+            fi
+            BASELINE="$(cat -- "$pointer")"
+            if ! cmp -s -- "$pointer" <(printf '%s\n' "$BASELINE") &&
+               ! cmp -s -- "$pointer" <(printf '%s' "$BASELINE"); then
+              printf 'baseline pointer must contain one YYYY-MM-DD date\n' >&2
+              exit 1
+            fi
+          fi
+          if [[ ! "$BASELINE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ||
+                "$(date -u -d "$BASELINE" +%F 2>/dev/null)" != "$BASELINE" ]]; then
+            printf 'baseline must be a valid YYYY-MM-DD date\n' >&2
+            exit 1
+          fi
+          printf 'baseline=%s\n' "$BASELINE" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7.0.1
         with:
           repository: toshi0607/agent-factory
@@ -69,38 +89,65 @@ jobs:
           go-version: '1.26.11'
           check-latest: false
           cache: false
-      - name: Build the product emulator
+      - name: Populate the product module cache
         working-directory: product
         env:
-          GOOS: linux
-          GOARCH: amd64
-          CGO_ENABLED: '0'
+          GOPROXY: https://proxy.golang.org
+          GOVCS: '*:off'
           GOENV: 'off'
-          GOTOOLCHAIN: local
           GOWORK: 'off'
-          PRODUCT_COMMIT: ${{ github.sha }}
+          GOTOOLCHAIN: local
         run: |
-          tools="$RUNNER_TEMP/holdout-tools"
-          [[ "$PRODUCT_COMMIT" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$PRODUCT_COMMIT" ]]
-          mkdir "$tools"
-          mkdir "$tools/product"
-          go build -buildvcs=false -o "$tools/product/emulator" ./cmd/google-cloud-emulator
-          printf '%s\n' "$PRODUCT_COMMIT" > "$tools/product-commit.txt"
-      - name: Build the factory tools
+          export GOMODCACHE="$RUNNER_TEMP/product-modcache"
+          go mod download
+      - name: Populate the factory module cache
         working-directory: factory
         env:
-          CGO_ENABLED: '0'
+          GOPROXY: https://proxy.golang.org
+          GOVCS: '*:off'
+          GOENV: 'off'
+          GOWORK: 'off'
           GOTOOLCHAIN: local
-          GOFLAGS: -mod=readonly
         run: |
-          go build -o "$RUNNER_TEMP/holdout-tools/replay" ./cmd/replay
-          go build -o "$RUNNER_TEMP/holdout-tools/emubox" ./cmd/emubox
-          go build -o "$RUNNER_TEMP/holdout-tools/corpus" ./cmd/corpus
-          cp -- policy/google-cloud-emulator.yaml "$RUNNER_TEMP/holdout-tools/policy.yaml"
+          export GOMODCACHE="$RUNNER_TEMP/factory-modcache"
+          go mod download
+      - name: Build the product emulator
+        env:
+          PRODUCT_COMMIT: ${{ github.sha }}
+        run: |
+          tools="$RUNNER_TEMP/baseline-tools"
+          [[ "$(git -C product rev-parse HEAD)" == "$PRODUCT_COMMIT" ]]
+          mkdir -p "$tools/product" "$RUNNER_TEMP/baseline-gocache"
+          docker pull "$CHECK_IMAGE"
+          docker run --rm --network none --log-driver=none --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,exec,size=512m \
+            -e HOME=/tmp -e GOCACHE=/gocache -e GOMODCACHE=/modcache -e GOFLAGS=-mod=readonly \
+            -e GOPROXY=off -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
+            -v "$GITHUB_WORKSPACE/product:/tree:ro" -v "$RUNNER_TEMP/product-modcache:/modcache:ro" \
+            -v "$RUNNER_TEMP/baseline-gocache:/gocache" -v "$tools/product:/out" \
+            -v "$GITHUB_WORKSPACE/factory/scripts/p0-build-tree.sh:/p0-build-tree.sh:ro" \
+            "$CHECK_IMAGE" bash /p0-build-tree.sh /tree /out
+          rm -- "$tools/product/build.log"
+          printf '%s\n' "$PRODUCT_COMMIT" > "$tools/product-commit.txt"
+      - name: Build the factory tools
+        run: |
+          tools="$RUNNER_TEMP/baseline-tools"
+          docker run --rm --network none --log-driver=none --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,exec,size=512m \
+            -e HOME=/tmp -e GOCACHE=/gocache -e GOMODCACHE=/modcache -e GOFLAGS=-mod=readonly \
+            -e GOPROXY=off -e GOSUMDB=off -e GOENV=off -e GOWORK=off -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
+            -v "$GITHUB_WORKSPACE/factory:/tree:ro" -v "$RUNNER_TEMP/factory-modcache:/modcache:ro" \
+            -v "$RUNNER_TEMP/baseline-gocache:/gocache" -v "$tools:/out" -w /tree \
+            "$CHECK_IMAGE" bash -euc '
+              for tool in replay gate emubox corpus; do
+                go build -buildvcs=false -o "/out/$tool" "./cmd/$tool"
+              done
+              cp -- policy/google-cloud-emulator.yaml /out/policy.yaml
+            '
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: holdout-tools
-          path: ${{ runner.temp }}/holdout-tools
+          path: ${{ runner.temp }}/baseline-tools
           if-no-files-found: error
 
   measure:
@@ -121,7 +168,7 @@ jobs:
       - name: Download holdout inputs
         env:
           CORPUS_NAME: ${{ inputs.corpus_name }}
-          BASELINE: ${{ inputs.baseline }}
+          BASELINE: ${{ needs.build.outputs.baseline }}
           FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
           FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_holdout_service_account }}
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
@@ -153,7 +200,7 @@ jobs:
           fi
       - name: Write the holdout metric
         env:
-          BASELINE: ${{ inputs.baseline }}
+          BASELINE: ${{ needs.build.outputs.baseline }}
         run: |
           tools="$RUNNER_TEMP/holdout-tools"
           "$tools/corpus" holdout-metric -summary "$RUNNER_TEMP/holdout-private/summary.json" \

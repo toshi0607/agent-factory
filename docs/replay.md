@@ -113,6 +113,20 @@ When `-steps-out` is also supplied, training metrics include `tickets.opened`
 if replay wrote any keys absent from `open/` before this run. Replay leaves
 `closed/` alone.
 
+### Ticket regeneration
+
+Use `-regenerate-tickets` with `-mode training -issues <dir>` after replacing
+the training recordings. Replay finishes scoring before it updates any
+tickets. A produced key already open keeps its filename and receives
+fresh content. A produced key found only in `closed/` reuses its filename
+in `open/` and retains the closed copy. Other produced keys get the standard
+filename. Replay moves stale open tickets to `closed/`, leaving the open
+keys equal to the keys produced by the new replay.
+
+This mode writes a JSON object with `steps`, `matching_steps`,
+`pending_steps`, `tickets_open`, `opened`, and `closed`. The `opened`
+count includes reopened tickets.
+
 ## Exit codes
 
 - `0` — replay completed, regardless of match rate.

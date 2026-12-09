@@ -109,7 +109,10 @@ type Info struct {
 
 // ReadOpen reads the front matter of every ticket in the open directory.
 func ReadOpen(issuesDir string) ([]Info, error) {
-	open := filepath.Join(issuesDir, "open")
+	return readTicketInfos(filepath.Join(issuesDir, "open"))
+}
+
+func readTicketInfos(open string) ([]Info, error) {
 	files, errs, err := readOpen(open)
 	if err = errors.Join(err, errors.Join(errs...)); err != nil {
 		return nil, err

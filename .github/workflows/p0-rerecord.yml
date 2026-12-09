@@ -1,0 +1,494 @@
+name: Re-record P0 baseline
+
+on:
+  workflow_call:
+    inputs:
+      factory_ref:
+        required: true
+        type: string
+      gcp_wif_provider:
+        required: true
+        type: string
+      gcp_rerecord_service_account:
+        required: true
+        type: string
+      state_bucket:
+        required: true
+        type: string
+      corpus_name:
+        required: true
+        type: string
+      training_pass1:
+        required: true
+        type: string
+      training_pass2:
+        required: true
+        type: string
+      holdout_pass1:
+        required: true
+        type: string
+      holdout_pass2:
+        required: true
+        type: string
+      baseline:
+        required: true
+        type: string
+      previous_baseline:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      CHECK_IMAGE: golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0
+    steps:
+      - name: Validate factory ref
+        shell: bash
+        env:
+          FACTORY_REF: ${{ inputs.factory_ref }}
+        run: |
+          if [[ ! "$FACTORY_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'factory_ref must be a full lowercase commit SHA\n' >&2
+            exit 1
+          fi
+      - name: Validate recording runs and dates
+        shell: bash
+        env:
+          TRAINING_PASS1: ${{ inputs.training_pass1 }}
+          TRAINING_PASS2: ${{ inputs.training_pass2 }}
+          HOLDOUT_PASS1: ${{ inputs.holdout_pass1 }}
+          HOLDOUT_PASS2: ${{ inputs.holdout_pass2 }}
+          BASELINE: ${{ inputs.baseline }}
+          PREVIOUS_BASELINE: ${{ inputs.previous_baseline }}
+        run: |
+          for run in "$TRAINING_PASS1" "$TRAINING_PASS2" "$HOLDOUT_PASS1" "$HOLDOUT_PASS2"; do
+            if [[ ! "$run" =~ ^[0-9]+-[0-9]+$ ]]; then
+              printf 'recording runs must be in <run_id>-<run_attempt> format\n' >&2
+              exit 1
+            fi
+          done
+          for baseline in "$BASELINE" "$PREVIOUS_BASELINE"; do
+            if [[ ! "$baseline" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ||
+                  "$(date -u -d "$baseline" +%F 2>/dev/null)" != "$baseline" ]]; then
+              printf 'baseline must be a valid YYYY-MM-DD date\n' >&2
+              exit 1
+            fi
+          done
+          [[ "$BASELINE" != "$PREVIOUS_BASELINE" ]] || { printf 'new baseline must have a different date\n' >&2; exit 1; }
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: product
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: toshi0607/agent-factory
+          ref: ${{ inputs.factory_ref }}
+          path: factory
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.26.11'
+          check-latest: false
+          cache: false
+      - name: Populate the product module cache
+        working-directory: product
+        env:
+          GOPROXY: https://proxy.golang.org
+          GOVCS: '*:off'
+          GOENV: 'off'
+          GOWORK: 'off'
+          GOTOOLCHAIN: local
+        run: |
+          export GOMODCACHE="$RUNNER_TEMP/product-modcache"
+          go mod download
+      - name: Populate the factory module cache
+        working-directory: factory
+        env:
+          GOPROXY: https://proxy.golang.org
+          GOVCS: '*:off'
+          GOENV: 'off'
+          GOWORK: 'off'
+          GOTOOLCHAIN: local
+        run: |
+          export GOMODCACHE="$RUNNER_TEMP/factory-modcache"
+          go mod download
+      - name: Build the product emulator
+        env:
+          PRODUCT_COMMIT: ${{ github.sha }}
+        run: |
+          tools="$RUNNER_TEMP/baseline-tools"
+          [[ "$(git -C product rev-parse HEAD)" == "$PRODUCT_COMMIT" ]]
+          mkdir -p "$tools/product" "$RUNNER_TEMP/baseline-gocache"
+          docker pull "$CHECK_IMAGE"
+          docker run --rm --network none --log-driver=none --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,exec,size=512m \
+            -e HOME=/tmp -e GOCACHE=/gocache -e GOMODCACHE=/modcache -e GOFLAGS=-mod=readonly \
+            -e GOPROXY=off -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
+            -v "$GITHUB_WORKSPACE/product:/tree:ro" -v "$RUNNER_TEMP/product-modcache:/modcache:ro" \
+            -v "$RUNNER_TEMP/baseline-gocache:/gocache" -v "$tools/product:/out" \
+            -v "$GITHUB_WORKSPACE/factory/scripts/p0-build-tree.sh:/p0-build-tree.sh:ro" \
+            "$CHECK_IMAGE" bash /p0-build-tree.sh /tree /out
+          rm -- "$tools/product/build.log"
+          printf '%s\n' "$PRODUCT_COMMIT" > "$tools/product-commit.txt"
+      - name: Build the factory tools
+        run: |
+          tools="$RUNNER_TEMP/baseline-tools"
+          docker run --rm --network none --log-driver=none --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,exec,size=512m \
+            -e HOME=/tmp -e GOCACHE=/gocache -e GOMODCACHE=/modcache -e GOFLAGS=-mod=readonly \
+            -e GOPROXY=off -e GOSUMDB=off -e GOENV=off -e GOWORK=off -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
+            -v "$GITHUB_WORKSPACE/factory:/tree:ro" -v "$RUNNER_TEMP/factory-modcache:/modcache:ro" \
+            -v "$RUNNER_TEMP/baseline-gocache:/gocache" -v "$tools:/out" -w /tree \
+            "$CHECK_IMAGE" bash -euc '
+              for tool in replay gate emubox corpus; do
+                go build -buildvcs=false -o "/out/$tool" "./cmd/$tool"
+              done
+              cp -- policy/google-cloud-emulator.yaml /out/policy.yaml
+            '
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: rerecord-tools
+          path: ${{ runner.temp }}/baseline-tools
+          if-no-files-found: error
+
+  training:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: rerecord-tools
+          path: ${{ runner.temp }}/rerecord-tools
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: product
+          persist-credentials: false
+      - name: Fetch the training passes
+        env:
+          CORPUS_NAME: ${{ inputs.corpus_name }}
+          PASS1: ${{ inputs.training_pass1 }}
+          PASS2: ${{ inputs.training_pass2 }}
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_rerecord_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+        run: |
+          corpus="$RUNNER_TEMP/rerecord-tools/corpus"
+          chmod +x "$corpus"
+          "$corpus" fetch-recordings -corpus-name "$CORPUS_NAME" -scenario-set training -pass 1 -run "$PASS1" -dir "$RUNNER_TEMP/training-pass1"
+          "$corpus" fetch-recordings -corpus-name "$CORPUS_NAME" -scenario-set training -pass 2 -run "$PASS2" -dir "$RUNNER_TEMP/training-pass2"
+      - name: Compare the training passes
+        working-directory: product
+        run: |
+          tools="$RUNNER_TEMP/rerecord-tools"
+          output="$RUNNER_TEMP/rerecord-training"
+          [[ ! -L corpus && ! -L corpus/scenarios && ! -L corpus/recordings ]]
+          mkdir -p corpus/recordings "$output"
+          "$tools/corpus" rerecord -mode training -old corpus/recordings -scenarios corpus/scenarios -policy "$tools/policy.yaml" \
+            -a "$RUNNER_TEMP/training-pass1" -b "$RUNNER_TEMP/training-pass2" \
+            -out-recordings "$output/recordings" -report "$output/report.json"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: rerecord-training
+          path: ${{ runner.temp }}/rerecord-training
+          if-no-files-found: error
+
+  holdout:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: rerecord-tools
+          path: ${{ runner.temp }}/rerecord-tools
+      - name: Prepare the holdout baseline
+        env:
+          CORPUS_NAME: ${{ inputs.corpus_name }}
+          PASS1: ${{ inputs.holdout_pass1 }}
+          PASS2: ${{ inputs.holdout_pass2 }}
+          BASELINE: ${{ inputs.baseline }}
+          PREVIOUS_BASELINE: ${{ inputs.previous_baseline }}
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_rerecord_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+        run: |
+          umask 077
+          private="$RUNNER_TEMP/holdout-private"
+          tools="$RUNNER_TEMP/rerecord-tools"
+          mkdir "$private"
+          chmod +x "$tools/corpus"
+          if ! {
+            "$tools/corpus" fetch-holdout -corpus-name "$CORPUS_NAME" -dir "$private/scenarios" &&
+            "$tools/corpus" fetch-holdout-baseline -corpus-name "$CORPUS_NAME" -baseline "$PREVIOUS_BASELINE" -dir "$private/old" &&
+            "$tools/corpus" fetch-recordings -corpus-name "$CORPUS_NAME" -scenario-set holdout -pass 1 -run "$PASS1" -dir "$private/pass1" &&
+            "$tools/corpus" fetch-recordings -corpus-name "$CORPUS_NAME" -scenario-set holdout -pass 2 -run "$PASS2" -dir "$private/pass2"
+          } >/dev/null 2>&1; then
+            printf 'holdout download failed\n' >&2
+            exit 1
+          fi
+          if ! "$tools/corpus" rerecord -mode holdout -old "$private/old" -scenarios "$private/scenarios" -policy "$tools/policy.yaml" \
+            -a "$private/pass1" -b "$private/pass2" -out-recordings "$private/new" \
+            -report "$RUNNER_TEMP/rerecord-holdout.json" >/dev/null 2>&1; then
+            printf 'holdout re-recording failed\n' >&2
+            exit 1
+          fi
+          if ! "$tools/corpus" publish-baseline -corpus-name "$CORPUS_NAME" -baseline "$BASELINE" \
+            -dir "$private/new" >/dev/null 2>&1; then
+            printf 'holdout publication failed\n' >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: rerecord-holdout
+          path: ${{ runner.temp }}/rerecord-holdout.json
+          if-no-files-found: error
+      - name: Remove private holdout files
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/holdout-private"
+
+  tickets:
+    needs: [build, training]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CHECK_IMAGE: golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: product
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: rerecord-tools
+          path: ${{ runner.temp }}/rerecord-tools
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: rerecord-training
+          path: ${{ runner.temp }}/rerecord-training
+      - name: Pull the check image
+        run: docker pull "$CHECK_IMAGE"
+      - name: Replay training and regenerate tickets
+        shell: bash
+        working-directory: product
+        env:
+          PRODUCT_COMMIT: ${{ github.sha }}
+        run: |
+          tools="$RUNNER_TEMP/rerecord-tools"
+          training="$RUNNER_TEMP/rerecord-training"
+          patch="$RUNNER_TEMP/rerecord-patch"
+          sock="$RUNNER_TEMP/rerecord-sock"
+          label="rerecord-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ "$(cat -- "$tools/product-commit.txt")" == "$PRODUCT_COMMIT" && "$(git rev-parse HEAD)" == "$PRODUCT_COMMIT" ]]
+          [[ ! -L corpus && ! -L corpus/scenarios && ! -L corpus/recordings ]]
+          chmod +x "$tools/replay" "$tools/emubox" "$tools/product/emulator" "$tools/corpus"
+          mkdir "$patch" "$sock"
+          mkdir -p corpus/recordings "$training/recordings"
+          # emubox runs the emulator with --network none and --log-driver=none, mounting only the binary and socket dirs.
+          replay=("$tools/replay" -mode training -scenarios corpus/scenarios -recordings corpus/recordings
+            -policy "$tools/policy.yaml" -emulator "$tools/emubox" -emulator-socket-dir "$sock"
+            -emulator-arg -image -emulator-arg "$CHECK_IMAGE"
+            -emulator-arg -binary-dir -emulator-arg "$tools/product"
+            -emulator-arg -label -emulator-arg "$label"
+            -emulator-arg -socket-root -emulator-arg "$sock" -emulator-arg --
+            -emulator-arg -project-number -emulator-arg example-project=123456789012)
+          before="$RUNNER_TEMP/rerecord-before.json"
+          status=0
+          "${replay[@]}" -out "$before" || status=$?
+          [[ "$status" == 0 || "$status" == 2 ]] || exit "$status"
+          python3 -I - "$before" > "$patch/before.json" <<'PY'
+          import json
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8") as source:
+                  summary = json.load(source, parse_constant=int)
+              counts = ("steps", "matching_steps")
+              if not isinstance(summary, dict) or any(type(summary.get(key)) is not int for key in counts):
+                  raise ValueError
+              print(json.dumps({key: summary.get(key) for key in ("mode", *counts)}))
+          except (OSError, ValueError, RecursionError):
+              sys.exit("invalid before replay summary")
+          PY
+          rm -rf -- corpus/recordings
+          mv -- "$training/recordings" corpus/recordings
+          "${replay[@]}" -regenerate-tickets -issues issues -corpus-commit "$PRODUCT_COMMIT" -out "$patch/after.json"
+          "$tools/corpus" pack-rerecord -product . -file "$patch/patch.tar"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: rerecord-patch
+          path: ${{ runner.temp }}/rerecord-patch
+          if-no-files-found: error
+
+  land:
+    needs: [training, holdout, tickets]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: rerecord-tools
+          path: ${{ runner.temp }}/rerecord-tools
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: rerecord-training
+          path: ${{ runner.temp }}/rerecord-training
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: rerecord-holdout
+          path: ${{ runner.temp }}/rerecord-holdout
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: rerecord-patch
+          path: ${{ runner.temp }}/rerecord-patch
+      - name: Write and validate the re-recording metric
+        env:
+          PRODUCT_COMMIT: ${{ github.sha }}
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          tools="$RUNNER_TEMP/rerecord-tools"
+          patch="$RUNNER_TEMP/rerecord-patch"
+          metric="$RUNNER_TEMP/rerecord-metric.json"
+          chmod +x "$tools/corpus"
+          [[ "$(cat -- "$tools/product-commit.txt")" == "$PRODUCT_COMMIT" ]]
+          "$tools/corpus" rerecord-metric -training-report "$RUNNER_TEMP/rerecord-training/report.json" \
+            -holdout-report "$RUNNER_TEMP/rerecord-holdout/rerecord-holdout.json" -before "$patch/before.json" -after "$patch/after.json" \
+            -product-commit "$PRODUCT_COMMIT" -baseline "$BASELINE" -time "$(date -u +%FT%TZ)" -out "$metric"
+          "$tools/corpus" check-rerecord-metric -file "$metric"
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: product
+          persist-credentials: false
+      - name: Commit the re-recorded baseline
+        shell: bash
+        working-directory: product
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          PRODUCT_COMMIT: ${{ github.sha }}
+          GIT_CONFIG_COUNT: '3'
+          GIT_CONFIG_KEY_0: core.hooksPath
+          GIT_CONFIG_VALUE_0: /dev/null
+          GIT_CONFIG_KEY_1: commit.gpgsign
+          GIT_CONFIG_VALUE_1: 'false'
+          GIT_CONFIG_KEY_2: core.attributesFile
+          GIT_CONFIG_VALUE_2: /dev/null
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$PRODUCT_COMMIT" ]]; then
+            printf 'product moved during re-recording\n' >&2
+            exit 1
+          fi
+          [[ -z "$(git status --porcelain --untracked-files=all)" ]]
+          [[ "$BASELINE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || exit 1
+          metric=metrics/rerecord.jsonl
+          report="metrics/rerecord/$BASELINE.json"
+          training_report="$RUNNER_TEMP/rerecord-training/report.json"
+          pointer=corpus/HOLDOUT_BASELINE
+          [[ ! -L metrics && ! -L "$metric" && ( ! -e "$metric" || -f "$metric" ) ]] || exit 1
+          [[ ! -L metrics/rerecord && ! -L "$report" && ( ! -e "$report" || -f "$report" ) ]] || exit 1
+          [[ ! -L corpus && ! -L "$pointer" && ( ! -e "$pointer" || -f "$pointer" ) ]]
+          [[ -f "$training_report" && ! -L "$training_report" ]] || exit 1
+          python3 -I - "$training_report" <<'PY'
+          import json
+          import sys
+
+          try:
+              limit = 1 << 20
+              with open(sys.argv[1], "rb") as source:
+                  data = source.read(limit + 1)
+              if len(data) > limit:
+                  raise ValueError
+              report = json.loads(data.decode("utf-8"), parse_constant=int)
+              if not isinstance(report, dict) or report.get("mode") != "training":
+                  raise ValueError
+          except (OSError, ValueError, RecursionError):
+              sys.exit("invalid training re-recording report")
+          PY
+          "$RUNNER_TEMP/rerecord-tools/corpus" apply-rerecord -product . -file "$RUNNER_TEMP/rerecord-patch/patch.tar"
+          mkdir -p metrics/rerecord corpus
+          install -m 0644 -- "$training_report" "$report"
+          if [[ -s "$metric" && "$(tail -c 1 -- "$metric" | wc -l)" -eq 0 ]]; then
+            printf '\n' >> "$metric"
+          fi
+          cat -- "$RUNNER_TEMP/rerecord-metric.json" >> "$metric"
+          printf '%s\n' "$BASELINE" > "$pointer"
+
+          allowed_path() {
+            local file="$1"
+            [[ "$file" == "$metric" || "$file" == "$report" || "$file" == "$pointer" ||
+               "$file" =~ ^corpus/recordings/[a-z0-9-]{1,64}/[a-z0-9-]{3,60}\.jsonl$ ||
+               ( "$file" =~ ^issues/(open|closed)/[A-Za-z0-9][A-Za-z0-9._-]{0,249}\.md$ && "$file" != *..* ) ]] ||
+              { printf 'unexpected path modified during re-recording\n' >&2; return 1; }
+          }
+          changed="$RUNNER_TEMP/rerecord-paths"
+          git status --porcelain=v1 -z --untracked-files=all --no-renames --ignore-submodules=none > "$changed"
+          while IFS= read -r -d '' entry; do
+            allowed_path "${entry:3}"
+          done < "$changed"
+          shopt -s nullglob
+          files=(corpus/recordings/*/*.jsonl issues/open/*.md issues/closed/*.md "$metric" "$report" "$pointer")
+          printf '%s\0' "${files[@]}" | git --literal-pathspecs add -f --pathspec-from-file=- --pathspec-file-nul
+          git add -u
+          git diff --cached --name-only -z --no-renames --ignore-submodules=none > "$changed"
+          while IFS= read -r -d '' file; do
+            allowed_path "$file"
+          done < "$changed"
+          git diff --quiet --ignore-submodules=none
+          [[ -z "$(git ls-files --others --exclude-standard)" ]]
+          git ls-files -s -z -- corpus/recordings issues/open issues/closed "$metric" "$report" "$pointer" > "$changed"
+          while IFS= read -r -d '' entry; do
+            file="${entry#*$'\t'}"
+            case "$file" in
+              corpus/recordings/*/*.jsonl|issues/open/*.md|issues/closed/*.md|"$metric"|"$report"|"$pointer") ;;
+              *) continue ;;
+            esac
+            # Check stored bytes even if product attributes request text conversion.
+            read -r mode hash stage <<< "${entry%%$'\t'*}"
+            [[ "$mode" == 100644 && "$stage" == 0 && "$hash" == "$(git hash-object --no-filters -- "$file")" ]]
+          done < "$changed"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "corpus: re-record baseline $BASELINE"
+      - name: Push the re-recording commit
+        shell: bash
+        working-directory: product
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PRODUCT_COMMIT: ${{ github.sha }}
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: http.https://github.com/.extraheader
+          GIT_CONFIG_KEY_1: core.hooksPath
+          GIT_CONFIG_VALUE_1: /dev/null
+        run: |
+          set -euo pipefail
+          credential="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          printf '::add-mask::%s\n' "$credential"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $credential"
+          printf '::add-mask::%s\n' "$GIT_CONFIG_VALUE_0"
+          unset GITHUB_TOKEN
+          [[ "$(git rev-parse HEAD^)" == "$PRODUCT_COMMIT" ]]
+          target="refs/heads/$DEFAULT_BRANCH"
+          git check-ref-format "$target"
+          if ! git push --force-with-lease="$target:$PRODUCT_COMMIT" origin "HEAD:$target" >/dev/null 2>&1; then
+            printf 'could not push re-recording commit\n' >&2
+            exit 1
+          fi

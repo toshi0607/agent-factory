@@ -31,6 +31,8 @@ external_file = ".github/workflows/p0-external.yml"
 reconcile_file = ".github/workflows/p0-reconcile.yml"
 holdout_file = ".github/workflows/p0-holdout.yml"
 holdout_caller = "poc/caller/factory-holdout.yml"
+rerecord_file = ".github/workflows/p0-rerecord.yml"
+rerecord_caller = "poc/caller/factory-rerecord.yml"
 stage_jobs = {
     ".github/workflows/p0-run.yml": {"prepare", "start", "collect", "gate", "check", "record-probe"},
     ".github/workflows/p0-check-only.yml": {"gate", "check"},
@@ -119,7 +121,7 @@ if len(sys.argv) > 3:
 try:
     with open(workflow_file, encoding="utf-8") as stream:
         source = stream.read()
-        loader = (StrictLoader if workflow_file in (verify_file, reconcile_file, holdout_file, holdout_caller) or workflow_file in stage_jobs else yaml.SafeLoader)(source)
+        loader = (StrictLoader if workflow_file in (verify_file, reconcile_file, holdout_file, holdout_caller, rerecord_file, rerecord_caller) or workflow_file in stage_jobs else yaml.SafeLoader)(source)
         root = loader.get_single_node()
         workflow = loader.construct_document(root) if root is not None else None
 except (OSError, TypeError, ValueError, yaml.YAMLError):
@@ -153,6 +155,149 @@ if workflow_file == ".github/workflows/p0-run.yml":
     if uploads != [{"name": "p0-record", "path": "${{ runner.temp }}/record.json", "if-no-files-found": "error"},
                    {"name": "p0-check", "path": staged, "if-no-files-found": "error"}]:
         fail(workflow_file, "upload only the check record and the staged check files from job check")
+rerecord_step_meta = {
+    "Fetch the training passes": {
+        "env": {
+            "CORPUS_NAME": "${{ inputs.corpus_name }}",
+            "PASS1": "${{ inputs.training_pass1 }}",
+            "PASS2": "${{ inputs.training_pass2 }}",
+            "FACTORY_GCP_WIF_PROVIDER": "${{ inputs.gcp_wif_provider }}",
+            "FACTORY_GCP_SERVICE_ACCOUNT": "${{ inputs.gcp_rerecord_service_account }}",
+            "FACTORY_STATE_BUCKET": "${{ inputs.state_bucket }}",
+        },
+    },
+    "Compare the training passes": {"working-directory": "product"},
+    "Prepare the holdout baseline": {
+        "env": {
+            "CORPUS_NAME": "${{ inputs.corpus_name }}",
+            "PASS1": "${{ inputs.holdout_pass1 }}",
+            "PASS2": "${{ inputs.holdout_pass2 }}",
+            "BASELINE": "${{ inputs.baseline }}",
+            "PREVIOUS_BASELINE": "${{ inputs.previous_baseline }}",
+            "FACTORY_GCP_WIF_PROVIDER": "${{ inputs.gcp_wif_provider }}",
+            "FACTORY_GCP_SERVICE_ACCOUNT": "${{ inputs.gcp_rerecord_service_account }}",
+            "FACTORY_STATE_BUCKET": "${{ inputs.state_bucket }}",
+        },
+    },
+    "Remove private holdout files": {"if": "always()"},
+    "Replay training and regenerate tickets": {
+        "shell": "bash",
+        "working-directory": "product",
+        "env": {"PRODUCT_COMMIT": "${{ github.sha }}"},
+    },
+    "Write and validate the re-recording metric": {
+        "env": {
+            "PRODUCT_COMMIT": "${{ github.sha }}",
+            "BASELINE": "${{ inputs.baseline }}",
+        },
+    },
+    "Commit the re-recorded baseline": {
+        "shell": "bash",
+        "working-directory": "product",
+        "env": {
+            "BASELINE": "${{ inputs.baseline }}",
+            "PRODUCT_COMMIT": "${{ github.sha }}",
+            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": "/dev/null",
+            "GIT_CONFIG_KEY_1": "commit.gpgsign",
+            "GIT_CONFIG_VALUE_1": "false",
+            "GIT_CONFIG_KEY_2": "core.attributesFile",
+            "GIT_CONFIG_VALUE_2": "/dev/null",
+        },
+    },
+    "Push the re-recording commit": {
+        "shell": "bash",
+        "working-directory": "product",
+        "env": {
+            "GITHUB_TOKEN": "${{ github.token }}",
+            "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+            "PRODUCT_COMMIT": "${{ github.sha }}",
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+            "GIT_CONFIG_KEY_1": "core.hooksPath",
+            "GIT_CONFIG_VALUE_1": "/dev/null",
+        },
+    },
+}
+if workflow_file in (rerecord_file, rerecord_caller):
+    events = workflow.get(True, workflow.get("on"))
+    event = "workflow_call" if workflow_file == rerecord_file else "workflow_dispatch"
+    if (set(workflow) - {"name", True, "on", "permissions", "jobs"} or
+            not isinstance(events, dict) or set(events) != {event}):
+        fail(workflow_file, f"use only the {event} trigger and no top-level env or defaults")
+    user_inputs = {"training_pass1", "training_pass2", "holdout_pass1", "holdout_pass2", "baseline", "previous_baseline"}
+    infra_inputs = {"factory_ref", "gcp_wif_provider", "gcp_rerecord_service_account", "state_bucket", "corpus_name"}
+    inputs = events[event].get("inputs", {})
+    expected = user_inputs | infra_inputs if workflow_file == rerecord_file else user_inputs
+    if set(inputs) != expected or any(value.get("type") != "string" or value.get("required") is not True
+                                     for value in inputs.values()):
+        fail(workflow_file, "require the pinned re-recording string inputs")
+    jobs = workflow.get("jobs", {})
+    if workflow_file == rerecord_caller:
+        caller = jobs.get("rerecord", {})
+        if (set(jobs) != {"rerecord"} or set(caller) != {"permissions", "uses", "with"} or
+                caller.get("permissions") != {"id-token": "write", "contents": "write"}):
+            fail(workflow_file, "grant only id-token: write and contents: write to the re-recording caller")
+        if (set(caller["with"]) != expected | infra_inputs or
+                any(caller["with"][name] != "${{ inputs." + name + " }}" for name in user_inputs) or
+                caller["with"]["gcp_rerecord_service_account"] != "${{ vars.FACTORY_GCP_RERECORD_SERVICE_ACCOUNT }}"):
+            fail(workflow_file, "use the re-recording service account and forward the dispatch inputs")
+    else:
+        permissions = {"build": {"contents": "read"}, "training": {"id-token": "write", "contents": "read"},
+                       "holdout": {"id-token": "write"}, "tickets": {"contents": "read"}, "land": {"contents": "write"}}
+        needs = {"build": None, "training": "build", "holdout": "build",
+                 "tickets": ["build", "training"], "land": ["training", "holdout", "tickets"]}
+        if set(jobs) != set(permissions):
+            fail(workflow_file, "define only the five re-recording jobs")
+        for name, allowed in permissions.items():
+            job = jobs[name]
+            if job.get("permissions") != allowed:
+                fail(workflow_file, f"set only the pinned permissions for job {name}")
+            if (job.get("needs") != needs[name] or job.get("runs-on") != "ubuntu-24.04" or
+                    set(job) - {"needs", "runs-on", "timeout-minutes", "permissions", "steps",
+                                *({"env"} if name in ("build", "tickets") else set())}):
+                fail(workflow_file, f"use the pinned dependencies, runner and job keys for {name}")
+        image = {"CHECK_IMAGE": "golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0"}
+        if any(jobs[name].get("env") != image for name in ("build", "tickets")):
+            fail(workflow_file, "pin the build and tickets images to the judge image digest")
+
+        def artifact(action, name, path, **options):
+            return ("actions/" + action + "-artifact", {"name": name, "path": "${{ runner.temp }}/" + path, **options})
+
+        def download(name):
+            return artifact("download", name, name)
+
+        def upload(name, path=None):
+            return artifact("upload", name, path or name, **{"if-no-files-found": "error"})
+
+        def checkout(ref):
+            return ("actions/checkout", {"ref": ref, "path": "product", "persist-credentials": False})
+
+        source = checkout("${{ github.sha }}")
+        default = checkout("${{ github.event.repository.default_branch }}")
+        tools = download("rerecord-tools")
+        training = download("rerecord-training")
+        layout = {
+            "training": [tools, source, "Fetch the training passes", "Compare the training passes", upload("rerecord-training")],
+            "holdout": [tools, "Prepare the holdout baseline", upload("rerecord-holdout", "rerecord-holdout.json"), "Remove private holdout files"],
+            "tickets": [source, tools, training, "Pull the check image", "Replay training and regenerate tickets", upload("rerecord-patch")],
+            "land": [tools, training, download("rerecord-holdout"), download("rerecord-patch"),
+                     "Write and validate the re-recording metric", default,
+                     "Commit the re-recorded baseline", "Push the re-recording commit"],
+        }
+        for name, expected_steps in layout.items():
+            steps = jobs[name].get("steps", [])
+            actual = [(step["uses"].rpartition("@")[0], step.get("with")) if "uses" in step else step.get("name") for step in steps]
+            if actual != expected_steps:
+                fail(workflow_file, f"use the pinned steps in {name} and upload only the counts report from holdout")
+            for step in steps:
+                if "uses" in step and set(step) != {"uses", "with"}:
+                    fail(workflow_file, f"set only uses and with on actions in {name}")
+                if "run" in step:
+                    meta = {key: value for key, value in step.items() if key not in ("name", "run")}
+                    if meta != rerecord_step_meta.get(step["name"], {}):
+                        fail(workflow_file, f"pin the keys and env of step {step['name']} in {name}")
 if workflow_file == holdout_file:
     jobs = workflow.get("jobs")
     permissions = {"build": {"contents": "read"}, "measure": {"id-token": "write"},
@@ -176,6 +321,16 @@ if workflow_file == holdout_file:
     for step in steps:
         if step.get("name") == "Replay the holdout baseline" and set(step) != {"name", "run"}:
             fail(workflow_file, "run the pinned replay step unconditionally with its default shell and environment")
+    baseline = [step for step in jobs["build"].get("steps", []) if step.get("id") == "baseline"]
+    if (jobs["build"].get("outputs") != {"baseline": "${{ steps.baseline.outputs.baseline }}"} or
+            len(baseline) != 1 or
+            {key: value for key, value in baseline[0].items() if key != "run"} !=
+            {"name": "Resolve baseline date", "id": "baseline", "shell": "bash", "working-directory": "product",
+             "env": {"BASELINE": "${{ inputs.baseline }}"}}):
+        fail(workflow_file, "resolve and export the baseline in build")
+    baseline_users = [step.get("env", {}).get("BASELINE") for step in steps if "BASELINE" in step.get("env", {})]
+    if baseline_users != ["${{ needs.build.outputs.baseline }}"] * 2:
+        fail(workflow_file, "use the resolved build baseline in measure")
     actions = [step for step in steps if "uses" in step]
     if (len(actions) != 2 or not str(actions[0]["uses"]).startswith("actions/download-artifact@") or
             actions[0].get("with") != {"name": "holdout-tools", "path": "${{ runner.temp }}/holdout-tools"}):
@@ -184,6 +339,41 @@ if workflow_file == holdout_file:
             actions[1].get("with") != {"name": "holdout-metric", "path": "${{ runner.temp }}/holdout-metric.json",
                                       "if-no-files-found": "error"}):
         fail(workflow_file, "upload only the holdout metric file from measure")
+if workflow_file in (holdout_file, rerecord_file):
+    build = workflow["jobs"]["build"]
+    weekly = workflow_file == holdout_file
+    keys = {"runs-on", "timeout-minutes", "permissions", "env", "steps"} | ({"outputs"} if weekly else set())
+    if (set(build) != keys or build["runs-on"] != "ubuntu-24.04" or build["timeout-minutes"] != 20 or
+            build["env"] != {"CHECK_IMAGE": "golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0"} or
+            "defaults" in workflow or "env" in workflow):
+        fail(workflow_file, "pin the baseline build runner, image and job keys")
+    tool_artifact = "holdout-tools" if weekly else "rerecord-tools"
+    checkout = {"ref": "${{ github.sha }}", "path": "product", "persist-credentials": False}
+    steps = build["steps"]
+    prepare = [("actions/checkout", checkout), "Resolve baseline date"] if weekly else [
+        "Validate recording runs and dates", ("actions/checkout", checkout)]
+    expected = ["Validate factory ref", *prepare,
+                ("actions/checkout", {"repository": "toshi0607/agent-factory", "ref": "${{ inputs.factory_ref }}",
+                                      "path": "factory", "persist-credentials": False}),
+                ("actions/setup-go", {"go-version": "1.26.11", "check-latest": False, "cache": False}),
+                "Populate the product module cache", "Populate the factory module cache",
+                "Build the product emulator", "Build the factory tools",
+                ("actions/upload-artifact", {"name": tool_artifact, "path": "${{ runner.temp }}/baseline-tools",
+                                             "if-no-files-found": "error"})]
+    actual = [(step["uses"].rpartition("@")[0], step.get("with")) if "uses" in step else step.get("name") for step in steps]
+    if actual != expected or any(set(step) != {"uses", "with"} for step in steps if "uses" in step):
+        fail(workflow_file, "use only the pinned baseline build steps")
+    module_env = {"GOPROXY": "https://proxy.golang.org", "GOVCS": "*:off", "GOENV": "off", "GOWORK": "off", "GOTOOLCHAIN": "local"}
+    build_meta = {
+        "Populate the product module cache": {"working-directory": "product", "env": module_env},
+        "Populate the factory module cache": {"working-directory": "factory", "env": module_env},
+        "Build the product emulator": {"env": {"PRODUCT_COMMIT": "${{ github.sha }}"}},
+        "Build the factory tools": {},
+    }
+    for step in steps:
+        if step.get("name") in build_meta and ("run" not in step or
+                {key: value for key, value in step.items() if key not in ("name", "run")} != build_meta[step["name"]]):
+            fail(workflow_file, f"pin the keys and env of step {step['name']} in build")
 if workflow_file == holdout_caller:
     jobs = workflow.get("jobs")
     if (not isinstance(jobs, dict) or set(jobs) != {"holdout"} or
@@ -448,6 +638,8 @@ external_file = ".github/workflows/p0-external.yml"
 reconcile_file = ".github/workflows/p0-reconcile.yml"
 holdout_file = ".github/workflows/p0-holdout.yml"
 holdout_caller = "poc/caller/factory-holdout.yml"
+rerecord_file = ".github/workflows/p0-rerecord.yml"
+rerecord_caller = "poc/caller/factory-rerecord.yml"
 stage_jobs = {
   ".github/workflows/p0-run.yml" => %w[prepare start collect gate check record-probe],
   ".github/workflows/p0-check-only.yml" => %w[gate check],
@@ -552,7 +744,7 @@ end
 
 begin
   source = File.read(workflow_file, encoding: "UTF-8")
-  if [verify_file, reconcile_file, holdout_file, holdout_caller].include?(workflow_file) || stage_jobs.key?(workflow_file)
+  if [verify_file, reconcile_file, holdout_file, holdout_caller, rerecord_file, rerecord_caller].include?(workflow_file) || stage_jobs.key?(workflow_file)
     root, loader = strict_yaml(source)
     workflow = loader.accept(root)
   else
@@ -595,6 +787,153 @@ if workflow_file == ".github/workflows/p0-run.yml"
     abort "#{workflow_file}: upload only the check record and the staged check files from job check"
   end
 end
+rerecord_step_meta = {
+  "Fetch the training passes" => {
+    "env" => {
+      "CORPUS_NAME" => "${{ inputs.corpus_name }}",
+      "PASS1" => "${{ inputs.training_pass1 }}",
+      "PASS2" => "${{ inputs.training_pass2 }}",
+      "FACTORY_GCP_WIF_PROVIDER" => "${{ inputs.gcp_wif_provider }}",
+      "FACTORY_GCP_SERVICE_ACCOUNT" => "${{ inputs.gcp_rerecord_service_account }}",
+      "FACTORY_STATE_BUCKET" => "${{ inputs.state_bucket }}",
+    },
+  },
+  "Compare the training passes" => {"working-directory" => "product"},
+  "Prepare the holdout baseline" => {
+    "env" => {
+      "CORPUS_NAME" => "${{ inputs.corpus_name }}",
+      "PASS1" => "${{ inputs.holdout_pass1 }}",
+      "PASS2" => "${{ inputs.holdout_pass2 }}",
+      "BASELINE" => "${{ inputs.baseline }}",
+      "PREVIOUS_BASELINE" => "${{ inputs.previous_baseline }}",
+      "FACTORY_GCP_WIF_PROVIDER" => "${{ inputs.gcp_wif_provider }}",
+      "FACTORY_GCP_SERVICE_ACCOUNT" => "${{ inputs.gcp_rerecord_service_account }}",
+      "FACTORY_STATE_BUCKET" => "${{ inputs.state_bucket }}",
+    },
+  },
+  "Remove private holdout files" => {"if" => "always()"},
+  "Replay training and regenerate tickets" => {
+    "shell" => "bash",
+    "working-directory" => "product",
+    "env" => {"PRODUCT_COMMIT" => "${{ github.sha }}"},
+  },
+  "Write and validate the re-recording metric" => {
+    "env" => {
+      "PRODUCT_COMMIT" => "${{ github.sha }}",
+      "BASELINE" => "${{ inputs.baseline }}",
+    },
+  },
+  "Commit the re-recorded baseline" => {
+    "shell" => "bash",
+    "working-directory" => "product",
+    "env" => {
+      "BASELINE" => "${{ inputs.baseline }}",
+      "PRODUCT_COMMIT" => "${{ github.sha }}",
+      "GIT_CONFIG_COUNT" => "3",
+      "GIT_CONFIG_KEY_0" => "core.hooksPath",
+      "GIT_CONFIG_VALUE_0" => "/dev/null",
+      "GIT_CONFIG_KEY_1" => "commit.gpgsign",
+      "GIT_CONFIG_VALUE_1" => "false",
+      "GIT_CONFIG_KEY_2" => "core.attributesFile",
+      "GIT_CONFIG_VALUE_2" => "/dev/null",
+    },
+  },
+  "Push the re-recording commit" => {
+    "shell" => "bash",
+    "working-directory" => "product",
+    "env" => {
+      "GITHUB_TOKEN" => "${{ github.token }}",
+      "DEFAULT_BRANCH" => "${{ github.event.repository.default_branch }}",
+      "PRODUCT_COMMIT" => "${{ github.sha }}",
+      "GIT_CONFIG_COUNT" => "2",
+      "GIT_CONFIG_KEY_0" => "http.https://github.com/.extraheader",
+      "GIT_CONFIG_KEY_1" => "core.hooksPath",
+      "GIT_CONFIG_VALUE_1" => "/dev/null",
+    },
+  },
+}
+if [rerecord_file, rerecord_caller].include?(workflow_file)
+  event = workflow_file == rerecord_file ? "workflow_call" : "workflow_dispatch"
+  events = workflow["on"] || workflow[true]
+  unless (workflow.keys - ["name", true, "on", "permissions", "jobs"]).empty? &&
+         events.is_a?(Hash) && events.keys == [event]
+    abort "#{workflow_file}: use only the #{event} trigger and no top-level env or defaults"
+  end
+  user_inputs = %w[training_pass1 training_pass2 holdout_pass1 holdout_pass2 baseline previous_baseline]
+  infra_inputs = %w[factory_ref gcp_wif_provider gcp_rerecord_service_account state_bucket corpus_name]
+  inputs = events[event].fetch("inputs", {})
+  expected = workflow_file == rerecord_file ? user_inputs + infra_inputs : user_inputs
+  unless inputs.keys.sort == expected.sort && inputs.values.all? { |value| value["type"] == "string" && value["required"] == true }
+    abort "#{workflow_file}: require the pinned re-recording string inputs"
+  end
+  jobs = workflow.fetch("jobs", {})
+  if workflow_file == rerecord_caller
+    caller = jobs.fetch("rerecord", {})
+    unless jobs.keys == ["rerecord"] && caller.keys.sort == %w[permissions uses with] &&
+           caller["permissions"] == {"id-token" => "write", "contents" => "write"}
+      abort "#{workflow_file}: grant only id-token: write and contents: write to the re-recording caller"
+    end
+    unless caller["with"].keys.sort == (expected | infra_inputs).sort &&
+           user_inputs.all? { |name| caller["with"][name] == "${{ inputs.#{name} }}" } &&
+           caller["with"]["gcp_rerecord_service_account"] == "${{ vars.FACTORY_GCP_RERECORD_SERVICE_ACCOUNT }}"
+      abort "#{workflow_file}: use the re-recording service account and forward the dispatch inputs"
+    end
+  else
+    permissions = {"build" => {"contents" => "read"}, "training" => {"id-token" => "write", "contents" => "read"},
+                   "holdout" => {"id-token" => "write"}, "tickets" => {"contents" => "read"}, "land" => {"contents" => "write"}}
+    needs = {"build" => nil, "training" => "build", "holdout" => "build",
+             "tickets" => %w[build training], "land" => %w[training holdout tickets]}
+    unless jobs.keys.sort == permissions.keys.sort
+      abort "#{workflow_file}: define only the five re-recording jobs"
+    end
+    permissions.each do |name, allowed|
+      job = jobs[name]
+      unless job["permissions"] == allowed
+        abort "#{workflow_file}: set only the pinned permissions for job #{name}"
+      end
+      keys = %w[needs runs-on timeout-minutes permissions steps]
+      keys << "env" if %w[build tickets].include?(name)
+      unless job["needs"] == needs[name] && job["runs-on"] == "ubuntu-24.04" && (job.keys - keys).empty?
+        abort "#{workflow_file}: use the pinned dependencies, runner and job keys for #{name}"
+      end
+    end
+    image = {"CHECK_IMAGE" => "golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0"}
+    unless %w[build tickets].all? { |name| jobs[name]["env"] == image }
+      abort "#{workflow_file}: pin the build and tickets images to the judge image digest"
+    end
+    download = ->(name) { ["actions/download-artifact", {"name" => name, "path" => "${{ runner.temp }}/#{name}"}] }
+    upload = ->(name, path = name) { ["actions/upload-artifact",
+      {"name" => name, "path" => "${{ runner.temp }}/#{path}", "if-no-files-found" => "error"}] }
+    checkout = ->(ref) { ["actions/checkout", {"ref" => ref, "path" => "product", "persist-credentials" => false}] }
+    source = checkout.call("${{ github.sha }}")
+    default = checkout.call("${{ github.event.repository.default_branch }}")
+    tools = download.call("rerecord-tools")
+    training = download.call("rerecord-training")
+    layout = {
+      "training" => [tools, source, "Fetch the training passes", "Compare the training passes", upload.call("rerecord-training")],
+      "holdout" => [tools, "Prepare the holdout baseline", upload.call("rerecord-holdout", "rerecord-holdout.json"), "Remove private holdout files"],
+      "tickets" => [source, tools, training, "Pull the check image", "Replay training and regenerate tickets", upload.call("rerecord-patch")],
+      "land" => [tools, training, download.call("rerecord-holdout"), download.call("rerecord-patch"),
+                 "Write and validate the re-recording metric", default,
+                 "Commit the re-recorded baseline", "Push the re-recording commit"],
+    }
+    layout.each do |name, expected_steps|
+      steps = jobs[name].fetch("steps", [])
+      actual = steps.map { |step| step.key?("uses") ? [step["uses"].rpartition("@")[0], step["with"]] : step["name"] }
+      unless actual == expected_steps
+        abort "#{workflow_file}: use the pinned steps in #{name} and upload only the counts report from holdout"
+      end
+      steps.each do |step|
+        if step.key?("uses") && step.keys.sort != %w[uses with]
+          abort "#{workflow_file}: set only uses and with on actions in #{name}"
+        end
+        if step.key?("run") && step.reject { |key, _| %w[name run].include?(key) } != rerecord_step_meta.fetch(step["name"], {})
+          abort "#{workflow_file}: pin the keys and env of step #{step["name"]} in #{name}"
+        end
+      end
+    end
+  end
+end
 if workflow_file == holdout_file
   jobs = workflow["jobs"]
   permissions = {"build" => {"contents" => "read"}, "measure" => {"id-token" => "write"},
@@ -627,6 +966,17 @@ if workflow_file == holdout_file
       abort "#{workflow_file}: run the pinned replay step unconditionally with its default shell and environment"
     end
   end
+  baseline = jobs["build"].fetch("steps", []).select { |step| step["id"] == "baseline" }
+  unless jobs["build"]["outputs"] == {"baseline" => "${{ steps.baseline.outputs.baseline }}"} && baseline.size == 1 &&
+         baseline[0].reject { |key, _| key == "run" } ==
+           {"name" => "Resolve baseline date", "id" => "baseline", "shell" => "bash", "working-directory" => "product",
+            "env" => {"BASELINE" => "${{ inputs.baseline }}"}}
+    abort "#{workflow_file}: resolve and export the baseline in build"
+  end
+  baseline_users = steps.map { |step| step.dig("env", "BASELINE") }.compact
+  unless baseline_users == ["${{ needs.build.outputs.baseline }}"] * 2
+    abort "#{workflow_file}: use the resolved build baseline in measure"
+  end
   actions = steps.select { |step| step.key?("uses") }
   unless actions.size == 2 && actions[0]["uses"].to_s.start_with?("actions/download-artifact@") &&
          actions[0]["with"] == {"name" => "holdout-tools", "path" => "${{ runner.temp }}/holdout-tools"}
@@ -636,6 +986,46 @@ if workflow_file == holdout_file
          actions[1]["with"] == {"name" => "holdout-metric", "path" => "${{ runner.temp }}/holdout-metric.json",
                                "if-no-files-found" => "error"}
     abort "#{workflow_file}: upload only the holdout metric file from measure"
+  end
+end
+if [holdout_file, rerecord_file].include?(workflow_file)
+  build = workflow["jobs"]["build"]
+  weekly = workflow_file == holdout_file
+  keys = %w[runs-on timeout-minutes permissions env steps]
+  keys << "outputs" if weekly
+  unless build.keys.sort == keys.sort && build["runs-on"] == "ubuntu-24.04" && build["timeout-minutes"] == 20 &&
+         build["env"] == {"CHECK_IMAGE" => "golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0"} &&
+         (%w[defaults env] & workflow.keys).empty?
+    abort "#{workflow_file}: pin the baseline build runner, image and job keys"
+  end
+  tool_artifact = weekly ? "holdout-tools" : "rerecord-tools"
+  checkout = ["actions/checkout", {"ref" => "${{ github.sha }}", "path" => "product", "persist-credentials" => false}]
+  steps = build["steps"]
+  prepare = weekly ? [checkout, "Resolve baseline date"] : ["Validate recording runs and dates", checkout]
+  expected = ["Validate factory ref", *prepare,
+              ["actions/checkout", {"repository" => "toshi0607/agent-factory", "ref" => "${{ inputs.factory_ref }}",
+                                    "path" => "factory", "persist-credentials" => false}],
+              ["actions/setup-go", {"go-version" => "1.26.11", "check-latest" => false, "cache" => false}],
+              "Populate the product module cache", "Populate the factory module cache",
+              "Build the product emulator", "Build the factory tools",
+              ["actions/upload-artifact", {"name" => tool_artifact, "path" => "${{ runner.temp }}/baseline-tools",
+                                           "if-no-files-found" => "error"}]]
+  actual = steps.map { |step| step.key?("uses") ? [step["uses"].rpartition("@")[0], step["with"]] : step["name"] }
+  unless actual == expected && steps.all? { |step| !step.key?("uses") || step.keys.sort == %w[uses with] }
+    abort "#{workflow_file}: use only the pinned baseline build steps"
+  end
+  module_env = {"GOPROXY" => "https://proxy.golang.org", "GOVCS" => "*:off", "GOENV" => "off", "GOWORK" => "off", "GOTOOLCHAIN" => "local"}
+  build_meta = {
+    "Populate the product module cache" => {"working-directory" => "product", "env" => module_env},
+    "Populate the factory module cache" => {"working-directory" => "factory", "env" => module_env},
+    "Build the product emulator" => {"env" => {"PRODUCT_COMMIT" => "${{ github.sha }}"}},
+    "Build the factory tools" => {},
+  }
+  steps.each do |step|
+    if build_meta.key?(step["name"]) && (!step.key?("run") ||
+        step.reject { |key, _| %w[name run].include?(key) } != build_meta[step["name"]])
+      abort "#{workflow_file}: pin the keys and env of step #{step['name']} in build"
+    end
   end
 end
 if workflow_file == holdout_caller
@@ -961,6 +1351,8 @@ external_workflow=.github/workflows/p0-external.yml
 external_caller=poc/caller/factory-p0-external.yml
 holdout_workflow=.github/workflows/p0-holdout.yml
 holdout_caller=poc/caller/factory-holdout.yml
+rerecord_workflow=.github/workflows/p0-rerecord.yml
+rerecord_caller=poc/caller/factory-rerecord.yml
 reconcile_workflow=.github/workflows/p0-reconcile.yml
 reconcile_caller=poc/caller/factory-reconcile.yml
 forbidden='(^|[^[:alnum:]_.-])(docker|make|go[[:space:]]+(test|run|generate))([^[:alnum:]_.-]|$)'
@@ -1614,6 +2006,49 @@ validate_external_staging() {
   done <<< "$script"
 }
 
+IFS= read -r -d '' baseline_product_cache <<'BASH' || true
+export GOMODCACHE="$RUNNER_TEMP/product-modcache"
+go mod download
+BASH
+
+IFS= read -r -d '' baseline_factory_cache <<'BASH' || true
+export GOMODCACHE="$RUNNER_TEMP/factory-modcache"
+go mod download
+BASH
+
+IFS= read -r -d '' baseline_build_product <<'BASH' || true
+tools="$RUNNER_TEMP/baseline-tools"
+[[ "$(git -C product rev-parse HEAD)" == "$PRODUCT_COMMIT" ]]
+mkdir -p "$tools/product" "$RUNNER_TEMP/baseline-gocache"
+docker pull "$CHECK_IMAGE"
+docker run --rm --network none --log-driver=none --cap-drop ALL --security-opt no-new-privileges \
+  --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,exec,size=512m \
+  -e HOME=/tmp -e GOCACHE=/gocache -e GOMODCACHE=/modcache -e GOFLAGS=-mod=readonly \
+  -e GOPROXY=off -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
+  -v "$GITHUB_WORKSPACE/product:/tree:ro" -v "$RUNNER_TEMP/product-modcache:/modcache:ro" \
+  -v "$RUNNER_TEMP/baseline-gocache:/gocache" -v "$tools/product:/out" \
+  -v "$GITHUB_WORKSPACE/factory/scripts/p0-build-tree.sh:/p0-build-tree.sh:ro" \
+  "$CHECK_IMAGE" bash /p0-build-tree.sh /tree /out
+rm -- "$tools/product/build.log"
+printf '%s\n' "$PRODUCT_COMMIT" > "$tools/product-commit.txt"
+BASH
+
+IFS= read -r -d '' baseline_build_factory <<'BASH' || true
+tools="$RUNNER_TEMP/baseline-tools"
+docker run --rm --network none --log-driver=none --cap-drop ALL --security-opt no-new-privileges \
+  --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,exec,size=512m \
+  -e HOME=/tmp -e GOCACHE=/gocache -e GOMODCACHE=/modcache -e GOFLAGS=-mod=readonly \
+  -e GOPROXY=off -e GOSUMDB=off -e GOENV=off -e GOWORK=off -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
+  -v "$GITHUB_WORKSPACE/factory:/tree:ro" -v "$RUNNER_TEMP/factory-modcache:/modcache:ro" \
+  -v "$RUNNER_TEMP/baseline-gocache:/gocache" -v "$tools:/out" -w /tree \
+  "$CHECK_IMAGE" bash -euc '
+    for tool in replay gate emubox corpus; do
+      go build -buildvcs=false -o "/out/$tool" "./cmd/$tool"
+    done
+    cp -- policy/google-cloud-emulator.yaml /out/policy.yaml
+  '
+BASH
+
 IFS= read -r -d '' holdout_replay_step <<'BASH' || true
 umask 077
 private="$RUNNER_TEMP/holdout-private"
@@ -1633,6 +2068,230 @@ if ! "$tools/replay" -mode holdout -scenarios "$private/scenarios" -recordings "
 fi
 BASH
 
+IFS= read -r -d '' rerecord_fetch_training_step <<'BASH' || true
+corpus="$RUNNER_TEMP/rerecord-tools/corpus"
+chmod +x "$corpus"
+"$corpus" fetch-recordings -corpus-name "$CORPUS_NAME" -scenario-set training -pass 1 -run "$PASS1" -dir "$RUNNER_TEMP/training-pass1"
+"$corpus" fetch-recordings -corpus-name "$CORPUS_NAME" -scenario-set training -pass 2 -run "$PASS2" -dir "$RUNNER_TEMP/training-pass2"
+BASH
+
+IFS= read -r -d '' rerecord_compare_training_step <<'BASH' || true
+tools="$RUNNER_TEMP/rerecord-tools"
+output="$RUNNER_TEMP/rerecord-training"
+[[ ! -L corpus && ! -L corpus/scenarios && ! -L corpus/recordings ]]
+mkdir -p corpus/recordings "$output"
+"$tools/corpus" rerecord -mode training -old corpus/recordings -scenarios corpus/scenarios -policy "$tools/policy.yaml" \
+  -a "$RUNNER_TEMP/training-pass1" -b "$RUNNER_TEMP/training-pass2" \
+  -out-recordings "$output/recordings" -report "$output/report.json"
+BASH
+
+IFS= read -r -d '' rerecord_prepare_holdout_step <<'BASH' || true
+umask 077
+private="$RUNNER_TEMP/holdout-private"
+tools="$RUNNER_TEMP/rerecord-tools"
+mkdir "$private"
+chmod +x "$tools/corpus"
+if ! {
+  "$tools/corpus" fetch-holdout -corpus-name "$CORPUS_NAME" -dir "$private/scenarios" &&
+  "$tools/corpus" fetch-holdout-baseline -corpus-name "$CORPUS_NAME" -baseline "$PREVIOUS_BASELINE" -dir "$private/old" &&
+  "$tools/corpus" fetch-recordings -corpus-name "$CORPUS_NAME" -scenario-set holdout -pass 1 -run "$PASS1" -dir "$private/pass1" &&
+  "$tools/corpus" fetch-recordings -corpus-name "$CORPUS_NAME" -scenario-set holdout -pass 2 -run "$PASS2" -dir "$private/pass2"
+} >/dev/null 2>&1; then
+  printf 'holdout download failed\n' >&2
+  exit 1
+fi
+if ! "$tools/corpus" rerecord -mode holdout -old "$private/old" -scenarios "$private/scenarios" -policy "$tools/policy.yaml" \
+  -a "$private/pass1" -b "$private/pass2" -out-recordings "$private/new" \
+  -report "$RUNNER_TEMP/rerecord-holdout.json" >/dev/null 2>&1; then
+  printf 'holdout re-recording failed\n' >&2
+  exit 1
+fi
+if ! "$tools/corpus" publish-baseline -corpus-name "$CORPUS_NAME" -baseline "$BASELINE" \
+  -dir "$private/new" >/dev/null 2>&1; then
+  printf 'holdout publication failed\n' >&2
+  exit 1
+fi
+BASH
+
+IFS= read -r -d '' rerecord_cleanup_holdout_step <<'BASH' || true
+rm -rf -- "$RUNNER_TEMP/holdout-private"
+BASH
+
+IFS= read -r -d '' rerecord_pull_image_step <<'BASH' || true
+docker pull "$CHECK_IMAGE"
+BASH
+
+IFS= read -r -d '' rerecord_regenerate_tickets_step <<'BASH' || true
+tools="$RUNNER_TEMP/rerecord-tools"
+training="$RUNNER_TEMP/rerecord-training"
+patch="$RUNNER_TEMP/rerecord-patch"
+sock="$RUNNER_TEMP/rerecord-sock"
+label="rerecord-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+[[ "$(cat -- "$tools/product-commit.txt")" == "$PRODUCT_COMMIT" && "$(git rev-parse HEAD)" == "$PRODUCT_COMMIT" ]]
+[[ ! -L corpus && ! -L corpus/scenarios && ! -L corpus/recordings ]]
+chmod +x "$tools/replay" "$tools/emubox" "$tools/product/emulator" "$tools/corpus"
+mkdir "$patch" "$sock"
+mkdir -p corpus/recordings "$training/recordings"
+# emubox runs the emulator with --network none and --log-driver=none, mounting only the binary and socket dirs.
+replay=("$tools/replay" -mode training -scenarios corpus/scenarios -recordings corpus/recordings
+  -policy "$tools/policy.yaml" -emulator "$tools/emubox" -emulator-socket-dir "$sock"
+  -emulator-arg -image -emulator-arg "$CHECK_IMAGE"
+  -emulator-arg -binary-dir -emulator-arg "$tools/product"
+  -emulator-arg -label -emulator-arg "$label"
+  -emulator-arg -socket-root -emulator-arg "$sock" -emulator-arg --
+  -emulator-arg -project-number -emulator-arg example-project=123456789012)
+before="$RUNNER_TEMP/rerecord-before.json"
+status=0
+"${replay[@]}" -out "$before" || status=$?
+[[ "$status" == 0 || "$status" == 2 ]] || exit "$status"
+python3 -I - "$before" > "$patch/before.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        summary = json.load(source, parse_constant=int)
+    counts = ("steps", "matching_steps")
+    if not isinstance(summary, dict) or any(type(summary.get(key)) is not int for key in counts):
+        raise ValueError
+    print(json.dumps({key: summary.get(key) for key in ("mode", *counts)}))
+except (OSError, ValueError, RecursionError):
+    sys.exit("invalid before replay summary")
+PY
+rm -rf -- corpus/recordings
+mv -- "$training/recordings" corpus/recordings
+"${replay[@]}" -regenerate-tickets -issues issues -corpus-commit "$PRODUCT_COMMIT" -out "$patch/after.json"
+"$tools/corpus" pack-rerecord -product . -file "$patch/patch.tar"
+BASH
+
+IFS= read -r -d '' rerecord_write_metric_step <<'BASH' || true
+tools="$RUNNER_TEMP/rerecord-tools"
+patch="$RUNNER_TEMP/rerecord-patch"
+metric="$RUNNER_TEMP/rerecord-metric.json"
+chmod +x "$tools/corpus"
+[[ "$(cat -- "$tools/product-commit.txt")" == "$PRODUCT_COMMIT" ]]
+"$tools/corpus" rerecord-metric -training-report "$RUNNER_TEMP/rerecord-training/report.json" \
+  -holdout-report "$RUNNER_TEMP/rerecord-holdout/rerecord-holdout.json" -before "$patch/before.json" -after "$patch/after.json" \
+  -product-commit "$PRODUCT_COMMIT" -baseline "$BASELINE" -time "$(date -u +%FT%TZ)" -out "$metric"
+"$tools/corpus" check-rerecord-metric -file "$metric"
+BASH
+
+IFS= read -r -d '' rerecord_commit_baseline_step <<'BASH' || true
+set -euo pipefail
+if [[ "$(git rev-parse HEAD)" != "$PRODUCT_COMMIT" ]]; then
+  printf 'product moved during re-recording\n' >&2
+  exit 1
+fi
+[[ -z "$(git status --porcelain --untracked-files=all)" ]]
+[[ "$BASELINE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || exit 1
+metric=metrics/rerecord.jsonl
+report="metrics/rerecord/$BASELINE.json"
+training_report="$RUNNER_TEMP/rerecord-training/report.json"
+pointer=corpus/HOLDOUT_BASELINE
+[[ ! -L metrics && ! -L "$metric" && ( ! -e "$metric" || -f "$metric" ) ]] || exit 1
+[[ ! -L metrics/rerecord && ! -L "$report" && ( ! -e "$report" || -f "$report" ) ]] || exit 1
+[[ ! -L corpus && ! -L "$pointer" && ( ! -e "$pointer" || -f "$pointer" ) ]]
+[[ -f "$training_report" && ! -L "$training_report" ]] || exit 1
+python3 -I - "$training_report" <<'PY'
+import json
+import sys
+
+try:
+    limit = 1 << 20
+    with open(sys.argv[1], "rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError
+    report = json.loads(data.decode("utf-8"), parse_constant=int)
+    if not isinstance(report, dict) or report.get("mode") != "training":
+        raise ValueError
+except (OSError, ValueError, RecursionError):
+    sys.exit("invalid training re-recording report")
+PY
+"$RUNNER_TEMP/rerecord-tools/corpus" apply-rerecord -product . -file "$RUNNER_TEMP/rerecord-patch/patch.tar"
+mkdir -p metrics/rerecord corpus
+install -m 0644 -- "$training_report" "$report"
+if [[ -s "$metric" && "$(tail -c 1 -- "$metric" | wc -l)" -eq 0 ]]; then
+  printf '\n' >> "$metric"
+fi
+cat -- "$RUNNER_TEMP/rerecord-metric.json" >> "$metric"
+printf '%s\n' "$BASELINE" > "$pointer"
+
+allowed_path() {
+  local file="$1"
+  [[ "$file" == "$metric" || "$file" == "$report" || "$file" == "$pointer" ||
+     "$file" =~ ^corpus/recordings/[a-z0-9-]{1,64}/[a-z0-9-]{3,60}\.jsonl$ ||
+     ( "$file" =~ ^issues/(open|closed)/[A-Za-z0-9][A-Za-z0-9._-]{0,249}\.md$ && "$file" != *..* ) ]] ||
+    { printf 'unexpected path modified during re-recording\n' >&2; return 1; }
+}
+changed="$RUNNER_TEMP/rerecord-paths"
+git status --porcelain=v1 -z --untracked-files=all --no-renames --ignore-submodules=none > "$changed"
+while IFS= read -r -d '' entry; do
+  allowed_path "${entry:3}"
+done < "$changed"
+shopt -s nullglob
+files=(corpus/recordings/*/*.jsonl issues/open/*.md issues/closed/*.md "$metric" "$report" "$pointer")
+printf '%s\0' "${files[@]}" | git --literal-pathspecs add -f --pathspec-from-file=- --pathspec-file-nul
+git add -u
+git diff --cached --name-only -z --no-renames --ignore-submodules=none > "$changed"
+while IFS= read -r -d '' file; do
+  allowed_path "$file"
+done < "$changed"
+git diff --quiet --ignore-submodules=none
+[[ -z "$(git ls-files --others --exclude-standard)" ]]
+git ls-files -s -z -- corpus/recordings issues/open issues/closed "$metric" "$report" "$pointer" > "$changed"
+while IFS= read -r -d '' entry; do
+  file="${entry#*$'\t'}"
+  case "$file" in
+    corpus/recordings/*/*.jsonl|issues/open/*.md|issues/closed/*.md|"$metric"|"$report"|"$pointer") ;;
+    *) continue ;;
+  esac
+  # Check stored bytes even if product attributes request text conversion.
+  read -r mode hash stage <<< "${entry%%$'\t'*}"
+  [[ "$mode" == 100644 && "$stage" == 0 && "$hash" == "$(git hash-object --no-filters -- "$file")" ]]
+done < "$changed"
+git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+  commit -m "corpus: re-record baseline $BASELINE"
+BASH
+
+IFS= read -r -d '' rerecord_push_baseline_step <<'BASH' || true
+set -euo pipefail
+credential="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+printf '::add-mask::%s\n' "$credential"
+export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $credential"
+printf '::add-mask::%s\n' "$GIT_CONFIG_VALUE_0"
+unset GITHUB_TOKEN
+[[ "$(git rev-parse HEAD^)" == "$PRODUCT_COMMIT" ]]
+target="refs/heads/$DEFAULT_BRANCH"
+git check-ref-format "$target"
+if ! git push --force-with-lease="$target:$PRODUCT_COMMIT" origin "HEAD:$target" >/dev/null 2>&1; then
+  printf 'could not push re-recording commit\n' >&2
+  exit 1
+fi
+BASH
+
+IFS= read -r -d '' holdout_baseline <<'BASH' || true
+pointer=corpus/HOLDOUT_BASELINE
+if [[ -e "$pointer" || -L "$pointer" ]]; then
+  if [[ -L corpus || -L "$pointer" || ! -f "$pointer" || "$(wc -c < "$pointer")" -gt 11 ]]; then
+    printf 'baseline pointer must contain one YYYY-MM-DD date\n' >&2
+    exit 1
+  fi
+  BASELINE="$(cat -- "$pointer")"
+  if ! cmp -s -- "$pointer" <(printf '%s\n' "$BASELINE") &&
+     ! cmp -s -- "$pointer" <(printf '%s' "$BASELINE"); then
+    printf 'baseline pointer must contain one YYYY-MM-DD date\n' >&2
+    exit 1
+  fi
+fi
+if [[ ! "$BASELINE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ||
+      "$(date -u -d "$BASELINE" +%F 2>/dev/null)" != "$BASELINE" ]]; then
+  printf 'baseline must be a valid YYYY-MM-DD date\n' >&2
+  exit 1
+fi
+printf 'baseline=%s\n' "$BASELINE" >> "$GITHUB_OUTPUT"
+BASH
+
 validate_workflow() {
   local record name= oidc empty contents_read actions recovery_permissions reconcile_caller_permissions uses locked persist repository factory pinned_go
   local contents_write contents_write_only oidc_contents_read caller_read caller_write issues_write issues_only
@@ -1641,7 +2300,7 @@ validate_workflow() {
   local verify_job=0 verify_checkout=0 verify_runs=0
   local external_clients=0 external_recorders=0 external_creates=0 external_connects=0
   local external_network_creates=0 external_network_inspects=0 external_audit_copies=0 external_pinned=0
-  local run_check_pinned=0 run_pinned holdout_replays=0
+  local run_check_pinned=0 run_pinned holdout_replays=0 pinned_step pinned_rerecord=0 pinned_baseline=0 pinned_build=0
   while IFS= read -r -d '' record; do
     case $record in
       workflow)
@@ -1687,7 +2346,7 @@ validate_workflow() {
         esac
         if [[ $oidc == 1 ]]; then
           case "$file:$name" in
-            .github/workflows/p0-run.yml:start|.github/workflows/p0-run.yml:collect|            .github/workflows/p0-auth-check.yml:auth-check|.github/workflows/p0-recover.yml:recover|            "$external_workflow":external|"$external_workflow":record|            .github/workflows/p0-run.yml:gate|.github/workflows/p0-run.yml:record|            .github/workflows/p0-check-only.yml:gate|.github/workflows/p0-check-only.yml:record|            "$reflect_workflow":gate|"$reflect_workflow":record|            poc/caller/factory-p0.yml:run|poc/caller/factory-p0.yml:reflect|            poc/caller/factory-p0-check.yml:check|poc/caller/factory-p0-auth.yml:auth|            poc/caller/factory-p0-recover.yml:recover|"$external_caller":external|"$reconcile_workflow":reconcile|"$reconcile_caller":reconcile|"$holdout_workflow":measure|"$holdout_caller":holdout) ;;
+            .github/workflows/p0-run.yml:start|.github/workflows/p0-run.yml:collect|            .github/workflows/p0-auth-check.yml:auth-check|.github/workflows/p0-recover.yml:recover|            "$external_workflow":external|"$external_workflow":record|            .github/workflows/p0-run.yml:gate|.github/workflows/p0-run.yml:record|            .github/workflows/p0-check-only.yml:gate|.github/workflows/p0-check-only.yml:record|            "$reflect_workflow":gate|"$reflect_workflow":record|            poc/caller/factory-p0.yml:run|poc/caller/factory-p0.yml:reflect|            poc/caller/factory-p0-check.yml:check|poc/caller/factory-p0-auth.yml:auth|            poc/caller/factory-p0-recover.yml:recover|"$external_caller":external|"$reconcile_workflow":reconcile|"$reconcile_caller":reconcile|"$holdout_workflow":measure|"$holdout_caller":holdout|"$rerecord_caller":rerecord|"$rerecord_workflow":training|"$rerecord_workflow":holdout) ;;
             *) fail "remove id-token: write from job $name" ;;
           esac
         fi
@@ -1696,9 +2355,9 @@ validate_workflow() {
             [[ $oidc_contents_read == 1 ]] || fail "set permissions for job $name to id-token: write and contents: read only" ;;
           "$reflect_workflow":reflect)
             [[ $contents_write_only == 1 ]] || fail "set permissions for job $name to contents: write only" ;;
-          poc/caller/factory-p0.yml:reflect|"$holdout_workflow":land|"$holdout_caller":holdout) ;;
+          poc/caller/factory-p0.yml:reflect|"$holdout_workflow":land|"$holdout_caller":holdout|"$rerecord_caller":rerecord|"$rerecord_workflow":land) ;;
           *)
-            [[ $contents_write == 0 ]] || fail "grant contents: write only to reflect, holdout landing, and their callers" ;;
+            [[ $contents_write == 0 ]] || fail "grant contents: write only to reflect, holdout and re-recording landing, and their callers" ;;
         esac
         step_number=0
         checked_ref=0
@@ -1719,6 +2378,8 @@ validate_workflow() {
           if [[ $file:$name == "$reconcile_caller":reconcile && $uses == toshi0607/agent-factory/.github/workflows/p0-reconcile.yml@FACTORY_SHA ]]; then
             :
           elif [[ $file:$name == "$holdout_caller":holdout && $uses == toshi0607/agent-factory/.github/workflows/p0-holdout.yml@FACTORY_SHA ]]; then
+            :
+          elif [[ $file:$name == "$rerecord_caller":rerecord && $uses == toshi0607/agent-factory/.github/workflows/p0-rerecord.yml@FACTORY_SHA ]]; then
             :
           elif [[ $file != poc/caller/* || ! $uses =~ ^toshi0607/agent-factory/\.github/workflows/p0-(run|auth-check|check-only|recover|reflect|external)\.yml@FACTORY_SHA$ ]]; then
             fail "pin the reusable workflow for job $name to a full commit SHA"
@@ -1787,7 +2448,8 @@ validate_workflow() {
           fi
         fi
         if [[ ( $oidc == 1 || $issues_only == 1 ) && $uses == actions/checkout@* && $factory != 1 ]]; then
-          if [[ $file:$name != "$reconcile_workflow":reconcile || $repository != 0 ]]; then
+          if [[ ( $file:$name != "$reconcile_workflow":reconcile && $file:$name != "$rerecord_workflow":training ) ||
+                $repository != 0 ]]; then
             fail "only check out toshi0607/agent-factory in privileged job $name"
           fi
         fi
@@ -1835,6 +2497,42 @@ validate_workflow() {
           validate_external_audit "$script"
           if [[ $name == external ]]; then
             validate_external_staging "$step_name" "$script"
+          fi
+        fi
+        pinned_step=
+        if [[ ( $file == "$holdout_workflow" || $file == "$rerecord_workflow" ) && $name == build ]]; then
+          case "$step_name" in
+            'Populate the product module cache') pinned_step=$baseline_product_cache ;;
+            'Populate the factory module cache') pinned_step=$baseline_factory_cache ;;
+            'Build the product emulator') pinned_step=$baseline_build_product ;;
+            'Build the factory tools') pinned_step=$baseline_build_factory ;;
+          esac
+          if [[ -n $pinned_step ]]; then
+            [[ ${script%$'\n'} == "${pinned_step%$'\n'}" ]] ||
+              fail "use the pinned run text for the step '$step_name' in job $name"
+            ((++pinned_build))
+            pinned_step=
+          fi
+        fi
+        case "$file:$name:$step_name" in
+          "$rerecord_workflow":training:'Fetch the training passes') pinned_step=$rerecord_fetch_training_step ;;
+          "$rerecord_workflow":training:'Compare the training passes') pinned_step=$rerecord_compare_training_step ;;
+          "$rerecord_workflow":holdout:'Prepare the holdout baseline') pinned_step=$rerecord_prepare_holdout_step ;;
+          "$rerecord_workflow":holdout:'Remove private holdout files') pinned_step=$rerecord_cleanup_holdout_step ;;
+          "$rerecord_workflow":tickets:'Pull the check image') pinned_step=$rerecord_pull_image_step ;;
+          "$rerecord_workflow":tickets:'Replay training and regenerate tickets') pinned_step=$rerecord_regenerate_tickets_step ;;
+          "$rerecord_workflow":land:'Write and validate the re-recording metric') pinned_step=$rerecord_write_metric_step ;;
+          "$rerecord_workflow":land:'Commit the re-recorded baseline') pinned_step=$rerecord_commit_baseline_step ;;
+          "$rerecord_workflow":land:'Push the re-recording commit') pinned_step=$rerecord_push_baseline_step ;;
+          "$holdout_workflow":build:'Resolve baseline date') pinned_step=$holdout_baseline ;;
+        esac
+        if [[ -n $pinned_step ]]; then
+          [[ ${script%$'\n'} == "${pinned_step%$'\n'}" ]] ||
+            fail "use the pinned run text for the step '$step_name' in job $name"
+          if [[ $file == "$rerecord_workflow" ]]; then
+            ((++pinned_rerecord))
+          else
+            ((++pinned_baseline))
           fi
         fi
         if [[ $file:$name == "$holdout_workflow":measure && $step_name == 'Replay the holdout baseline' ]]; then
@@ -1888,6 +2586,13 @@ validate_workflow() {
   fi
   if [[ $file == "$holdout_workflow" ]]; then
     [[ $holdout_replays == 1 ]] || fail 'define the pinned holdout replay step once in measure'
+    [[ $pinned_baseline == 1 ]] || fail 'define the pinned baseline resolution step once in build'
+  fi
+  if [[ $file == "$rerecord_workflow" ]]; then
+    [[ $pinned_rerecord == 9 ]] || fail 'define each pinned re-recording run step once'
+  fi
+  if [[ $file == "$holdout_workflow" || $file == "$rerecord_workflow" ]]; then
+    [[ $pinned_build == 4 ]] || fail 'define each pinned baseline build step once'
   fi
   if [[ $file == "$verify_lockfile" ]]; then
     [[ $verify_job == 1 ]] || fail 'define exactly one job'

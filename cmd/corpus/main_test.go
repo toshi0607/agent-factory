@@ -101,9 +101,12 @@ cleanup: []
 
 func putRecording(t *testing.T, dir, name string, pass int, hash string, steps ...recording.Step) {
 	t.Helper()
+	if len(hash) == 1 {
+		hash = strings.Repeat(hash, 64)
+	}
 	var buf bytes.Buffer
 	w, err := recording.NewWriter(&buf, recording.Header{
-		Scenario: name, ScenarioSHA256: strings.Repeat(hash, 64), Pass: pass,
+		Scenario: name, ScenarioSHA256: hash, Pass: pass,
 		RecordedAt: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC), Modules: map[string]string{},
 	})
 	if err != nil {

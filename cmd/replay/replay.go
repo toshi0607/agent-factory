@@ -95,7 +95,18 @@ func replay(ctx context.Context, opts options, start emulatorStarter) trainingMe
 	if report.Steps != 0 {
 		report.MatchRate = float64(report.MatchingSteps) / float64(report.Steps)
 	}
-	if issues != nil {
+	if opts.regenerate {
+		if len(report.ToolErrors) == 0 {
+			opened, closed, err := issues.Regenerate(opts.issues)
+			if err != nil {
+				report.ToolErrors = append(report.ToolErrors, err.Error())
+			}
+			report.regeneration = ticketRegeneration{
+				Steps: report.Steps, MatchingSteps: report.MatchingSteps, PendingSteps: report.PendingSteps,
+				TicketsOpen: issues.Count(), Opened: opened, Closed: closed,
+			}
+		}
+	} else if issues != nil {
 		metrics, errs := issues.Write(opts.issues)
 		if opts.stepsOut == "" {
 			metrics.Opened = nil

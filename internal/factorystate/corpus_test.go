@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -225,10 +226,10 @@ func TestPublishRecordingsCreatesManifestLast(t *testing.T) {
 					Report       json.RawMessage `json:"report"`
 				}
 				hash := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
-				auditObject := corpusObject{prefix + GatewayAuditObject, fmt.Sprintf("%x", sha256.Sum256([]byte(auditBody)))}
+				auditObject := corpusObject{prefix + GatewayAuditObject, fmt.Sprintf("%x", sha256.Sum256([]byte(auditBody))), new(int64(len(auditBody)))}
 				if err := json.Unmarshal(manifest.data, &result); err != nil || string(result.Report) != report ||
-					!slices.Equal(result.Objects, []corpusObject{{prefix + first, hash}, {prefix + second, hash}}) ||
-					result.GatewayAudit != auditObject || string(g.objects[auditObject.Name].data) != auditBody ||
+					!reflect.DeepEqual(result.Objects, []corpusObject{{prefix + first, hash, new(int64(len(body)))}, {prefix + second, hash, new(int64(len(body)))}}) ||
+					!reflect.DeepEqual(result.GatewayAudit, auditObject) || string(g.objects[auditObject.Name].data) != auditBody ||
 					!slices.Equal(creates, []string{prefix + first, prefix + second, auditObject.Name, manifestName}) {
 					t.Fatalf("manifest = %+v, err %v, order %v", result, err, creates)
 				}

@@ -43,10 +43,15 @@ func Close(issuesDir string, keys []string) (moved []string, err error) {
 		wanted[key] = true
 	}
 	files = slices.DeleteFunc(files, func(file openTicket) bool { return !wanted[file.key] })
+	return closeFiles(issuesDir, files)
+}
+
+func closeFiles(issuesDir string, files []openTicket) (moved []string, err error) {
 	if len(files) == 0 {
 		return nil, nil
 	}
 
+	open := filepath.Join(issuesDir, "open")
 	closed := filepath.Join(issuesDir, "closed")
 	if info, err := os.Lstat(closed); err == nil {
 		if !info.IsDir() {

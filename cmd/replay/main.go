@@ -20,6 +20,7 @@ import (
 type options struct {
 	scenarios, recordings, policy, emulator, mode, issues, corpusCommit, out, stepsOut, socketDir string
 	emulatorArgs                                                                                  []string
+	regenerate                                                                                    bool
 }
 
 type summary struct {
@@ -42,6 +43,16 @@ type trainingMetrics struct {
 	Tickets      ticket.Metrics        `json:"tickets"`
 	ToolErrors   []string              `json:"tool_errors"`
 	stepResults  []stepResult
+	regeneration ticketRegeneration
+}
+
+type ticketRegeneration struct {
+	Steps         int `json:"steps"`
+	MatchingSteps int `json:"matching_steps"`
+	PendingSteps  int `json:"pending_steps"`
+	TicketsOpen   int `json:"tickets_open"`
+	Opened        int `json:"opened"`
+	Closed        int `json:"closed"`
 }
 
 type stepResult struct {
@@ -83,6 +94,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, st
 	})
 	flags.StringVar(&opts.mode, "mode", "", "training or holdout")
 	flags.StringVar(&opts.issues, "issues", "", "training issue directory")
+	flags.BoolVar(&opts.regenerate, "regenerate-tickets", false, "replace the training open ticket set with current replay keys")
 	flags.StringVar(&opts.corpusCommit, "corpus-commit", "unknown", "corpus commit SHA")
 	flags.StringVar(&opts.out, "out", "", "metrics JSON file")
 	flags.StringVar(&opts.stepsOut, "steps-out", "", "training step results JSON file")
@@ -100,8 +112,8 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, st
 	})
 	if parseErr != nil || flags.NArg() != 0 || opts.scenarios == "" || opts.recordings == "" ||
 		opts.policy == "" || opts.emulator == "" || (opts.mode != "training" && opts.mode != "holdout") ||
-		invalidFlag {
-		fmt.Fprintln(stderr, "usage: replay -scenarios <dir> -recordings <dir> -policy <file> -emulator <binary> -mode training|holdout [-emulator-arg <arg>]... [-issues <dir>] [-corpus-commit <sha>] [-out <metrics.json>] [-steps-out <steps.json>] [-emulator-socket-dir <dir>]")
+		(opts.regenerate && (opts.mode != "training" || opts.issues == "")) || invalidFlag {
+		fmt.Fprintln(stderr, "usage: replay -scenarios <dir> -recordings <dir> -policy <file> -emulator <binary> -mode training|holdout [-emulator-arg <arg>]... [-issues <dir>] [-regenerate-tickets] [-corpus-commit <sha>] [-out <metrics.json>] [-steps-out <steps.json>] [-emulator-socket-dir <dir>]")
 		return 1
 	}
 
@@ -112,6 +124,15 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, st
 	var output any = report
 	if opts.mode == "holdout" {
 		output = report.summary
+	} else if opts.regenerate {
+		if len(report.ToolErrors) != 0 {
+			fmt.Fprintln(stderr, "replay: ticket regeneration failed")
+			for _, detail := range report.ToolErrors {
+				fmt.Fprintln(stderr, detail)
+			}
+			return 2
+		}
+		output = report.regeneration
 	}
 	data, err := json.Marshal(output)
 	if err == nil {

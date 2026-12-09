@@ -133,49 +133,70 @@ placeholder.
      gs://<bucket>/corpus/<corpus_name>/holdout/scenarios/
    ```
 
-4. After both record passes, read each run's manifest. Its `report` shows
-   whether the run was incomplete.
+## Re-recording
 
-   ```sh
-   gcloud storage cat \
-     gs://<bucket>/corpus/<corpus_name>/<scenario_set>/recordings/pass-<pass>/<run_id>-<run_attempt>/MANIFEST.json
-   ```
+Install `poc/caller/factory-rerecord.yml` in the product repository and
+replace both `FACTORY_SHA` placeholders with the same factory commit.
+Configure `FACTORY_GCP_WIF_PROVIDER`, `FACTORY_GCP_RERECORD_SERVICE_ACCOUNT`,
+and `FACTORY_STATE_BUCKET`. Bind the service account to the reusable
+workflow `.github/workflows/p0-rerecord.yml`. Under the corpus prefix, grant
+it object get on `training/recordings/`, `holdout/recordings/`,
+`holdout/scenarios/`, and `holdout/baseline/`, and object create on
+`holdout/baseline/`.
 
-5. Download only the service directories of each pass. `double` and
-   `replay` read every `.jsonl` file under their directories, so leave
-   `gateway-audit.jsonl` and `MANIFEST.json` out.
+1. Dispatch `factory-p0-external` in `record` mode four times, for training
+   pass 1, training pass 2, holdout pass 1, and holdout pass 2. Wait for each
+   run to publish its `MANIFEST.json`. Note each run's `<run_id>-<run_attempt>`.
+2. With no fixer run in flight, dispatch the installed re-recording workflow
+   on the product default branch. Supply the four run references, the new
+   unused baseline date, and the previous holdout baseline date. Keep fixer
+   runs stopped until re-recording finishes.
 
-   ```sh
-   mkdir -p <recordings>/pass-<pass>
-   gcloud storage cp --recursive \
-     gs://<bucket>/corpus/<corpus_name>/<scenario_set>/recordings/pass-<pass>/<run_id>-<run_attempt>/secretmanager \
-     <recordings>/pass-<pass>/
-   ```
+The workflow reads only recordings listed in the four manifests. It verifies
+each SHA-256 and checks the byte count when the manifest includes one.
+Each scenario must have a recording from both passes. The workflow
+excludes scenarios whose passes differ under the `corpus double`
+comparison rules and fails if either set has no retained scenarios. For
+the retained scenarios it compares pass 1 against the old recordings,
+using step IDs and a fresh comparison session for each scenario. Steps in
+a scenario with no old recording count as new. The counts cover all
+scenarios considered and all steps, including cleanup, of the retained
+recordings. The training report also lists excluded scenario names and
+changed step IDs and RPCs. The holdout report contains only the mode and
+counts.
 
-   Each file must end up at `<recordings>/pass-<pass>/secretmanager/<slug>.jsonl`.
-   `double` and `replay` reject files at any other depth.
+The workflow publishes the entire retained holdout pass 1 under
+`corpus/<corpus_name>/holdout/baseline/<date>/`, with `INDEX.json` written
+last. `corpus publish-baseline` rejects directories with zero recordings.
+The workflow replays both the old and new training recordings against the
+product emulator and regenerates open `recording-diff` tickets from the
+new replay. The old replay can report tool errors, provided it writes
+a valid summary with integer step counts. A single product commit replaces
+the training recordings with the retained
+pass 1, updates the tickets, appends `metrics/rerecord.jsonl`, sets
+`corpus/HOLDOUT_BASELINE` to the new date, and saves the training report in
+`metrics/rerecord/<YYYY-MM-DD>.json`. The report must be a regular JSON file
+of at most 1 MiB with `mode` set to `training`.
 
-6. Compare the passes, then replay. Run holdout replay only where the
-   requirements in [Replay](replay.md#holdout-isolation) hold.
-
-   ```sh
-   corpus double -a <recordings>/pass-1 -b <recordings>/pass-2 -policy policy/google-cloud-emulator.yaml
-   replay -scenarios <holdout-dir> -recordings <recordings>/pass-2 \
-     -policy policy/google-cloud-emulator.yaml -emulator <binary> -mode holdout
-   ```
+Keep the installed re-recording workflow out of `reconcile.workflows`.
+Landing requires the default branch to remain at the dispatch commit.
+If landing fails after publication, the new bucket prefix can exist while
+the product still points to the previous baseline. Baseline objects are
+create-only. Use an unused date if starting the workflow again.
 
 ## Weekly holdout measurement
 
 Install `poc/caller/factory-holdout.yml` in the product repository and
 replace both `FACTORY_SHA` placeholders with the same factory commit.
-Set `FACTORY_HOLDOUT_BASELINE` to the recording baseline date in
-`YYYY-MM-DD` format. Configure `FACTORY_GCP_WIF_PROVIDER`,
+The workflow reads the date from `corpus/HOLDOUT_BASELINE` at the product
+commit. For initial setup without that file, set `FACTORY_HOLDOUT_BASELINE`
+to the baseline date in `YYYY-MM-DD` format. Configure `FACTORY_GCP_WIF_PROVIDER`,
 `FACTORY_GCP_HOLDOUT_SERVICE_ACCOUNT`, and `FACTORY_STATE_BUCKET` in the
 product repository. The caller runs Mondays at 03:17 UTC. A manual run
 can set `land` to false to keep the metric out of the product branch.
 
-The operator runs `corpus index -dir <baseline-recordings-dir>` and uploads
-`INDEX.json` and the indexed files under
+To seed the first holdout baseline, run `corpus index -dir <baseline-recordings-dir>`
+and upload `INDEX.json` and the indexed files under
 `corpus/<corpus_name>/holdout/baseline/<id>/`, where `<id>` is the configured
 baseline date. Keep the recordings at `<service>/<slug>.jsonl`. The job
 also needs `corpus/<corpus_name>/holdout/scenarios/INDEX.json` and the
@@ -185,7 +206,8 @@ workflow `.github/workflows/p0-holdout.yml`. Its service account needs object
 get on `holdout/scenarios/` and `holdout/baseline/` and object create on
 `holdout/metrics/` under the corpus prefix.
 
-The build job prepares the emulator and factory tools. The measurement job
+The build job downloads Go modules before building the emulator and factory
+tools in containers with networking disabled. The measurement job
 runs the emulator in `emubox` with networking and container logging disabled.
 It publishes one JSON line with `time`, `product_commit`, `baseline`,
 `scenarios`, `steps`, `matching_steps`, and `match_rate` to the step summary,

@@ -1,0 +1,51 @@
+name: Re-record Agent Factory baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      training_pass1:
+        description: Training pass 1 run ID and attempt
+        type: string
+        required: true
+      training_pass2:
+        description: Training pass 2 run ID and attempt
+        type: string
+        required: true
+      holdout_pass1:
+        description: Holdout pass 1 run ID and attempt
+        type: string
+        required: true
+      holdout_pass2:
+        description: Holdout pass 2 run ID and attempt
+        type: string
+        required: true
+      baseline:
+        description: New baseline date (YYYY-MM-DD)
+        type: string
+        required: true
+      previous_baseline:
+        description: Previous holdout baseline date (YYYY-MM-DD)
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  rerecord:
+    permissions:
+      id-token: write
+      contents: write
+    # Replace both FACTORY_SHA placeholders with the same factory commit SHA.
+    uses: toshi0607/agent-factory/.github/workflows/p0-rerecord.yml@FACTORY_SHA
+    with:
+      factory_ref: FACTORY_SHA
+      gcp_wif_provider: ${{ vars.FACTORY_GCP_WIF_PROVIDER }}
+      gcp_rerecord_service_account: ${{ vars.FACTORY_GCP_RERECORD_SERVICE_ACCOUNT }}
+      state_bucket: ${{ vars.FACTORY_STATE_BUCKET }}
+      corpus_name: google-cloud-emulator
+      training_pass1: ${{ inputs.training_pass1 }}
+      training_pass2: ${{ inputs.training_pass2 }}
+      holdout_pass1: ${{ inputs.holdout_pass1 }}
+      holdout_pass2: ${{ inputs.holdout_pass2 }}
+      baseline: ${{ inputs.baseline }}
+      previous_baseline: ${{ inputs.previous_baseline }}

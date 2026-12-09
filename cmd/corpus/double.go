@@ -89,18 +89,12 @@ func compareScenario(a, b recordingFile, rules *policy.Compare) (int, *instabili
 	for i := range min(len(a.steps), len(b.steps)) {
 		x, y := a.steps[i], b.steps[i]
 		difference.Step = x.ID
-		switch {
-		case x.ID != y.ID:
-			difference.Reason = fmt.Sprintf("step id mismatch: %q and %q", x.ID, y.ID)
-		case x.RPC != y.RPC:
-			difference.Reason = fmt.Sprintf("step RPC mismatch: %q and %q", x.RPC, y.RPC)
-		case x.Cleanup != y.Cleanup:
-			difference.Reason = "step cleanup flag mismatch"
-		default:
-			diffs := session.Step(x, y)
-			if len(diffs) == 0 {
-				continue
-			}
+		reason, diffs := compareRecordedStep(session, x, y)
+		if reason == "" && len(diffs) == 0 {
+			continue
+		}
+		difference.Reason = reason
+		if len(diffs) != 0 {
 			difference.Diffs = diffs[:min(5, len(diffs))]
 		}
 		return i, &difference
@@ -115,6 +109,19 @@ func compareScenario(a, b recordingFile, rules *policy.Compare) (int, *instabili
 		return i, &difference
 	}
 	return len(a.steps), nil
+}
+
+func compareRecordedStep(session *compare.Session, a, b recording.Step) (string, []compare.Diff) {
+	switch {
+	case a.ID != b.ID:
+		return fmt.Sprintf("step id mismatch: %q and %q", a.ID, b.ID), nil
+	case a.RPC != b.RPC:
+		return fmt.Sprintf("step RPC mismatch: %q and %q", a.RPC, b.RPC), nil
+	case a.Cleanup != b.Cleanup:
+		return "step cleanup flag mismatch", nil
+	default:
+		return "", session.Step(a, b)
+	}
 }
 
 func readPass(dir string, pass int) (map[string]recordingFile, error) {
@@ -138,7 +145,7 @@ func readPass(dir string, pass int) (map[string]recordingFile, error) {
 		if record.header.Scenario != expected || strings.Count(expected, "/") != 1 {
 			return fmt.Errorf("%s: scenario must match <service>/<slug>.jsonl", name)
 		}
-		if record.header.Pass != pass {
+		if pass != 0 && record.header.Pass != pass {
 			return fmt.Errorf("%s: expected pass %d, got %d", name, pass, record.header.Pass)
 		}
 		recordings[expected] = record

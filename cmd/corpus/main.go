@@ -24,7 +24,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: corpus <check|split|index|double|fetch-holdout|fetch-holdout-baseline|holdout-metric|check-holdout-metric|publish-holdout-metric|publish-recordings|publish-evidence> [flags]")
+		fmt.Fprintln(stderr, "usage: corpus <check|split|index|double|fetch-holdout|fetch-holdout-baseline|holdout-metric|check-holdout-metric|publish-holdout-metric|publish-recordings|publish-evidence|fetch-recordings|publish-baseline|rerecord|rerecord-metric|check-rerecord-metric|pack-rerecord|apply-rerecord> [flags]")
 		return 1
 	}
 	flags := flag.NewFlagSet("corpus "+args[0], flag.ContinueOnError)
@@ -77,13 +77,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		result, err = double(*a, *b, *file)
+	case "rerecord":
+		if err := rerecordCommand(flags, args[1:]); err != nil {
+			fmt.Fprintf(stderr, "corpus rerecord: %v\n", err)
+			return 2
+		}
+		return 0
+	case "rerecord-metric", "check-rerecord-metric", "pack-rerecord", "apply-rerecord":
+		if err := rerecordArtifactCommand(args[0], flags, args[1:]); err != nil {
+			fmt.Fprintf(stderr, "corpus %s: %v\n", args[0], err)
+			return 1
+		}
+		return 0
 	case "holdout-metric", "check-holdout-metric":
 		if err := metricCommand(args[0], flags, args[1:]); err != nil {
 			fmt.Fprintf(stderr, "corpus %s: %v\n", args[0], err)
 			return 1
 		}
 		return 0
-	case "fetch-holdout", "fetch-holdout-baseline", "publish-holdout-metric", "publish-recordings", "publish-evidence":
+	case "fetch-holdout", "fetch-holdout-baseline", "publish-holdout-metric", "publish-recordings", "publish-evidence", "fetch-recordings", "publish-baseline":
 		if err := stateCommand(args[0], flags, args[1:], stdout); err != nil {
 			fmt.Fprintf(stderr, "corpus %s: %v\n", args[0], err)
 			return 1

@@ -84,9 +84,19 @@ func WriteHoldoutIndex(dir string) (int, error) {
 		return 0, err
 	}
 	defer root.Close()
+	index, data, err := buildHoldoutIndex(root, ".yaml")
+	if err != nil {
+		return 0, err
+	}
+	if err := root.WriteFile("INDEX.json", data, 0o644); err != nil {
+		return 0, err
+	}
+	return len(index.Files), nil
+}
+
+func buildHoldoutIndex(root *os.Root, extension string) (HoldoutIndex, []byte, error) {
 	index := HoldoutIndex{Files: []HoldoutFile{}}
-	extension := ".yaml"
-	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+	err := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() || name == "INDEX.json" {
 			return err
 		}
@@ -129,22 +139,19 @@ func WriteHoldoutIndex(dir string) (int, error) {
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return HoldoutIndex{}, nil, err
 	}
 	if err := index.validate(extension); err != nil {
-		return 0, fmt.Errorf("holdout files must be <service>/<slug>%s", extension)
+		return HoldoutIndex{}, nil, fmt.Errorf("holdout files must be <service>/<slug>%s", extension)
 	}
 	data, err := json.Marshal(index)
 	if err != nil {
-		return 0, err
+		return HoldoutIndex{}, nil, err
 	}
-	if len(data) > maxIndexSize {
-		return 0, fmt.Errorf("index is larger than %d bytes", maxIndexSize)
+	if len(data)+1 > maxIndexSize {
+		return HoldoutIndex{}, nil, fmt.Errorf("index is larger than %d bytes", maxIndexSize)
 	}
-	if err := root.WriteFile("INDEX.json", append(data, '\n'), 0o644); err != nil {
-		return 0, err
-	}
-	return len(index.Files), nil
+	return index, append(data, '\n'), nil
 }
 
 // DownloadHoldout reads exactly the objects authorized by the holdout index and
@@ -190,7 +197,7 @@ func (s *Store) downloadHoldout(ctx context.Context, prefix, dir, extension stri
 	defer root.Close()
 	for _, file := range index.Files {
 		data, _, found, err := s.objects.getLimited(ctx, prefix+file.Path, readAttempts, maxFileSize, "read holdout file")
-		if err != nil || !found || !strings.EqualFold(fmt.Sprintf("%x", sha256.Sum256(data)), file.SHA256) {
+		if err != nil || !found || !matchesSHA256(data, file.SHA256) {
 			return readErr
 		}
 		if err := root.MkdirAll(path.Dir(file.Path), 0o755); err != nil {
@@ -206,6 +213,13 @@ func (s *Store) downloadHoldout(ctx context.Context, prefix, dir, extension stri
 type corpusObject struct {
 	Name   string `json:"name"`
 	SHA256 string `json:"sha256"`
+	Size   *int64 `json:"size,omitempty"` // legacy manifests omit the size
+}
+
+type recordingManifest struct {
+	Objects      []corpusObject  `json:"objects"`
+	GatewayAudit corpusObject    `json:"gateway_audit"`
+	Report       json.RawMessage `json:"report"`
 }
 
 // PublishRecordings creates the recordings, the original gateway audit, and
@@ -259,11 +273,11 @@ func (s *Store) PublishRecordings(ctx context.Context, name, set, pass, dir, gat
 	objects := make([]corpusObject, 0, len(files))
 	for _, file := range files {
 		object := prefix + file
-		sum, err := s.publishRecording(ctx, root, file, object)
+		entry, err := s.publishRecording(ctx, root, file, object)
 		if err != nil {
 			return len(objects), err
 		}
-		objects = append(objects, corpusObject{Name: object, SHA256: sum})
+		objects = append(objects, entry)
 	}
 	audit := corpusObject{Name: prefix + GatewayAuditObject}
 	auditFile, err := os.Open(gatewayAudit)
@@ -271,14 +285,10 @@ func (s *Store) PublishRecordings(ctx context.Context, name, set, pass, dir, gat
 		return len(objects), errGatewayAudit
 	}
 	defer auditFile.Close()
-	if audit.SHA256, err = s.publishFile(ctx, auditFile, audit.Name, "application/x-ndjson"); err != nil {
+	if audit, err = s.publishFile(ctx, auditFile, audit.Name, "application/x-ndjson"); err != nil {
 		return len(objects), err
 	}
-	manifest, err := json.Marshal(struct {
-		Objects      []corpusObject  `json:"objects"`
-		GatewayAudit corpusObject    `json:"gateway_audit"`
-		Report       json.RawMessage `json:"report"`
-	}{objects, audit, report})
+	manifest, err := json.Marshal(recordingManifest{objects, audit, report})
 	if err != nil {
 		return len(objects), errors.New("could not encode recording manifest")
 	}
@@ -294,7 +304,7 @@ func (s *Store) recordingPrefix(name, set, pass string) (string, error) {
 		!corpusRunNumber.MatchString(s.runID) || !corpusRunNumber.MatchString(s.runAttempt) {
 		return "", errors.New("invalid corpus recording destination")
 	}
-	return "corpus/" + name + "/" + set + "/recordings/pass-" + pass + "/" + s.runID + "-" + s.runAttempt + "/", nil
+	return recordingRunPrefix(name, set, pass, s.runID+"-"+s.runAttempt), nil
 }
 
 // PublishEvidence creates the original gateway audit and the full reconcile
@@ -336,24 +346,24 @@ func (s *Store) publishEvidence(ctx context.Context, path, object, contentType s
 	return err
 }
 
-func (s *Store) publishRecording(ctx context.Context, root *os.Root, file, object string) (string, error) {
+func (s *Store) publishRecording(ctx context.Context, root *os.Root, file, object string) (corpusObject, error) {
 	f, err := root.Open(file)
 	if err != nil {
-		return "", errRecordingFiles
+		return corpusObject{}, errRecordingFiles
 	}
 	defer f.Close()
 	return s.publishFile(ctx, f, object, "application/x-ndjson")
 }
 
-func (s *Store) publishFile(ctx context.Context, f *os.File, object, contentType string) (string, error) {
+func (s *Store) publishFile(ctx context.Context, f *os.File, object, contentType string) (corpusObject, error) {
 	sum, size, err := delivery.Digest(f)
 	if err != nil {
-		return "", errRecordingFiles
+		return corpusObject{}, errRecordingFiles
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return "", errRecordingFiles
+		return corpusObject{}, errRecordingFiles
 	}
-	return sum, s.createCorpusObject(ctx, object, f, size, contentType)
+	return corpusObject{Name: object, SHA256: sum, Size: &size}, s.createCorpusObject(ctx, object, f, size, contentType)
 }
 
 // An upload failure can leave an object behind. With create-only access the
