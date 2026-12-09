@@ -325,3 +325,12 @@ func TestSocketDirectoryRestriction(t *testing.T) {
 		t.Errorf("socket inside the directory rejected: %v", err)
 	}
 }
+
+func TestStartupLimitFor(t *testing.T) {
+	if got := startupLimitFor(""); got != 5*time.Second {
+		t.Errorf("direct start limit = %v, want 5s", got)
+	}
+	if got := startupLimitFor("/sockets"); got != 30*time.Second {
+		t.Errorf("emubox start limit = %v, want 30s", got)
+	}
+}

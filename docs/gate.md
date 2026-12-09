@@ -82,8 +82,11 @@ replay as `-emulator-socket-dir`, so replay dials no other path. On
 termination the wrapper forwards SIGTERM with `docker stop --time 1`, then
 removes the container and socket directory. Stop and removal share a 4-second
 budget, which stays below replay's 5-second SIGTERM-to-SIGKILL window for the
-wrapper's process group. Create and inspect calls have a 10-second limit and
-end early on termination. The P0 internal bridge uses an isolated gateway, which
+wrapper's process group. Create and inspect calls each have a 10-second limit
+and end early on termination. Because checkpatch passes
+`-emulator-socket-dir`, replay waits up to 30 seconds for the wrapper's
+readiness line, so create, inspect, start, and the emulator's boot share 30
+seconds and the two control calls leave at least 10 of them. The P0 internal bridge uses an isolated gateway, which
 prevents the host from connecting to it.
 
 The emulator container has no mounts for the corpus, step reports, issue

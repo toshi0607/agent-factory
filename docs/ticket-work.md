@@ -23,7 +23,11 @@ policy as the comparison policy, and the `work_id` from the collected
 record. The `p0-check` artifact gains `gate-patch.diff` and
 `gate-verdict.json` when checkpatch writes them; nothing else from the
 judge's work directory is uploaded. `p0-reflect.yml` passes the gate patch
-to `reflect verify` and `reflect commit` for ticket tasks only.
+to `reflect verify` and `reflect commit` for ticket tasks only. It requires
+`gate-patch.diff` only when the judge result reports `check_passed: true`.
+A rejected ticket result runs `reflect verify` without it, which records the
+rejection in `decision.json`, and nothing is committed, as for a rejected P0
+task.
 
 ## Agent delivery
 
@@ -73,6 +77,13 @@ to seconds.
 | 0 | Regression and gate passed, and generation left the tree unchanged after applying the gate delta. |
 | 1 | Candidate patch or generation rejected, regression failed, the patched emulator failed to build, its replay failed or timed out (`after-replay-failed`), or gate rejected the change. |
 | 2 | Infrastructure error, including a base build failure, a base replay failure or timeout, a base replay that does not reproduce the committed tickets, a gate tool failure, or generation changing files after applying the gate delta. |
+
+When gate exits 1 or 2, checkpatch keeps at most 4 KiB of gate's stderr. If
+that output is exactly one of gate's fixed messages, such as `gate: base
+emulator does not reproduce the ticket`, `gate: base replay disagrees with
+committed tickets`, the usage line, or `gate: tool error`, the result's
+`error` is `ticket gate failed: ` followed by that message. Any other output
+is discarded and the error is `ticket gate failed to run`.
 
 When gate returns a verdict, the result JSON includes that verdict and the
 before and after matching step counts. On pass, `gate-patch.diff` contains

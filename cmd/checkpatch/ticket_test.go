@@ -17,8 +17,10 @@ import (
 	"time"
 
 	"github.com/toshi0607/agent-factory/internal/delivery"
+	"github.com/toshi0607/agent-factory/internal/gatemsg"
 	"github.com/toshi0607/agent-factory/internal/patchcheck"
 	"github.com/toshi0607/agent-factory/internal/recording"
+	"github.com/toshi0607/agent-factory/poc/record"
 )
 
 func TestTicketPatchProtectedPaths(t *testing.T) {
@@ -313,6 +315,38 @@ func TestRunTicketReplayOutcome(t *testing.T) {
 			failed, err := runTicketReplay(t.Context(), opt, input, filepath.Join(work, "after"))
 			if failed != tc.failed || (err != nil) != tc.err || time.Since(start) > 10*time.Second {
 				t.Fatalf("failed %t, error %v after %v", failed, err, time.Since(start))
+			}
+		})
+	}
+}
+
+func TestRunTicketGateDiagnostics(t *testing.T) {
+	const generic = "ticket gate failed to run"
+	for _, tc := range []struct {
+		name, script, want string
+	}{
+		{"not reproduced", "echo '" + gatemsg.NotReproduced + "' >&2\nexit 2", "ticket gate failed: " + gatemsg.NotReproduced},
+		{"base disagrees", "echo '" + gatemsg.BaseDisagrees + "' >&2\nexit 2", "ticket gate failed: " + gatemsg.BaseDisagrees},
+		{"tool error", "echo '" + gatemsg.ToolError + "' >&2\nexit 2", "ticket gate failed: " + gatemsg.ToolError},
+		{"usage", "echo '" + gatemsg.Usage + "' >&2\nexit 1", "ticket gate failed: " + gatemsg.Usage},
+		{"not open", "echo '" + gatemsg.NotOpen + "' >&2\nexit 1", "ticket gate failed: " + gatemsg.NotOpen},
+		{"unknown line", "echo 'private fixture text' >&2\nexit 2", generic},
+		{"known line with suffix", "echo '" + gatemsg.ToolError + ": private fixture text' >&2\nexit 2", generic},
+		{"known line twice", "echo '" + gatemsg.ToolError + "' >&2\necho '" + gatemsg.ToolError + "' >&2\nexit 2", generic},
+		{"oversized output", "head -c 100000 /dev/zero | tr '\\0' x >&2\nexit 2", generic},
+		{"no output", "exit 2", generic},
+		{"missing binary", "", generic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := options{work: t.TempDir()}
+			opt.gate = filepath.Join(t.TempDir(), "gate")
+			if tc.script != "" {
+				writeTestFile(t, opt.gate, "#!/bin/bash\n"+tc.script+"\n", 0o755)
+			}
+			var out record.CheckResult
+			code, err := runTicketGate(t.Context(), opt, t.TempDir(), ticketInput{baseTree: t.TempDir()}, "before", "after", "metrics", &out)
+			if code != 2 || err == nil || err.Error() != tc.want || strings.Contains(err.Error(), "private fixture text") {
+				t.Fatalf("exit %d, error %v, want %q", code, err, tc.want)
 			}
 		})
 	}

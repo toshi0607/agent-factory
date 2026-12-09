@@ -13,10 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/toshi0607/agent-factory/internal/gatemsg"
 	"github.com/toshi0607/agent-factory/internal/ticket"
 )
-
-const usage = "usage: gate -ticket-key <key> -before-steps <file> -after-steps <file> -after-metrics <file> -issues <dir> -before-issues <dir> -base-issues <dir> -scenarios <dir> -handlers <dir> -base-handlers <dir> -metrics-file <file> -work-id <id> -base-commit <sha> -now <RFC3339> -out <verdict.json>"
 
 // recordingDiff is the origin of tickets that replay writes and gate may close.
 const recordingDiff = "recording-diff"
@@ -32,8 +31,8 @@ type fixedError string
 func (e fixedError) Error() string { return string(e) }
 
 const (
-	errNotReproduced = fixedError("gate: base emulator does not reproduce the ticket")
-	errBaseDisagrees = fixedError("gate: base replay disagrees with committed tickets")
+	errNotReproduced = fixedError(gatemsg.NotReproduced)
+	errBaseDisagrees = fixedError(gatemsg.BaseDisagrees)
 )
 
 type verdict struct {
@@ -71,7 +70,7 @@ func main() {
 func run(args []string, _ io.Writer, stderr io.Writer) int {
 	opts, ok := parseOptions(args)
 	if !ok {
-		fmt.Fprintln(stderr, usage)
+		fmt.Fprintln(stderr, gatemsg.Usage)
 		return 1
 	}
 	code, err := evaluate(opts)
@@ -80,11 +79,11 @@ func run(args []string, _ io.Writer, stderr io.Writer) int {
 		return 2
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, "gate: tool error")
+		fmt.Fprintln(stderr, gatemsg.ToolError)
 		return 2
 	}
 	if code == 1 {
-		fmt.Fprintln(stderr, "gate: ticket key was not open before replay")
+		fmt.Fprintln(stderr, gatemsg.NotOpen)
 	}
 	return code
 }

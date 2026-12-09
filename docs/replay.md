@@ -22,7 +22,8 @@ arguments, in the order supplied. For example, use
 `-emulator-arg=-project-number -emulator-arg=example-project=123456789012`
 to append the flag and its value as two arguments.
 Replay waits up to 5 seconds for `google-cloud-emulator listening on <addr>`
-on stdout, then opens an insecure gRPC connection. The announced address can be
+on stdout, or 30 seconds with `-emulator-socket-dir`, where a wrapper such as
+emubox must also create and start a container, then opens an insecure gRPC connection. The announced address can be
 a nonzero port on `127.0.0.1` or `unix:<absolute-path>`. Replay uses the gRPC
 `unix://<absolute-path>` target for a Unix socket. A wrapper can accept replay's
 TCP address argument and announce the host path of a Unix socket instead.

@@ -230,7 +230,12 @@ jobs:
           if [[ -e "$artifacts/p0-check/gen-patch.diff" ]]; then
             check_file "$artifacts/p0-check/gen-patch.diff" $((5 * 1024 * 1024))
           fi
-          if [[ "$TASK" == ticket:* ]]; then
+          # The judge writes the gate patch only when the check passed. A rejected
+          # ticket result goes to reflect verify, which records the rejection.
+          if [[ "$TASK" == ticket:* ]] &&
+              jq -es 'length == 1 and .[0].check_passed == true' "$artifacts/p0-check/checkresult.json" > /dev/null 2>&1; then
+            check_file "$artifacts/p0-check/gate-patch.diff" $((5 * 1024 * 1024))
+          elif [[ "$TASK" == ticket:* && -e "$artifacts/p0-check/gate-patch.diff" ]]; then
             check_file "$artifacts/p0-check/gate-patch.diff" $((5 * 1024 * 1024))
           fi
       - name: Read reflect record
@@ -285,7 +290,7 @@ jobs:
           if [[ -f "$artifacts/p0-check/gen-patch.diff" ]]; then
             gen=(-gen-patch "$artifacts/p0-check/gen-patch.diff")
           fi
-          if [[ "$TASK" == ticket:* ]]; then
+          if [[ "$TASK" == ticket:* && -f "$artifacts/p0-check/gate-patch.diff" ]]; then
             gen+=(-gate-patch "$artifacts/p0-check/gate-patch.diff")
           fi
           status=0

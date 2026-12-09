@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/toshi0607/agent-factory/internal/gatemsg"
 	"github.com/toshi0607/agent-factory/internal/ticket"
 )
 
@@ -315,8 +316,8 @@ func TestGateUsageAndToolErrors(t *testing.T) {
 		stderr string
 		change func(*gateFixture)
 	}{
-		{"missing flag", 1, usage, func(f *gateFixture) { f.opts.workID = "" }},
-		{"invalid timestamp", 1, usage, func(f *gateFixture) { f.opts.now = "invalid" }},
+		{"missing flag", 1, gatemsg.Usage, func(f *gateFixture) { f.opts.workID = "" }},
+		{"invalid timestamp", 1, gatemsg.Usage, func(f *gateFixture) { f.opts.now = "invalid" }},
 		{"unknown ticket", 1, "gate: ticket key was not open before replay", func(f *gateFixture) { f.opts.key = "missing" }},
 		{"new ticket", 1, "gate: ticket key was not open before replay", func(f *gateFixture) {
 			f.setReport(1, []string{targetKey, extraKey}, []string{keptKey}, []string{})
@@ -354,7 +355,7 @@ func TestGateUsageAndToolErrors(t *testing.T) {
 		{"base run adds a ticket", 2, "gate: base replay disagrees with committed tickets", func(f *gateFixture) {
 			f.putTicketIn(f.opts.beforeIssues, "open", "other.md", otherKey)
 		}},
-		{"verdict inside before issues", 1, usage, func(f *gateFixture) {
+		{"verdict inside before issues", 1, gatemsg.Usage, func(f *gateFixture) {
 			f.opts.out = filepath.Join(f.opts.beforeIssues, "verdict.json")
 		}},
 	} {

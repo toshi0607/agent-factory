@@ -28,6 +28,8 @@ const (
 	// labelKey marks every emulator container so checkpatch can sweep them.
 	labelKey = "agent-factory.ticket-emu"
 	// controlTimeout bounds create and inspect, which a signal also aborts.
+	// Both together stay within replay's 30 s start limit for emubox, which
+	// also covers docker start and the emulator's boot.
 	controlTimeout = 10 * time.Second
 	// stopBudget bounds stop and removal together. Replay sends SIGTERM and
 	// sends SIGKILL after its 5 s shutdownLimit, so the budget stays below it.

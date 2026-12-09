@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/toshi0607/agent-factory/internal/gatemsg"
 	"github.com/toshi0607/agent-factory/poc/record"
 )
 
@@ -163,9 +165,29 @@ func sweepEmulators(label string, stderr io.Writer) {
 	}
 }
 
+// maxGateStderr bounds the gate stderr kept for matching its fixed messages.
+const maxGateStderr = 4 << 10
+
+// boundedBuffer keeps the first limit bytes and discards the rest without
+// failing the write, so the child process never sees a closed pipe.
+type boundedBuffer struct {
+	bytes.Buffer
+	limit int
+}
+
+func (b *boundedBuffer) Write(data []byte) (int, error) {
+	if room := b.limit - b.Len(); room > 0 {
+		b.Buffer.Write(data[:min(len(data), room)])
+	}
+	return len(data), nil
+}
+
+// runTicketGate reports only gate's fixed stderr lines (gatemsg.Known) in the
+// returned error; any other output stays out of the result.
 func runTicketGate(ctx context.Context, opt options, tree string, input ticketInput, before, after, metrics string, out *record.CheckResult) (int, error) {
 	path := filepath.Join(opt.work, "gate-verdict.json")
-	code, err := runCommand(ctx, io.Discard, io.Discard, opt.gate,
+	stderr := &boundedBuffer{limit: maxGateStderr}
+	code, err := runCommand(ctx, io.Discard, stderr, opt.gate,
 		"-ticket-key", input.key, "-before-steps", before+"-steps.json", "-after-steps", after+"-steps.json",
 		"-after-metrics", after+"-metrics.json", "-issues", filepath.Join(after, "issues"),
 		"-before-issues", filepath.Join(before, "issues"), "-base-issues", filepath.Join(input.baseTree, "issues"),
@@ -174,6 +196,9 @@ func runTicketGate(ctx context.Context, opt options, tree string, input ticketIn
 		"-metrics-file", metrics, "-work-id", opt.workID, "-base-commit", input.manifest.BaseCommit,
 		"-now", opt.now, "-out", path)
 	if err != nil || (code != 0 && code != 3) {
+		if line := strings.TrimSuffix(stderr.String(), "\n"); err == nil && gatemsg.Known(line) {
+			return 2, fmt.Errorf("ticket gate failed: %s", line)
+		}
 		return 2, fmt.Errorf("ticket gate failed to run")
 	}
 	data, err := os.ReadFile(path)

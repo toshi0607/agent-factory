@@ -115,6 +115,11 @@ func TestVerifyGatePatch(t *testing.T) {
 		{name: "open deleted with different filename", changes: map[string]string{openIssue: "", "issues/closed/fixture-other.md": ticketDocument}, reason: "requires an identical"},
 		{name: "P0 with gate patch", p0: true, reason: "P0 work must not include a gate patch"},
 		{name: "ticket without gate patch", noPatch: true, reason: "requires a gate patch"},
+		{name: "rejected ticket without gate patch", noPatch: true, reason: "judge failed check: check_passed",
+			amend: func(r *record.CheckResult) {
+				r.CheckPassed, r.GatePatchSHA256, r.GateVerdict = false, "", json.RawMessage(`{"pass":false}`)
+				r.Failures = []record.Failure{{Name: "regression", Message: "ticket gate rejected the patch"}}
+			}},
 		{name: "judge tree incorrectly includes gate", wrongTree: true, reason: "judged tree mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -164,6 +169,9 @@ func TestVerifyGatePatch(t *testing.T) {
 			}
 			if tc.reason != "" {
 				runExpect(t, args, 1, tc.reason)
+				if loadJSON[decision](t, f.decision).Accepted {
+					t.Fatal("rejected work produced an accepted decision")
+				}
 				return
 			}
 			runExpect(t, args, 0, "")

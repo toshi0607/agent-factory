@@ -25,16 +25,28 @@ import (
 type emulatorStarter func(binary string, args ...string) (*grpc.ClientConn, func() error, error)
 
 const (
-	startupLimit  = 5 * time.Second
-	shutdownLimit = 5 * time.Second
-	listeningLine = "google-cloud-emulator listening on "
+	startupLimit = 5 * time.Second
+	// boxedStartupLimit covers emubox's docker create, inspect and start as
+	// well as the emulator's boot. emubox's two 10 s control calls fit in it.
+	boxedStartupLimit = 30 * time.Second
+	shutdownLimit     = 5 * time.Second
+	listeningLine     = "google-cloud-emulator listening on "
 )
 
 // emulatorStarterFor starts emulators; a nonempty socketDir must contain the announced Unix socket.
 func emulatorStarterFor(socketDir string) emulatorStarter {
 	return func(binary string, args ...string) (*grpc.ClientConn, func() error, error) {
-		return startProcess(binary, startupLimit, shutdownLimit, socketDir, args...)
+		return startProcess(binary, startupLimitFor(socketDir), shutdownLimit, socketDir, args...)
 	}
+}
+
+// startupLimitFor gives emulators started through emubox, which set a socket
+// directory, the longer Docker start limit.
+func startupLimitFor(socketDir string) time.Duration {
+	if socketDir != "" {
+		return boxedStartupLimit
+	}
+	return startupLimit
 }
 
 // startProcess runs the emulator with only PATH and a private HOME and TMPDIR
