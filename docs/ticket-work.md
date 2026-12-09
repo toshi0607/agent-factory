@@ -5,6 +5,26 @@ must match `^[a-z0-9]+(-[a-z0-9]+)*\.md$` and name a regular file committed
 under `issues/open/` at the product base. The ticket's YAML front matter
 supplies the gate key. The five P0 IDs still select their task-specific checks.
 
+## Dispatch from the caller
+
+In the product repository's copy of `poc/caller/factory-p0.yml`, start the
+workflow with the `ticket` input set to a file name in `issues/open/`, for
+example `fixture-issue.md`, and `role` set to `fixer`. The caller's `task`
+job checks the file-name shape and the role, then passes
+`ticket:fixture-issue.md` to `p0-run.yml` and, when `reflect_to` is set, to
+`p0-reflect.yml`. The `task` choice is ignored while `ticket` is set. Leave
+`ticket` empty to run the selected P0 or diagnostic task as before.
+
+`p0-run.yml` builds the static replay binary for the delivery, passes
+`-role` and `-replay` to prepare, and in the check job builds `replay`,
+`gate`, and `emubox` from `factory_ref`. It runs checkpatch with the Docker
+runner, the prepare manifest from the `p0-product` artifact, the factory
+policy as the comparison policy, and the `work_id` from the collected
+record. The `p0-check` artifact gains `gate-patch.diff` and
+`gate-verdict.json` when checkpatch writes them; nothing else from the
+judge's work directory is uploaded. `p0-reflect.yml` passes the gate patch
+to `reflect verify` and `reflect commit` for ticket tasks only.
+
 ## Agent delivery
 
 Use the `fixer` role. Build the static Linux amd64 replay binary from the

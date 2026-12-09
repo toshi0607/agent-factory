@@ -20,6 +20,9 @@ on:
           - pubsub-topics
           - conditions-probe
           - long-session
+      ticket:
+        description: Ticket file name in issues/open/ for ticket work (blank uses task)
+        type: string
       role:
         type: choice
         required: true
@@ -41,7 +44,37 @@ on:
 permissions: {}
 
 jobs:
+  task:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      task: ${{ steps.task.outputs.task }}
+    steps:
+      - name: Select the task
+        id: task
+        shell: bash
+        env:
+          TASK: ${{ inputs.task }}
+          TICKET: ${{ inputs.ticket }}
+          ROLE: ${{ inputs.role }}
+        run: |
+          if [[ -z "$TICKET" ]]; then
+            printf 'task=%s\n' "$TASK" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ ! "$TICKET" =~ ^[a-z0-9]+(-[a-z0-9]+)*\.md$ ]]; then
+            printf 'ticket must be a file name in issues/open/, such as example-issue.md\n' >&2
+            exit 1
+          fi
+          if [[ "$ROLE" != fixer ]]; then
+            printf 'Ticket work requires the fixer role\n' >&2
+            exit 1
+          fi
+          printf 'task=ticket:%s\n' "$TICKET" >> "$GITHUB_OUTPUT"
+
   run:
+    needs: task
     permissions:
       id-token: write
       contents: read
@@ -52,7 +85,7 @@ jobs:
       factory_ref: FACTORY_SHA
       candidate: ${{ inputs.candidate }}
       worker_audience: ${{ vars.FACTORY_WORKER_AUDIENCE }}
-      task: ${{ inputs.task }}
+      task: ${{ needs.task.outputs.task }}
       role: ${{ inputs.role }}
       budget_cents: ${{ inputs.budget_cents }}
       minutes: ${{ inputs.minutes }}
@@ -67,7 +100,7 @@ jobs:
       worker_url: ${{ secrets.FACTORY_WORKER_URL }}
 
   reflect:
-    needs: run
+    needs: [task, run]
     if: ${{ inputs.reflect_to != '' && inputs.role == 'fixer' && inputs.candidate == 'managed-agents' }}
     permissions:
       contents: write
@@ -77,7 +110,7 @@ jobs:
     uses: toshi0607/agent-factory/.github/workflows/p0-reflect.yml@FACTORY_SHA
     with:
       factory_ref: FACTORY_SHA
-      task: ${{ inputs.task }}
+      task: ${{ needs.task.outputs.task }}
       role: ${{ inputs.role }}
       target_ref: ${{ inputs.reflect_to }}
       gcp_wif_provider: ${{ vars.FACTORY_GCP_WIF_PROVIDER }}

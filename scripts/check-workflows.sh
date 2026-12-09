@@ -142,6 +142,15 @@ if workflow_file in stage_jobs:
             needs = jobs[name].get("needs")
             if needs != dependency and (not isinstance(needs, list) or dependency not in needs):
                 fail(workflow_file, f"make {name} need {dependency}")
+if workflow_file == ".github/workflows/p0-run.yml":
+    # The check job runs agent-written code; it uploads only the record and the staged check files.
+    uploads = [step.get("with") for step in jobs["check"].get("steps", [])
+               if str(step.get("uses", "")).startswith("actions/upload-artifact@")]
+    staged = "".join("${{ runner.temp }}/" + name + "\n" for name in
+                     ("checkresult.json", "gen-patch.diff", "regress.log", "gate-patch.diff", "gate-verdict.json"))
+    if uploads != [{"name": "p0-record", "path": "${{ runner.temp }}/record.json", "if-no-files-found": "error"},
+                   {"name": "p0-check", "path": staged, "if-no-files-found": "error"}]:
+        fail(workflow_file, "upload only the check record and the staged check files from job check")
 if workflow_file == reconcile_file:
     jobs = workflow.get("jobs")
     if not isinstance(jobs, dict) or set(jobs) != {"reconcile", "notify"}:
@@ -531,6 +540,19 @@ if stage_jobs.key?(workflow_file)
     if stage.include?(name) && stage.include?(dependency) && !Array(jobs[name]["needs"]).include?(dependency)
       abort "#{workflow_file}: make #{name} need #{dependency}"
     end
+  end
+end
+if workflow_file == ".github/workflows/p0-run.yml"
+  # The check job runs agent-written code; it uploads only the record and the staged check files.
+  uploads = Array(jobs["check"]["steps"]).select do |step|
+    step.is_a?(Hash) && step.fetch("uses", "").to_s.start_with?("actions/upload-artifact@")
+  end.map { |step| step["with"] }
+  staged = %w[checkresult.json gen-patch.diff regress.log gate-patch.diff gate-verdict.json].map do |name|
+    "${{ runner.temp }}/#{name}\n"
+  end.join
+  unless uploads == [{"name" => "p0-record", "path" => "${{ runner.temp }}/record.json", "if-no-files-found" => "error"},
+                     {"name" => "p0-check", "path" => staged, "if-no-files-found" => "error"}]
+    abort "#{workflow_file}: upload only the check record and the staged check files from job check"
   end
 end
 if workflow_file == reconcile_file
@@ -1250,6 +1272,55 @@ if [[ ${ACTIONS_ID_TOKEN_REQUEST_URL+x} ]]; then
 fi
 BASH
 )
+# The p0-run check steps that pass the ticket tools to checkpatch and stage the
+# check artifact, compared as whole run blocks.
+IFS= read -r -d '' run_check_step <<'BASH' || true
+ticket=()
+if [[ "$TASK" == ticket:* ]]; then
+  record="$RUNNER_TEMP/artifacts/p0-collected/record.partial.json"
+  if ! work_id="$(jq -ers 'select(length == 1) | .[0].work_id | @json' "$record")" ||
+    [[ ! "$work_id" =~ ^\"p0-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\"$ ]]; then
+    printf 'Invalid record work_id\n' >&2
+    exit 1
+  fi
+  # Replay and gate run here as trusted tools; emubox runs each emulator in a container.
+  ticket=(-manifest "$RUNNER_TEMP/artifacts/p0-product/manifest.json" -replay "$RUNNER_TEMP/bin/replay" \
+    -gate "$RUNNER_TEMP/bin/gate" -policy policy/google-cloud-emulator.yaml \
+    -emubox "$RUNNER_TEMP/bin/emubox" -work-id "${work_id//\"/}")
+fi
+status=0
+"$RUNNER_TEMP/bin/checkpatch" -product-archive "$RUNNER_TEMP/artifacts/p0-product/product.tar.gz" \
+  -patch "$RUNNER_TEMP/artifacts/p0-collected/patch.diff" -task "$TASK" -p0check "$RUNNER_TEMP/bin/p0check" \
+  -work "$RUNNER_TEMP/work" -runner docker -image "$CHECK_IMAGE" -modcache "$RUNNER_TEMP/modcache" \
+  -gen-script scripts/p0-gen-tree.sh -build-script scripts/p0-build-tree.sh \
+  -regress-script scripts/p0-regress-tree.sh "${ticket[@]}" \
+  > "$RUNNER_TEMP/checkresult.json" || status=$?
+printf 'checkpatch exited %s\n' "$status"
+printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
+exec "$RUNNER_TEMP/bin/session" merge -record "$RUNNER_TEMP/artifacts/p0-collected/record.partial.json" \
+  -check "$RUNNER_TEMP/checkresult.json" -runner-start "$START_SECONDS" \
+  -runner-check "$(( $(date +%s) - P0_CHECK_TIME ))" -out "$RUNNER_TEMP/record.json"
+BASH
+IFS= read -r -d '' run_stage_step <<'BASH' || true
+result="$RUNNER_TEMP/checkresult.json"
+generated="$RUNNER_TEMP/work/gen-patch.diff"
+regress="$RUNNER_TEMP/work/regress-out/regress.log"
+if [[ -f "$result" && ! -L "$result" && -s "$result" ]]; then
+  if [[ -f "$generated" && ! -L "$generated" ]]; then
+    cp -- "$generated" "$RUNNER_TEMP/gen-patch.diff"
+  fi
+  if [[ -f "$regress" && ! -L "$regress" ]]; then
+    cp -- "$regress" "$RUNNER_TEMP/regress.log"
+  fi
+  # Ticket work: only the gate patch and verdict leave the work directory.
+  for name in gate-patch.diff gate-verdict.json; do
+    if [[ -f "$RUNNER_TEMP/work/$name" && ! -L "$RUNNER_TEMP/work/$name" ]]; then
+      cp -- "$RUNNER_TEMP/work/$name" "$RUNNER_TEMP/$name"
+    fi
+  done
+  printf 'ready=true\n' >> "$GITHUB_OUTPUT"
+fi
+BASH
 
 workflow_path() {
   local value=$1 directory=$2 part result=
@@ -1459,6 +1530,7 @@ validate_workflow() {
   local verify_job=0 verify_checkout=0 verify_runs=0
   local external_clients=0 external_recorders=0 external_creates=0 external_connects=0
   local external_network_creates=0 external_network_inspects=0 external_audit_copies=0 external_pinned=0
+  local run_check_pinned=0 run_pinned
   while IFS= read -r -d '' record; do
     case $record in
       workflow)
@@ -1632,6 +1704,19 @@ validate_workflow() {
         if [[ $script == *'${{'* ]]; then
           fail "pass expressions into run steps of job $name through env"
         fi
+        if [[ $file == .github/workflows/p0-run.yml && $name == check ]]; then
+          run_pinned=
+          case $step_name in
+            'Check the patch and merge the record') run_pinned=$run_check_step ;;
+            'Stage the check artifact') run_pinned=$run_stage_step ;;
+          esac
+          if [[ -n $run_pinned ]]; then
+            run_pinned=${run_pinned//$'\\\n'/}
+            commands=${script//$'\\\n'/}
+            [[ $commands == "$run_pinned" ]] || fail "use the pinned run text for the step '$step_name' in job $name"
+            ((++run_check_pinned))
+          fi
+        fi
         if [[ $file == "$external_workflow" ]]; then
           validate_external_docker "$script"
           validate_external_audit "$script"
@@ -1675,6 +1760,9 @@ validate_workflow() {
       fail "stage the gateway audit exactly once with the pinned block in job $name"
     [[ $external_pinned == 10 ]] ||
       fail "define each pinned artifact, reconciliation, evidence, and publication step once in job external"
+  fi
+  if [[ $file == .github/workflows/p0-run.yml ]]; then
+    [[ $run_check_pinned == 2 ]] || fail "define each pinned checkpatch and staging step once in job check"
   fi
   if [[ $file == "$verify_lockfile" ]]; then
     [[ $verify_job == 1 ]] || fail 'define exactly one job'

@@ -12,11 +12,16 @@ The workflow provides 14 days of GitHub run metadata, the listing start
 time (`-runs-from`), and a lower bound for the number of runs
 (`-runs-total`) to the CLI. GitHub's `created` filter has been observed to
 omit recent runs while its `total_count` matched the shortened listing,
-so the workflow reads the listing unfiltered, newest first, until it
-passes the start of the window. It fails when a row is malformed or the
-rows are not newest first. `-runs-total` is the `total_count` of a
-separate `created`-filtered query. It undercounts like that listing, so
-the CLI uses it as a lower bound. When `runs_since` is earlier than the
+so the workflow reads the listing unfiltered, newest first, until a page
+is empty or its last row is older than the start of the window. A page
+with fewer than 100 rows ends the listing only when the next page is
+empty. Runs created while the workflow pages push rows onto the next page,
+so a row whose ID an earlier page listed is dropped. The workflow fails
+when a row is malformed or the remaining rows are not newest first.
+`-runs-total` is the `total_count` of a separate `created`-filtered query,
+read before the first page so that runs created during the listing cannot
+raise it. It undercounts like that listing, so the CLI uses it as a lower
+bound. When `runs_since` is earlier than the
 listing start, or fewer runs are listed than `-runs-total`, the run check
 is `partial`. The CLI reads audit objects from the current and previous
 UTC months, and more months for older trailer commits (below).

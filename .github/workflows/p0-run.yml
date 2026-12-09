@@ -73,6 +73,22 @@ jobs:
             printf 'factory_ref must be a full lowercase commit SHA\n' >&2
             exit 1
           fi
+      - name: Validate ticket work
+        shell: bash
+        env:
+          TASK: ${{ inputs.task }}
+          ROLE: ${{ inputs.role }}
+        run: |
+          if [[ "$TASK" == ticket:* ]]; then
+            if [[ ! "$TASK" =~ ^ticket:[a-z0-9]+(-[a-z0-9]+)*\.md$ ]]; then
+              printf 'Invalid ticket task ID\n' >&2
+              exit 1
+            fi
+            if [[ "$ROLE" != fixer ]]; then
+              printf 'Ticket work requires the fixer role\n' >&2
+              exit 1
+            fi
+          fi
       - name: Start timer
         run: printf 'P0_PREPARE_TIME=%s\n' "$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7.0.1
@@ -93,19 +109,30 @@ jobs:
           cache: false
       - name: Build prepare CLI
         working-directory: factory
+        env:
+          TASK: ${{ inputs.task }}
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           go build -o "$RUNNER_TEMP/bin/prepare" ./cmd/prepare
+          if [[ "$TASK" == ticket:* ]]; then
+            # The agent sandbox runs this replay binary, so it must be static.
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/bin/replay-linux-amd64" ./cmd/replay
+          fi
       - name: Prepare session inputs
         id: prepare
         working-directory: factory
         env:
           TASK: ${{ inputs.task }}
+          ROLE: ${{ inputs.role }}
           GOPROXY: https://proxy.golang.org
           GOVCS: '*:off'
         run: |
+          args=()
+          if [[ "$TASK" == ticket:* ]]; then
+            args=(-role "$ROLE" -replay "$RUNNER_TEMP/bin/replay-linux-amd64")
+          fi
           "$RUNNER_TEMP/bin/prepare" -policy policy/google-cloud-emulator.yaml \
-            -product ../product -task "$TASK" -out "$RUNNER_TEMP/files"
+            -product ../product -task "$TASK" -out "$RUNNER_TEMP/files" "${args[@]}"
           printf 'runner_seconds=%s\n' "$(( $(date +%s) - P0_PREPARE_TIME ))" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -442,11 +469,17 @@ jobs:
         working-directory: factory
         env:
           CGO_ENABLED: '0'
+          TASK: ${{ inputs.task }}
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           go build -o "$RUNNER_TEMP/bin/p0check" ./cmd/p0check
           go build -o "$RUNNER_TEMP/bin/checkpatch" ./cmd/checkpatch
           go build -o "$RUNNER_TEMP/bin/session" ./cmd/session
+          if [[ "$TASK" == ticket:* ]]; then
+            go build -o "$RUNNER_TEMP/bin/replay" ./cmd/replay
+            go build -o "$RUNNER_TEMP/bin/gate" ./cmd/gate
+            go build -o "$RUNNER_TEMP/bin/emubox" ./cmd/emubox
+          fi
       - name: Create check artifact directories
         run: |
           mkdir -p "$RUNNER_TEMP/artifacts"
@@ -486,12 +519,25 @@ jobs:
           TASK: ${{ inputs.task }}
           START_SECONDS: ${{ needs.start.outputs.runner_seconds }}
         run: |
+          ticket=()
+          if [[ "$TASK" == ticket:* ]]; then
+            record="$RUNNER_TEMP/artifacts/p0-collected/record.partial.json"
+            if ! work_id="$(jq -ers 'select(length == 1) | .[0].work_id | @json' "$record")" ||
+              [[ ! "$work_id" =~ ^\"p0-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\"$ ]]; then
+              printf 'Invalid record work_id\n' >&2
+              exit 1
+            fi
+            # Replay and gate run here as trusted tools; emubox runs each emulator in a container.
+            ticket=(-manifest "$RUNNER_TEMP/artifacts/p0-product/manifest.json" -replay "$RUNNER_TEMP/bin/replay" \
+              -gate "$RUNNER_TEMP/bin/gate" -policy policy/google-cloud-emulator.yaml \
+              -emubox "$RUNNER_TEMP/bin/emubox" -work-id "${work_id//\"/}")
+          fi
           status=0
           "$RUNNER_TEMP/bin/checkpatch" -product-archive "$RUNNER_TEMP/artifacts/p0-product/product.tar.gz" \
             -patch "$RUNNER_TEMP/artifacts/p0-collected/patch.diff" -task "$TASK" -p0check "$RUNNER_TEMP/bin/p0check" \
             -work "$RUNNER_TEMP/work" -runner docker -image "$CHECK_IMAGE" -modcache "$RUNNER_TEMP/modcache" \
             -gen-script scripts/p0-gen-tree.sh -build-script scripts/p0-build-tree.sh \
-            -regress-script scripts/p0-regress-tree.sh \
+            -regress-script scripts/p0-regress-tree.sh "${ticket[@]}" \
             > "$RUNNER_TEMP/checkresult.json" || status=$?
           printf 'checkpatch exited %s\n' "$status"
           printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
@@ -527,6 +573,12 @@ jobs:
             if [[ -f "$regress" && ! -L "$regress" ]]; then
               cp -- "$regress" "$RUNNER_TEMP/regress.log"
             fi
+            # Ticket work: only the gate patch and verdict leave the work directory.
+            for name in gate-patch.diff gate-verdict.json; do
+              if [[ -f "$RUNNER_TEMP/work/$name" && ! -L "$RUNNER_TEMP/work/$name" ]]; then
+                cp -- "$RUNNER_TEMP/work/$name" "$RUNNER_TEMP/$name"
+              fi
+            done
             printf 'ready=true\n' >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/upload-artifact@v7.0.2
@@ -537,6 +589,8 @@ jobs:
             ${{ runner.temp }}/checkresult.json
             ${{ runner.temp }}/gen-patch.diff
             ${{ runner.temp }}/regress.log
+            ${{ runner.temp }}/gate-patch.diff
+            ${{ runner.temp }}/gate-verdict.json
           if-no-files-found: error
 
   record-probe:

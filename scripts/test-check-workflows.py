@@ -274,19 +274,39 @@ def check_parsers(source, temp):
             ("audit record with continue-on-error", "        id: audit\n", "        id: audit\n        continue-on-error: true\n"),
         ]
         if workflow == RUN_WORKFLOW:
+            check_step = "use the pinned run text for the step 'Check the patch and merge the record' in job check"
+            stage_step = "use the pinned run text for the step 'Stage the check artifact' in job check"
+            uploads = "upload only the check record and the staged check files from job check"
+            verdict_path = "            ${{ runner.temp }}/gate-verdict.json\n"
+            fail_step = "      - name: Fail on a check infrastructure error\n"
             rejected.extend([
                 ("check without gate", "    needs: [start, collect, gate]\n", "    needs: [start, collect]\n"),
                 ("gate without collect", "  gate:\n    needs: collect\n", "  gate:\n    needs: start\n"),
+                ("ticket check without -emubox", '              -emubox "$RUNNER_TEMP/bin/emubox" -work-id',
+                 "              -work-id", check_step),
+                ("ticket check with the direct runner", "-runner docker -image", "-runner direct -image", check_step),
+                ("ticket check with the delivered comparison file", '-gate "$RUNNER_TEMP/bin/gate" -policy policy/',
+                 '-gate "$RUNNER_TEMP/bin/gate" -policy "$RUNNER_TEMP/artifacts/p0-product/', check_step),
+                ("staging copies a replay report", "for name in gate-patch.diff gate-verdict.json; do",
+                 "for name in gate-patch.diff gate-verdict.json after-steps.json; do", stage_step),
+                ("check artifact uploads the work directory", verdict_path,
+                 verdict_path + "            ${{ runner.temp }}/work\n", uploads),
+                ("extra upload step in the check job", fail_step,
+                 "      - uses: actions/upload-artifact@v7.0.2\n        with:\n          name: p0-work\n"
+                 "          path: ${{ runner.temp }}/work\n" + fail_step, uploads),
+                ("pinned check step renamed", "      - name: Check the patch and merge the record\n",
+                 "      - name: Check the patch\n", "define each pinned checkpatch and staging step once in job check"),
             ])
         if workflow == CHECK_WORKFLOW:
             rejected.append(("check-only without gate", "    needs: gate\n", "    needs: []\n"))
-        for name, before, after in rejected:
+        for name, before, after, *message in rejected:
             (temp / workflow).write_text(replace(original, before, after))
             codes = []
             for parser, env in zip(("Python", "Ruby"), envs):
                 run = subprocess.run(["bash", "scripts/check-workflows.sh"], cwd=temp, env=env, capture_output=True, text=True)
                 codes.append(run.returncode)
                 assert run.returncode == 1 and run.stderr.startswith(f"{workflow}:"), (name, parser, run.stderr)
+                assert not message or message[0] in run.stderr, (name, parser, run.stderr)
             print(name, *codes, sep="\t")
         (temp / workflow).write_text(original)
 
@@ -622,6 +642,7 @@ gh() {
     printf '%s\n' "${2##*=}" >> "$PAGES/calls"
     cat "$PAGES/${2##*=}.json"
   elif [[ "$*" == 'api repos/example/repo/actions/runs?created=>=2026-11-20T00:00:00Z&per_page=1 --jq .total_count' ]]; then
+    printf '%s\n' total >> "$PAGES/calls"
     cat "$PAGES/total"
   else
     return 2
@@ -641,27 +662,32 @@ gh() {
         return rows
 
     full = newest_first(1, 100)
-    duplicate = newest_first(1, 100)
-    duplicate_next = [dict(duplicate[-1]), row(101, "2026-11-30T00:00:00Z")]
+    shifted = [*full[-2:], row(101, "2026-11-30T00:00:00Z")]
     out_of_order = [row(1, "2026-11-30T00:00:00Z"), row(2, "2026-12-01T00:00:00Z")]
     middle_older = newest_first(1, 100)
     middle_older[50]["created_at"] = "2026-11-19T00:00:00Z"
     malformed = "workflow run listing is malformed or out of order"
     cases = (
         ("stop on an older last row", [newest_first(1, 100, older_last=True)], "120", list(range(1, 100)), [1]),
-        ("stop on a short page", [full, [row(101, "2026-11-30T00:00:00Z"),
-                                         row(102, "2026-11-29T00:00:00Z", head_branch=None, conclusion=None)]],
-         "3", list(range(1, 103)), [1, 2]),
-        ("duplicate id across pages", [duplicate, duplicate_next], "0", list(range(1, 102)), [1, 2]),
+        ("short page followed by an empty page", [full, [row(101, "2026-11-30T00:00:00Z"),
+             row(102, "2026-11-29T00:00:00Z", head_branch=None, conclusion=None)], []],
+         "3", list(range(1, 103)), [1, 2, 3]),
+        ("short page followed by more rows", [full[:2], full[2:3]], "3",
+         "workflow run listing has rows after a short page", [1, 2]),
+        ("two new runs shifted page two", [full, shifted, []], "101", list(range(1, 102)), [1, 2, 3]),
+        ("empty first page", [[]], "0", [], [1]),
+        ("short page already past the window", [full[:2] + [row(3, "2026-11-19T00:00:00Z")]],
+         "2", [1, 2], [1]),
         ("non-array workflow_runs", [None], "3", "incomplete workflow run listing", [1]),
         ("page limit", [newest_first(1, 100)] * 100, "3", "workflow run listing did not reach the start of the window",
          list(range(1, 101))),
-        ("out-of-order created_at", [out_of_order], "3", malformed, [1]),
-        ("older middle row on a full page", [middle_older, [row(101, "2026-11-30T00:00:00Z")]], "3", malformed, [1, 2]),
-        ("non-string created_at", [[row(1, None)]], "3", malformed, [1]),
-        ("non-number id", [[row("1", "2026-12-01T00:00:00Z")]], "3", malformed, [1]),
-        ("negative total", [[row(1, "2026-12-01T00:00:00Z")]], "-1", "workflow run total is not a non-negative integer", [1]),
-        ("null total", [[row(1, "2026-12-01T00:00:00Z")]], "null", "workflow run total is not a non-negative integer", [1]),
+        ("out-of-order created_at", [out_of_order, []], "3", malformed, [1, 2]),
+        ("out-of-order duplicate on the same page", [[full[1], full[0], full[1]], []], "3", malformed, [1, 2]),
+        ("older middle row on a full page", [middle_older, [row(101, "2026-11-30T00:00:00Z")], []], "3", malformed, [1, 2, 3]),
+        ("non-string created_at", [[row(1, None)], []], "3", malformed, [1, 2]),
+        ("non-number id", [[row("1", "2026-12-01T00:00:00Z")], []], "3", malformed, [1, 2]),
+        ("negative total", [], "-1", "workflow run total is not a non-negative integer", []),
+        ("null total", [], "null", "workflow run total is not a non-negative integer", []),
     )
     for name, listed, total, expected, calls in cases:
         shutil.rmtree(pages, ignore_errors=True)
@@ -672,7 +698,8 @@ gh() {
         (temp / "listing-outputs").unlink(missing_ok=True)
         (temp / "runs.json").unlink(missing_ok=True)
         run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", stub + listing], env=env, capture_output=True, text=True)
-        assert [int(call) for call in (pages / "calls").read_text().split()] == calls, name
+        actual_calls = (pages / "calls").read_text().split()
+        assert actual_calls == ["total", *map(str, calls)], (name, actual_calls)
         if isinstance(expected, str):
             assert run.returncode != 0 and expected in run.stderr, (name, run.stderr)
             continue
@@ -680,12 +707,75 @@ gh() {
         runs = json.loads((temp / "runs.json").read_text())
         assert [item["id"] for item in runs] == expected, name
         assert all("body" not in item for item in runs), name
-        if name == "stop on a short page":
+        if name == "short page followed by an empty page":
             assert runs[-1]["conclusion"] is None and runs[-1]["head_branch"] is None
             assert runs[0]["head_branch"] == "main"
         outputs = (temp / "listing-outputs").read_text().splitlines()
         assert outputs == ["since=2026-11-20T00:00:00Z", f"total={total}"], (name, outputs)
     print("reconciliation run blocks: passed (stubbed GitHub listing)")
+
+
+def check_ticket_steps(temp):
+    caller = yaml.safe_load((ROOT / "poc/caller/factory-p0.yml").read_text())["jobs"]
+    select = caller["task"]["steps"][0]["run"]
+    output = temp / "task-output"
+    for task, ticket, role, expected in (
+        ("sm-versions", "", "probe", "sm-versions"),
+        ("sm-versions", "fixture-issue-0123.md", "fixer", "ticket:fixture-issue-0123.md"),
+        ("sm-versions", "fixture-issue.md", "probe", None),
+        ("sm-versions", "../fixture-issue.md", "fixer", None),
+        ("sm-versions", "Fixture-Issue.md", "fixer", None),
+        ("sm-versions", "fixture-issue.md\nextra=1", "fixer", None),
+    ):
+        output.write_text("")
+        run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", select], capture_output=True, text=True,
+                             env=dict(os.environ, TASK=task, TICKET=ticket, ROLE=role, GITHUB_OUTPUT=str(output)))
+        assert (run.returncode == 0) == (expected is not None), (ticket, run.stderr)
+        assert output.read_text() == (f"task={expected}\n" if expected else ""), (ticket, output.read_text())
+
+    steps = {step.get("name"): step["run"] for step in yaml.safe_load((ROOT / RUN_WORKFLOW).read_text())["jobs"]["check"]["steps"]
+             if "run" in step}
+    runner = temp / "ticket-runner"
+    (runner / "bin").mkdir(parents=True)
+    (runner / "artifacts/p0-collected").mkdir(parents=True)
+    for name, body in (("checkpatch", 'printf "%s\\n" "$@" > "$RUNNER_TEMP/checkpatch-args"\nprintf "{}\\n"\nexit 1\n'),
+                       ("session", "exit 0\n")):
+        (runner / "bin" / name).write_text("#!/bin/bash\n" + body)
+        (runner / "bin" / name).chmod(0o755)
+    env = dict(os.environ, RUNNER_TEMP=str(runner), GITHUB_OUTPUT=str(runner / "outputs"), START_SECONDS="1", P0_CHECK_TIME="0")
+    record = runner / "artifacts/p0-collected/record.partial.json"
+    for task, work_id, expected in (
+        ("sm-versions", "p0-20261201T000000Z-0123abcd", []),
+        ("ticket:fixture-issue.md", "p0-20261201T000000Z-0123abcd", [
+            "-manifest", f"{runner}/artifacts/p0-product/manifest.json", "-replay", f"{runner}/bin/replay",
+            "-gate", f"{runner}/bin/gate", "-policy", "policy/google-cloud-emulator.yaml",
+            "-emubox", f"{runner}/bin/emubox", "-work-id", "p0-20261201T000000Z-0123abcd"]),
+        ("ticket:fixture-issue.md", "p0-20261201T000000Z-0123abcd\n", None),
+        ("ticket:fixture-issue.md", None, None),
+    ):
+        record.write_text(json.dumps({"work_id": work_id}))
+        (runner / "checkpatch-args").unlink(missing_ok=True)
+        run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", steps["Check the patch and merge the record"]],
+                             capture_output=True, text=True, env=dict(env, TASK=task))
+        if expected is None:
+            assert run.returncode == 1 and "Invalid record work_id" in run.stderr, (work_id, run.stderr)
+            assert not (runner / "checkpatch-args").exists()
+            continue
+        assert run.returncode == 0, run.stderr
+        args = (runner / "checkpatch-args").read_text().splitlines()
+        assert args[args.index("scripts/p0-regress-tree.sh") + 1:] == expected, (task, args)
+
+    work = runner / "work"
+    work.mkdir()
+    (runner / "checkresult.json").write_text("{}\n")
+    for name in ("gate-patch.diff", "gate-verdict.json", "after-steps.json", "after-metrics.json"):
+        (work / name).write_text(name)
+    run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", steps["Stage the check artifact"]],
+                         capture_output=True, text=True, env=env)
+    assert run.returncode == 0, run.stderr
+    assert sorted(path.name for path in runner.iterdir() if path.is_file() and path.suffix in (".diff", ".json")) == [
+        "checkresult.json", "gate-patch.diff", "gate-verdict.json"]
+    print("ticket run blocks: passed (stubbed checkpatch)")
 
 
 if __name__ == "__main__":
@@ -696,3 +786,4 @@ if __name__ == "__main__":
         check_run_steps(workflow, temp)
         check_audit_notifications(temp)
         check_reconcile_steps(temp)
+        check_ticket_steps(temp)
