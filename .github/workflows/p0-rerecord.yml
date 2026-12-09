@@ -183,6 +183,7 @@ jobs:
           FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
           FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_rerecord_service_account }}
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+          FACTORY_COMMIT: ${{ inputs.factory_ref }}
         run: |
           corpus="$RUNNER_TEMP/rerecord-tools/corpus"
           chmod +x "$corpus"
@@ -225,6 +226,7 @@ jobs:
           FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
           FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_rerecord_service_account }}
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+          FACTORY_COMMIT: ${{ inputs.factory_ref }}
         run: |
           umask 077
           private="$RUNNER_TEMP/holdout-private"

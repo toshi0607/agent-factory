@@ -172,6 +172,7 @@ jobs:
           FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
           FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_holdout_service_account }}
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+          FACTORY_COMMIT: ${{ inputs.factory_ref }}
         run: |
           umask 077
           private="$RUNNER_TEMP/holdout-private"
@@ -212,6 +213,7 @@ jobs:
           FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
           FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_holdout_service_account }}
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+          FACTORY_COMMIT: ${{ inputs.factory_ref }}
         run: |
           "$RUNNER_TEMP/holdout-tools/corpus" publish-holdout-metric -corpus-name "$CORPUS_NAME" \
             -file "$RUNNER_TEMP/holdout-metric.json"
