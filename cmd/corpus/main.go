@@ -24,7 +24,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: corpus <check|split|index|double|fetch-holdout|publish-recordings|publish-evidence> [flags]")
+		fmt.Fprintln(stderr, "usage: corpus <check|split|index|double|fetch-holdout|fetch-holdout-baseline|holdout-metric|check-holdout-metric|publish-holdout-metric|publish-recordings|publish-evidence> [flags]")
 		return 1
 	}
 	flags := flag.NewFlagSet("corpus "+args[0], flag.ContinueOnError)
@@ -58,7 +58,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		result, err = split(*dir, *training, *holdout)
 	case "index":
-		dir := flags.String("dir", "", "holdout scenario directory")
+		dir := flags.String("dir", "", "holdout scenario or baseline recording directory")
 		if err := parse(flags, args[1:], dir); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -77,7 +77,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		result, err = double(*a, *b, *file)
-	case "fetch-holdout", "publish-recordings", "publish-evidence":
+	case "holdout-metric", "check-holdout-metric":
+		if err := metricCommand(args[0], flags, args[1:]); err != nil {
+			fmt.Fprintf(stderr, "corpus %s: %v\n", args[0], err)
+			return 1
+		}
+		return 0
+	case "fetch-holdout", "fetch-holdout-baseline", "publish-holdout-metric", "publish-recordings", "publish-evidence":
 		if err := stateCommand(args[0], flags, args[1:], stdout); err != nil {
 			fmt.Fprintf(stderr, "corpus %s: %v\n", args[0], err)
 			return 1

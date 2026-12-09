@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	maxHoldoutFiles = 1000
-	maxScenarioSize = 64 << 10
-	maxIndexSize    = 256 << 10
-	MaxReportSize   = 1 << 20
+	maxHoldoutFiles          = 1000
+	maxScenarioSize          = 64 << 10
+	maxBaselineRecordingSize = 4 << 20
+	maxIndexSize             = 256 << 10
+	MaxReportSize            = 1 << 20
 
 	// GatewayAuditObject is the object name of the original gateway audit in a
 	// run-attempt recording directory.
@@ -49,24 +50,24 @@ var (
 	errEvidence       = errors.New("could not read the gateway evidence")
 )
 
-// HoldoutIndex is the content of corpus/<name>/holdout/scenarios/INDEX.json.
+// HoldoutIndex lists the scenario or baseline recording objects under its prefix.
 type HoldoutIndex struct {
 	Files []HoldoutFile `json:"files"`
 }
 
-// HoldoutFile names one scenario file relative to the index and its SHA-256.
+// HoldoutFile names a file relative to the index and its SHA-256.
 type HoldoutFile struct {
 	Path   string `json:"path"`
 	SHA256 string `json:"sha256"`
 }
 
-func (index HoldoutIndex) validate() error {
+func (index HoldoutIndex) validate(extension string) error {
 	if index.Files == nil || len(index.Files) > maxHoldoutFiles {
 		return errHoldoutIndex
 	}
 	seen := make(map[string]bool, len(index.Files))
 	for _, file := range index.Files {
-		stem, ok := strings.CutSuffix(file.Path, ".yaml")
+		stem, ok := strings.CutSuffix(file.Path, extension)
 		if !ok || !corpusFile.MatchString(stem) || !sha256Hex.MatchString(file.SHA256) || seen[file.Path] {
 			return errHoldoutIndex
 		}
@@ -75,8 +76,8 @@ func (index HoldoutIndex) validate() error {
 	return nil
 }
 
-// WriteHoldoutIndex writes INDEX.json for the YAML scenario files under dir in
-// the format DownloadHoldout reads. It returns the number of indexed files.
+// WriteHoldoutIndex writes INDEX.json for either YAML scenarios or JSONL
+// baseline recordings under dir. It returns the number of indexed files.
 func WriteHoldoutIndex(dir string) (int, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -84,11 +85,20 @@ func WriteHoldoutIndex(dir string) (int, error) {
 	}
 	defer root.Close()
 	index := HoldoutIndex{Files: []HoldoutFile{}}
+	extension := ".yaml"
 	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() || name == "INDEX.json" {
 			return err
 		}
+		limit := maxScenarioSize
+		if path.Ext(name) == ".jsonl" {
+			extension = ".jsonl"
+			limit = maxBaselineRecordingSize
+		}
 		if !entry.Type().IsRegular() {
+			if limit == maxBaselineRecordingSize {
+				return errRecordingFiles
+			}
 			return fmt.Errorf("%s: expected a regular file", name)
 		}
 		if len(index.Files) == maxHoldoutFiles {
@@ -96,15 +106,24 @@ func WriteHoldoutIndex(dir string) (int, error) {
 		}
 		f, err := root.Open(name)
 		if err != nil {
+			if limit == maxBaselineRecordingSize {
+				return errRecordingFiles
+			}
 			return err
 		}
 		defer f.Close()
-		data, err := io.ReadAll(io.LimitReader(f, maxScenarioSize+1))
+		data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
 		if err != nil {
+			if limit == maxBaselineRecordingSize {
+				return errRecordingFiles
+			}
 			return err
 		}
-		if len(data) > maxScenarioSize {
-			return fmt.Errorf("%s: larger than %d bytes", name, maxScenarioSize)
+		if len(data) > limit {
+			if limit == maxBaselineRecordingSize {
+				return fmt.Errorf("baseline recording is larger than %d bytes", limit)
+			}
+			return fmt.Errorf("%s: larger than %d bytes", name, limit)
 		}
 		index.Files = append(index.Files, HoldoutFile{Path: name, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))})
 		return nil
@@ -112,8 +131,8 @@ func WriteHoldoutIndex(dir string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := index.validate(); err != nil {
-		return 0, errors.New("holdout files must be <service>/<slug>.yaml")
+	if err := index.validate(extension); err != nil {
+		return 0, fmt.Errorf("holdout files must be <service>/<slug>%s", extension)
 	}
 	data, err := json.Marshal(index)
 	if err != nil {
@@ -134,7 +153,23 @@ func (s *Store) DownloadHoldout(ctx context.Context, name, dir string) error {
 	if !corpusName.MatchString(name) {
 		return errors.New("invalid corpus name")
 	}
-	prefix := "corpus/" + name + "/holdout/scenarios/"
+	return s.downloadHoldout(ctx, "corpus/"+name+"/holdout/scenarios/", dir, ".yaml", maxScenarioSize, errHoldoutFiles, errHoldoutOutput)
+}
+
+// DownloadHoldoutBaseline verifies the indexed recordings for one baseline
+// before writing them into a new local directory.
+func (s *Store) DownloadHoldoutBaseline(ctx context.Context, name, baseline, dir string) error {
+	if !corpusName.MatchString(name) {
+		return errors.New("invalid corpus name")
+	}
+	if !validBaseline(baseline) {
+		return errors.New("invalid holdout baseline date")
+	}
+	return s.downloadHoldout(ctx, "corpus/"+name+"/holdout/baseline/"+baseline+"/", dir, ".jsonl", maxBaselineRecordingSize,
+		errors.New("could not read and verify holdout baseline recordings"), errors.New("could not write holdout baseline recordings"))
+}
+
+func (s *Store) downloadHoldout(ctx context.Context, prefix, dir, extension string, maxFileSize int, readErr, writeErr error) error {
 	data, _, found, err := s.objects.getLimited(ctx, prefix+"INDEX.json", readAttempts, maxIndexSize, "read holdout index")
 	if err != nil || !found {
 		return errors.New("could not read holdout index")
@@ -142,27 +177,27 @@ func (s *Store) DownloadHoldout(ctx context.Context, name, dir string) error {
 	var index HoldoutIndex
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&index) != nil || !errors.Is(decoder.Decode(new(json.RawMessage)), io.EOF) || index.validate() != nil {
+	if decoder.Decode(&index) != nil || !errors.Is(decoder.Decode(new(json.RawMessage)), io.EOF) || index.validate(extension) != nil {
 		return errHoldoutIndex
 	}
 	if err := os.Mkdir(dir, 0o755); err != nil {
-		return errHoldoutOutput
+		return writeErr
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return errHoldoutOutput
+		return writeErr
 	}
 	defer root.Close()
 	for _, file := range index.Files {
-		data, _, found, err := s.objects.getLimited(ctx, prefix+file.Path, readAttempts, maxScenarioSize, "read holdout scenario")
+		data, _, found, err := s.objects.getLimited(ctx, prefix+file.Path, readAttempts, maxFileSize, "read holdout file")
 		if err != nil || !found || !strings.EqualFold(fmt.Sprintf("%x", sha256.Sum256(data)), file.SHA256) {
-			return errHoldoutFiles
+			return readErr
 		}
 		if err := root.MkdirAll(path.Dir(file.Path), 0o755); err != nil {
-			return errHoldoutOutput
+			return writeErr
 		}
 		if err := root.WriteFile(file.Path, data, 0o644); err != nil {
-			return errHoldoutOutput
+			return writeErr
 		}
 	}
 	return nil

@@ -29,6 +29,8 @@ workflow_file, verify_file = sys.argv[1:3]
 reflect_file = ".github/workflows/p0-reflect.yml"
 external_file = ".github/workflows/p0-external.yml"
 reconcile_file = ".github/workflows/p0-reconcile.yml"
+holdout_file = ".github/workflows/p0-holdout.yml"
+holdout_caller = "poc/caller/factory-holdout.yml"
 stage_jobs = {
     ".github/workflows/p0-run.yml": {"prepare", "start", "collect", "gate", "check", "record-probe"},
     ".github/workflows/p0-check-only.yml": {"gate", "check"},
@@ -117,7 +119,7 @@ if len(sys.argv) > 3:
 try:
     with open(workflow_file, encoding="utf-8") as stream:
         source = stream.read()
-        loader = (StrictLoader if workflow_file in (verify_file, reconcile_file) or workflow_file in stage_jobs else yaml.SafeLoader)(source)
+        loader = (StrictLoader if workflow_file in (verify_file, reconcile_file, holdout_file, holdout_caller) or workflow_file in stage_jobs else yaml.SafeLoader)(source)
         root = loader.get_single_node()
         workflow = loader.construct_document(root) if root is not None else None
 except (OSError, TypeError, ValueError, yaml.YAMLError):
@@ -151,6 +153,42 @@ if workflow_file == ".github/workflows/p0-run.yml":
     if uploads != [{"name": "p0-record", "path": "${{ runner.temp }}/record.json", "if-no-files-found": "error"},
                    {"name": "p0-check", "path": staged, "if-no-files-found": "error"}]:
         fail(workflow_file, "upload only the check record and the staged check files from job check")
+if workflow_file == holdout_file:
+    jobs = workflow.get("jobs")
+    permissions = {"build": {"contents": "read"}, "measure": {"id-token": "write"},
+                   "land": {"contents": "write"}}
+    if not isinstance(jobs, dict) or jobs.keys() != permissions.keys():
+        fail(workflow_file, "define only the build, measure and land jobs")
+    for name, allowed in permissions.items():
+        if not isinstance(jobs[name], dict) or jobs[name].get("permissions") != allowed:
+            fail(workflow_file, f"set only the pinned permissions for job {name}")
+    measure = jobs["measure"]
+    if (measure.get("needs") != "build" or measure.get("timeout-minutes") != 20 or
+            any(key in measure for key in ("container", "services", "continue-on-error"))):
+        fail(workflow_file, "run measure after build with a 20-minute timeout and no job containers")
+    if jobs["land"].get("needs") != "measure" or jobs["land"].get("if") != "inputs.land":
+        fail(workflow_file, "run land after measure only when inputs.land is true")
+    steps = measure.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+        fail(workflow_file, "define the measure steps as a list of mappings")
+    if measure.get("env") != {"CHECK_IMAGE": "golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0"}:
+        fail(workflow_file, "pin the measure image to the judge image digest")
+    for step in steps:
+        if step.get("name") == "Replay the holdout baseline" and set(step) != {"name", "run"}:
+            fail(workflow_file, "run the pinned replay step unconditionally with its default shell and environment")
+    actions = [step for step in steps if "uses" in step]
+    if (len(actions) != 2 or not str(actions[0]["uses"]).startswith("actions/download-artifact@") or
+            actions[0].get("with") != {"name": "holdout-tools", "path": "${{ runner.temp }}/holdout-tools"}):
+        fail(workflow_file, "download only holdout-tools and use no checkout in measure")
+    if (set(actions[1]) != {"uses", "with"} or not str(actions[1]["uses"]).startswith("actions/upload-artifact@") or
+            actions[1].get("with") != {"name": "holdout-metric", "path": "${{ runner.temp }}/holdout-metric.json",
+                                      "if-no-files-found": "error"}):
+        fail(workflow_file, "upload only the holdout metric file from measure")
+if workflow_file == holdout_caller:
+    jobs = workflow.get("jobs")
+    if (not isinstance(jobs, dict) or set(jobs) != {"holdout"} or
+            jobs["holdout"].get("permissions") != {"id-token": "write", "contents": "write"}):
+        fail(workflow_file, "grant only id-token: write and contents: write to the holdout caller")
 if workflow_file == reconcile_file:
     jobs = workflow.get("jobs")
     if not isinstance(jobs, dict) or set(jobs) != {"reconcile", "notify"}:
@@ -408,6 +446,8 @@ workflow_file, verify_file, lock_file, *workflow_files = ARGV
 reflect_file = ".github/workflows/p0-reflect.yml"
 external_file = ".github/workflows/p0-external.yml"
 reconcile_file = ".github/workflows/p0-reconcile.yml"
+holdout_file = ".github/workflows/p0-holdout.yml"
+holdout_caller = "poc/caller/factory-holdout.yml"
 stage_jobs = {
   ".github/workflows/p0-run.yml" => %w[prepare start collect gate check record-probe],
   ".github/workflows/p0-check-only.yml" => %w[gate check],
@@ -512,7 +552,7 @@ end
 
 begin
   source = File.read(workflow_file, encoding: "UTF-8")
-  if [verify_file, reconcile_file].include?(workflow_file) || stage_jobs.key?(workflow_file)
+  if [verify_file, reconcile_file, holdout_file, holdout_caller].include?(workflow_file) || stage_jobs.key?(workflow_file)
     root, loader = strict_yaml(source)
     workflow = loader.accept(root)
   else
@@ -553,6 +593,56 @@ if workflow_file == ".github/workflows/p0-run.yml"
   unless uploads == [{"name" => "p0-record", "path" => "${{ runner.temp }}/record.json", "if-no-files-found" => "error"},
                      {"name" => "p0-check", "path" => staged, "if-no-files-found" => "error"}]
     abort "#{workflow_file}: upload only the check record and the staged check files from job check"
+  end
+end
+if workflow_file == holdout_file
+  jobs = workflow["jobs"]
+  permissions = {"build" => {"contents" => "read"}, "measure" => {"id-token" => "write"},
+                 "land" => {"contents" => "write"}}
+  unless jobs.is_a?(Hash) && jobs.keys.sort == permissions.keys.sort
+    abort "#{workflow_file}: define only the build, measure and land jobs"
+  end
+  permissions.each do |name, allowed|
+    unless jobs[name].is_a?(Hash) && jobs[name]["permissions"] == allowed
+      abort "#{workflow_file}: set only the pinned permissions for job #{name}"
+    end
+  end
+  measure = jobs["measure"]
+  unless measure["needs"] == "build" && measure["timeout-minutes"] == 20 &&
+         (%w[container services continue-on-error] & measure.keys).empty?
+    abort "#{workflow_file}: run measure after build with a 20-minute timeout and no job containers"
+  end
+  unless jobs["land"]["needs"] == "measure" && jobs["land"]["if"] == "inputs.land"
+    abort "#{workflow_file}: run land after measure only when inputs.land is true"
+  end
+  steps = measure["steps"]
+  unless steps.is_a?(Array) && steps.all? { |step| step.is_a?(Hash) }
+    abort "#{workflow_file}: define the measure steps as a list of mappings"
+  end
+  unless measure["env"] == {"CHECK_IMAGE" => "golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0"}
+    abort "#{workflow_file}: pin the measure image to the judge image digest"
+  end
+  steps.each do |step|
+    if step["name"] == "Replay the holdout baseline" && step.keys.sort != %w[name run]
+      abort "#{workflow_file}: run the pinned replay step unconditionally with its default shell and environment"
+    end
+  end
+  actions = steps.select { |step| step.key?("uses") }
+  unless actions.size == 2 && actions[0]["uses"].to_s.start_with?("actions/download-artifact@") &&
+         actions[0]["with"] == {"name" => "holdout-tools", "path" => "${{ runner.temp }}/holdout-tools"}
+    abort "#{workflow_file}: download only holdout-tools and use no checkout in measure"
+  end
+  unless actions[1].keys.sort == %w[uses with] && actions[1]["uses"].to_s.start_with?("actions/upload-artifact@") &&
+         actions[1]["with"] == {"name" => "holdout-metric", "path" => "${{ runner.temp }}/holdout-metric.json",
+                               "if-no-files-found" => "error"}
+    abort "#{workflow_file}: upload only the holdout metric file from measure"
+  end
+end
+if workflow_file == holdout_caller
+  jobs = workflow["jobs"]
+  unless jobs.is_a?(Hash) && jobs.keys == ["holdout"] &&
+         jobs["holdout"]["permissions"] == {"id-token" => "write", "contents" => "write"}
+    abort "#{workflow_file}: grant only id-token: write and contents: write to the holdout caller"
   end
 end
 if workflow_file == reconcile_file
@@ -869,6 +959,8 @@ verify_lockfile=.github/workflows/verify-lockfile.yml
 reflect_workflow=.github/workflows/p0-reflect.yml
 external_workflow=.github/workflows/p0-external.yml
 external_caller=poc/caller/factory-p0-external.yml
+holdout_workflow=.github/workflows/p0-holdout.yml
+holdout_caller=poc/caller/factory-holdout.yml
 reconcile_workflow=.github/workflows/p0-reconcile.yml
 reconcile_caller=poc/caller/factory-reconcile.yml
 forbidden='(^|[^[:alnum:]_.-])(docker|make|go[[:space:]]+(test|run|generate))([^[:alnum:]_.-]|$)'
@@ -1522,6 +1614,25 @@ validate_external_staging() {
   done <<< "$script"
 }
 
+IFS= read -r -d '' holdout_replay_step <<'BASH' || true
+umask 077
+private="$RUNNER_TEMP/holdout-private"
+tools="$RUNNER_TEMP/holdout-tools"
+mkdir "$private/sock"
+# emubox mounts only the binary and socket directories and disables networking and logging.
+if ! "$tools/replay" -mode holdout -scenarios "$private/scenarios" -recordings "$private/recordings" \
+  -policy "$tools/policy.yaml" -emulator "$tools/emubox" -emulator-socket-dir "$private/sock" \
+  -emulator-arg -image -emulator-arg "$CHECK_IMAGE" \
+  -emulator-arg -binary-dir -emulator-arg "$tools/product" \
+  -emulator-arg -label -emulator-arg "holdout-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+  -emulator-arg -socket-root -emulator-arg "$private/sock" -emulator-arg -- \
+  -emulator-arg -project-number -emulator-arg example-project=123456789012 \
+  -out "$private/summary.json" >/dev/null 2>&1; then
+  printf 'holdout replay failed\n' >&2
+  exit 1
+fi
+BASH
+
 validate_workflow() {
   local record name= oidc empty contents_read actions recovery_permissions reconcile_caller_permissions uses locked persist repository factory pinned_go
   local contents_write contents_write_only oidc_contents_read caller_read caller_write issues_write issues_only
@@ -1530,7 +1641,7 @@ validate_workflow() {
   local verify_job=0 verify_checkout=0 verify_runs=0
   local external_clients=0 external_recorders=0 external_creates=0 external_connects=0
   local external_network_creates=0 external_network_inspects=0 external_audit_copies=0 external_pinned=0
-  local run_check_pinned=0 run_pinned
+  local run_check_pinned=0 run_pinned holdout_replays=0
   while IFS= read -r -d '' record; do
     case $record in
       workflow)
@@ -1576,7 +1687,7 @@ validate_workflow() {
         esac
         if [[ $oidc == 1 ]]; then
           case "$file:$name" in
-            .github/workflows/p0-run.yml:start|.github/workflows/p0-run.yml:collect|            .github/workflows/p0-auth-check.yml:auth-check|.github/workflows/p0-recover.yml:recover|            "$external_workflow":external|"$external_workflow":record|            .github/workflows/p0-run.yml:gate|.github/workflows/p0-run.yml:record|            .github/workflows/p0-check-only.yml:gate|.github/workflows/p0-check-only.yml:record|            "$reflect_workflow":gate|"$reflect_workflow":record|            poc/caller/factory-p0.yml:run|poc/caller/factory-p0.yml:reflect|            poc/caller/factory-p0-check.yml:check|poc/caller/factory-p0-auth.yml:auth|            poc/caller/factory-p0-recover.yml:recover|"$external_caller":external|"$reconcile_workflow":reconcile|"$reconcile_caller":reconcile) ;;
+            .github/workflows/p0-run.yml:start|.github/workflows/p0-run.yml:collect|            .github/workflows/p0-auth-check.yml:auth-check|.github/workflows/p0-recover.yml:recover|            "$external_workflow":external|"$external_workflow":record|            .github/workflows/p0-run.yml:gate|.github/workflows/p0-run.yml:record|            .github/workflows/p0-check-only.yml:gate|.github/workflows/p0-check-only.yml:record|            "$reflect_workflow":gate|"$reflect_workflow":record|            poc/caller/factory-p0.yml:run|poc/caller/factory-p0.yml:reflect|            poc/caller/factory-p0-check.yml:check|poc/caller/factory-p0-auth.yml:auth|            poc/caller/factory-p0-recover.yml:recover|"$external_caller":external|"$reconcile_workflow":reconcile|"$reconcile_caller":reconcile|"$holdout_workflow":measure|"$holdout_caller":holdout) ;;
             *) fail "remove id-token: write from job $name" ;;
           esac
         fi
@@ -1585,9 +1696,9 @@ validate_workflow() {
             [[ $oidc_contents_read == 1 ]] || fail "set permissions for job $name to id-token: write and contents: read only" ;;
           "$reflect_workflow":reflect)
             [[ $contents_write_only == 1 ]] || fail "set permissions for job $name to contents: write only" ;;
-          poc/caller/factory-p0.yml:reflect) ;;
+          poc/caller/factory-p0.yml:reflect|"$holdout_workflow":land|"$holdout_caller":holdout) ;;
           *)
-            [[ $contents_write == 0 ]] || fail "grant contents: write only to the reflect workflow and its caller" ;;
+            [[ $contents_write == 0 ]] || fail "grant contents: write only to reflect, holdout landing, and their callers" ;;
         esac
         step_number=0
         checked_ref=0
@@ -1606,6 +1717,8 @@ validate_workflow() {
         if [[ -n $uses && ! $uses =~ $pinned ]]; then
           # The caller templates are pinned when installed in the product repository.
           if [[ $file:$name == "$reconcile_caller":reconcile && $uses == toshi0607/agent-factory/.github/workflows/p0-reconcile.yml@FACTORY_SHA ]]; then
+            :
+          elif [[ $file:$name == "$holdout_caller":holdout && $uses == toshi0607/agent-factory/.github/workflows/p0-holdout.yml@FACTORY_SHA ]]; then
             :
           elif [[ $file != poc/caller/* || ! $uses =~ ^toshi0607/agent-factory/\.github/workflows/p0-(run|auth-check|check-only|recover|reflect|external)\.yml@FACTORY_SHA$ ]]; then
             fail "pin the reusable workflow for job $name to a full commit SHA"
@@ -1724,11 +1837,20 @@ validate_workflow() {
             validate_external_staging "$step_name" "$script"
           fi
         fi
+        if [[ $file:$name == "$holdout_workflow":measure && $step_name == 'Replay the holdout baseline' ]]; then
+          [[ $script == "$holdout_replay_step" ]] ||
+            fail 'use the pinned holdout replay command with stdout and stderr redirected'
+          ((++holdout_replays))
+        fi
         if [[ $oidc == 1 || $issues_only == 1 || $file == "$reflect_workflow" ]]; then
           script=${script//$'\\\n'/}
           privileged_forbidden=$forbidden
           if [[ $file == "$external_workflow" && $name == external ]]; then
             privileged_forbidden=$forbidden_external
+          fi
+          if [[ $file:$name == "$holdout_workflow":measure && $step_name == 'Pull the check image' &&
+                $script == 'docker pull "$CHECK_IMAGE"' ]]; then
+            continue
           fi
           if [[ $script =~ $privileged_forbidden || $script =~ (^|[^[:alnum:]_.-])go[[:space:]]+-C ]]; then
             fail "move product build and execution commands out of privileged job $name"
@@ -1763,6 +1885,9 @@ validate_workflow() {
   fi
   if [[ $file == .github/workflows/p0-run.yml ]]; then
     [[ $run_check_pinned == 2 ]] || fail "define each pinned checkpatch and staging step once in job check"
+  fi
+  if [[ $file == "$holdout_workflow" ]]; then
+    [[ $holdout_replays == 1 ]] || fail 'define the pinned holdout replay step once in measure'
   fi
   if [[ $file == "$verify_lockfile" ]]; then
     [[ $verify_job == 1 ]] || fail 'define exactly one job'

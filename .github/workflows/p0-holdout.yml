@@ -1,0 +1,280 @@
+name: Measure P0 holdout
+
+on:
+  workflow_call:
+    inputs:
+      factory_ref:
+        required: true
+        type: string
+      gcp_wif_provider:
+        required: true
+        type: string
+      gcp_holdout_service_account:
+        required: true
+        type: string
+      state_bucket:
+        required: true
+        type: string
+      corpus_name:
+        required: true
+        type: string
+      baseline:
+        required: true
+        type: string
+      land:
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Validate factory ref
+        shell: bash
+        env:
+          FACTORY_REF: ${{ inputs.factory_ref }}
+        run: |
+          if [[ ! "$FACTORY_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'factory_ref must be a full lowercase commit SHA\n' >&2
+            exit 1
+          fi
+      - name: Validate baseline date
+        shell: bash
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          if [[ ! "$BASELINE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ||
+                "$(date -u -d "$BASELINE" +%F 2>/dev/null)" != "$BASELINE" ]]; then
+            printf 'baseline must be a valid YYYY-MM-DD date\n' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: product
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: toshi0607/agent-factory
+          ref: ${{ inputs.factory_ref }}
+          path: factory
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.26.11'
+          check-latest: false
+          cache: false
+      - name: Build the product emulator
+        working-directory: product
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+          GOENV: 'off'
+          GOTOOLCHAIN: local
+          GOWORK: 'off'
+          PRODUCT_COMMIT: ${{ github.sha }}
+        run: |
+          tools="$RUNNER_TEMP/holdout-tools"
+          [[ "$PRODUCT_COMMIT" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$PRODUCT_COMMIT" ]]
+          mkdir "$tools"
+          mkdir "$tools/product"
+          go build -buildvcs=false -o "$tools/product/emulator" ./cmd/google-cloud-emulator
+          printf '%s\n' "$PRODUCT_COMMIT" > "$tools/product-commit.txt"
+      - name: Build the factory tools
+        working-directory: factory
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: |
+          go build -o "$RUNNER_TEMP/holdout-tools/replay" ./cmd/replay
+          go build -o "$RUNNER_TEMP/holdout-tools/emubox" ./cmd/emubox
+          go build -o "$RUNNER_TEMP/holdout-tools/corpus" ./cmd/corpus
+          cp -- policy/google-cloud-emulator.yaml "$RUNNER_TEMP/holdout-tools/policy.yaml"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: holdout-tools
+          path: ${{ runner.temp }}/holdout-tools
+          if-no-files-found: error
+
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+    env:
+      CHECK_IMAGE: golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: holdout-tools
+          path: ${{ runner.temp }}/holdout-tools
+      - name: Pull the check image
+        run: docker pull "$CHECK_IMAGE"
+      - name: Download holdout inputs
+        env:
+          CORPUS_NAME: ${{ inputs.corpus_name }}
+          BASELINE: ${{ inputs.baseline }}
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_holdout_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+        run: |
+          umask 077
+          private="$RUNNER_TEMP/holdout-private"
+          tools="$RUNNER_TEMP/holdout-tools"
+          mkdir "$private"
+          chmod +x "$tools/corpus" "$tools/replay" "$tools/emubox" "$tools/product/emulator"
+          "$tools/corpus" fetch-holdout -corpus-name "$CORPUS_NAME" -dir "$private/scenarios"
+          "$tools/corpus" fetch-holdout-baseline -corpus-name "$CORPUS_NAME" -baseline "$BASELINE" -dir "$private/recordings"
+      - name: Replay the holdout baseline
+        run: |
+          umask 077
+          private="$RUNNER_TEMP/holdout-private"
+          tools="$RUNNER_TEMP/holdout-tools"
+          mkdir "$private/sock"
+          # emubox mounts only the binary and socket directories and disables networking and logging.
+          if ! "$tools/replay" -mode holdout -scenarios "$private/scenarios" -recordings "$private/recordings" \
+            -policy "$tools/policy.yaml" -emulator "$tools/emubox" -emulator-socket-dir "$private/sock" \
+            -emulator-arg -image -emulator-arg "$CHECK_IMAGE" \
+            -emulator-arg -binary-dir -emulator-arg "$tools/product" \
+            -emulator-arg -label -emulator-arg "holdout-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            -emulator-arg -socket-root -emulator-arg "$private/sock" -emulator-arg -- \
+            -emulator-arg -project-number -emulator-arg example-project=123456789012 \
+            -out "$private/summary.json" >/dev/null 2>&1; then
+            printf 'holdout replay failed\n' >&2
+            exit 1
+          fi
+      - name: Write the holdout metric
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          tools="$RUNNER_TEMP/holdout-tools"
+          "$tools/corpus" holdout-metric -summary "$RUNNER_TEMP/holdout-private/summary.json" \
+            -product-commit "$(cat -- "$tools/product-commit.txt")" -baseline "$BASELINE" \
+            -time "$(date -u +%FT%TZ)" -out "$RUNNER_TEMP/holdout-metric.json"
+      - name: Publish the holdout metric
+        env:
+          CORPUS_NAME: ${{ inputs.corpus_name }}
+          FACTORY_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
+          FACTORY_GCP_SERVICE_ACCOUNT: ${{ inputs.gcp_holdout_service_account }}
+          FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
+        run: |
+          "$RUNNER_TEMP/holdout-tools/corpus" publish-holdout-metric -corpus-name "$CORPUS_NAME" \
+            -file "$RUNNER_TEMP/holdout-metric.json"
+      - name: Summarize the holdout metric
+        run: cat -- "$RUNNER_TEMP/holdout-metric.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: holdout-metric
+          path: ${{ runner.temp }}/holdout-metric.json
+          if-no-files-found: error
+      - name: Remove private holdout files
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/holdout-private"
+
+  land:
+    needs: measure
+    if: inputs.land
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: holdout-tools
+          path: ${{ runner.temp }}/holdout-tools
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: holdout-metric
+          path: ${{ runner.temp }}/holdout-metric
+      - name: Validate the holdout metric
+        run: |
+          corpus="$RUNNER_TEMP/holdout-tools/corpus"
+          chmod +x "$corpus"
+          "$corpus" check-holdout-metric -file "$RUNNER_TEMP/holdout-metric/holdout-metric.json"
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Append and push the holdout metric
+        shell: bash
+        working-directory: product
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GIT_CONFIG_COUNT: '3'
+          GIT_CONFIG_KEY_0: http.https://github.com/.extraheader
+          GIT_CONFIG_KEY_1: core.hooksPath
+          GIT_CONFIG_VALUE_1: /dev/null
+          GIT_CONFIG_KEY_2: commit.gpgsign
+          GIT_CONFIG_VALUE_2: 'false'
+        run: |
+          set -euo pipefail
+          credential="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          printf '::add-mask::%s\n' "$credential"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $credential"
+          printf '::add-mask::%s\n' "$GIT_CONFIG_VALUE_0"
+          unset GITHUB_TOKEN
+
+          target="refs/heads/$DEFAULT_BRANCH"
+          git check-ref-format "$target"
+          path=metrics/holdout.jsonl
+          file="$RUNNER_TEMP/holdout-metric/holdout-metric.json"
+          baseline="$(jq -r .baseline "$file")"
+          commit="$(jq -r .product_commit "$file")"
+          message="metrics: holdout measurement $baseline at ${commit:0:7}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          clean_tree() {
+            if [[ -n "$(git status --porcelain --untracked-files=all)" ]]; then
+              printf 'holdout metric requires a clean product checkout\n' >&2
+              exit 1
+            fi
+          }
+          append_metric() {
+            clean_tree
+            [[ ! -L metrics && ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]]
+            mkdir -p metrics
+            if [[ -s "$path" && "$(tail -c 1 -- "$path" | wc -l)" -eq 0 ]]; then
+              printf '\n' >> "$path"
+            fi
+            printf '%s\n' "$(cat -- "$file")" >> "$path"
+            git add -- "$path"
+            [[ "$(git diff --cached --name-only)" == "$path" ]]
+            git diff --quiet
+            [[ -z "$(git ls-files --others --exclude-standard)" ]]
+            git commit -m "$message"
+          }
+          append_metric
+          for attempt in 1 2 3; do
+            clean_tree
+            [[ "$(git diff --name-only HEAD^ HEAD)" == "$path" ]]
+            if git push origin "HEAD:$target" >/dev/null 2>&1; then
+              exit 0
+            fi
+            if (( attempt == 3 )); then
+              break
+            fi
+            git fetch --no-tags origin "$target"
+            if ! git rebase FETCH_HEAD >/dev/null 2>&1; then
+              # Another append can conflict at EOF. Reapply this line to the fetched file.
+              [[ "$(git diff --name-only --diff-filter=U)" == "$path" ]]
+              git rebase --abort
+              clean_tree
+              git switch --detach FETCH_HEAD
+              append_metric
+            fi
+          done
+          printf 'could not push holdout metric\n' >&2
+          exit 1

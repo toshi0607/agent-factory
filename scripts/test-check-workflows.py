@@ -1,4 +1,4 @@
-"""Offline regression tests for the external-call and reconciliation workflows."""
+"""Offline regression tests for factory workflows."""
 
 import hashlib
 import json
@@ -17,6 +17,7 @@ RECONCILE_WORKFLOW = Path(".github/workflows/p0-reconcile.yml")
 RUN_WORKFLOW = Path(".github/workflows/p0-run.yml")
 CHECK_WORKFLOW = Path(".github/workflows/p0-check-only.yml")
 REFLECT_WORKFLOW = Path(".github/workflows/p0-reflect.yml")
+HOLDOUT_WORKFLOW = Path(".github/workflows/p0-holdout.yml")
 AUDIT_WORKFLOWS = (RUN_WORKFLOW, CHECK_WORKFLOW, WORKFLOW, REFLECT_WORKFLOW)
 GUARD = "always() && steps.reserve.outputs.reserved == 'true'"
 SETTLE = "Settle the reservation"
@@ -327,6 +328,102 @@ def check_parsers(source, temp):
             if expected:
                 assert run.stderr.startswith(f"{RECONCILE_WORKFLOW}:"), (name, parser, run.stderr)
         print(name, *codes, sep="\t")
+
+    holdout = (ROOT / HOLDOUT_WORKFLOW).read_text()
+    for name, before, after, message in (
+        ("holdout top-level permissions", "permissions: {}", "permissions: read-all", "set top-level permissions to {}"),
+        ("holdout build can write", "      contents: read", "      contents: write", "pinned permissions for job build"),
+        ("holdout measure can write", "      id-token: write", "      id-token: write\n      contents: write",
+         "pinned permissions for job measure"),
+        ("holdout land can mint OIDC tokens", "      contents: write", "      contents: write\n      id-token: write",
+         "pinned permissions for job land"),
+        ("holdout replay exposes stderr", '-out "$private/summary.json" >/dev/null 2>&1; then',
+         '-out "$private/summary.json" >/dev/null; then', "pinned holdout replay command"),
+        ("holdout replay uses training mode", "-mode holdout", "-mode training", "pinned holdout replay command"),
+        ("holdout has an unpinned image", "CHECK_IMAGE: golang:1.26.11-bookworm@sha256:",
+         "CHECK_IMAGE: image:latest #", "pin the measure image"),
+        ("holdout uploads private files", "path: ${{ runner.temp }}/holdout-metric.json",
+         "path: ${{ runner.temp }}/holdout-private", "upload only the holdout metric file"),
+    ):
+        (temp / HOLDOUT_WORKFLOW).write_text(replace(holdout, before, after))
+        codes = []
+        for parser, env in zip(("Python", "Ruby"), envs):
+            run = subprocess.run(["bash", "scripts/check-workflows.sh"], cwd=temp, env=env, capture_output=True, text=True)
+            codes.append(run.returncode)
+            assert run.returncode == 1 and run.stderr.startswith(f"{HOLDOUT_WORKFLOW}:"), (name, parser, run.stderr)
+            assert message in run.stderr, (name, parser, run.stderr)
+        print(name, *codes, sep="\t")
+    (temp / HOLDOUT_WORKFLOW).write_text(holdout)
+
+
+def check_holdout_steps(temp):
+    workflow = yaml.safe_load((ROOT / HOLDOUT_WORKFLOW).read_text())
+    jobs = workflow["jobs"]
+    for job in jobs.values():
+        for step in job["steps"]:
+            if "run" in step:
+                subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
+
+    runner = temp / "holdout-runner"
+    tools = runner / "holdout-tools"
+    private = runner / "holdout-private"
+    tools.mkdir(parents=True)
+    private.mkdir()
+    replay = tools / "replay"
+    replay.write_text("""#!/bin/bash
+[[ $1 == -mode && $2 == holdout ]] || exit 9
+printf 'private stdout\\n'
+printf 'private stderr\\n' >&2
+exit "$STUB_STATUS"
+""")
+    replay.chmod(0o755)
+    steps = {step.get("name"): step.get("run") for step in jobs["measure"]["steps"]}
+    env = dict(os.environ, RUNNER_TEMP=str(runner), GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1", CHECK_IMAGE="stub")
+    for status, expected, stderr in (("0", 0, ""), ("2", 1, "holdout replay failed\n")):
+        run = subprocess.run(["bash", "-e", "-c", steps["Replay the holdout baseline"]],
+                             env=dict(env, STUB_STATUS=status), capture_output=True, text=True)
+        assert (run.returncode, run.stdout, run.stderr) == (expected, "", stderr), run
+        (private / "sock").rmdir()
+    subprocess.run(["bash", "-e", "-c", steps["Remove private holdout files"]], env=env, check=True)
+    assert not private.exists()
+
+    def git(directory, *args):
+        return subprocess.run(["git", "-C", str(directory), *args], check=True, capture_output=True, text=True).stdout
+
+    remote, product, other = (temp / name for name in ("holdout-remote", "holdout-product", "holdout-other"))
+    git(temp, "init", "--bare", "--initial-branch=main", str(remote))
+    git(temp, "clone", str(remote), str(other))
+    git(other, "checkout", "-b", "main")
+    git(other, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-m", "initial")
+    git(other, "push", "origin", "main")
+    git(temp, "clone", str(remote), str(product))
+
+    metric = dict(time="2026-12-07T03:17:00Z", product_commit="a" * 40, baseline="2026-12-01",
+                  scenarios=3, steps=4, matching_steps=3, match_rate=0.75)
+    metrics_path = Path("metrics/holdout.jsonl")
+    (other / metrics_path).parent.mkdir()
+    previous = json.dumps(dict(metric, product_commit="b" * 40)) + "\n"
+    (other / metrics_path).write_text(previous)
+    git(other, "add", "--", str(metrics_path))
+    git(other, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "concurrent measurement")
+    git(other, "push", "origin", "main")
+
+    artifact = runner / "holdout-metric" / "holdout-metric.json"
+    artifact.parent.mkdir()
+    line = json.dumps(metric) + "\n"
+    artifact.write_text(line)
+    land = next(step for step in jobs["land"]["steps"] if step.get("name") == "Append and push the holdout metric")
+    land_env = {key: value for key, value in land["env"].items() if not value.startswith("${{")}
+    run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", land["run"]], cwd=product,
+                         env=dict(env, **land_env, GITHUB_TOKEN="stub", DEFAULT_BRANCH="main"),
+                         capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert git(remote, "show", f"main:{metrics_path}") == previous + line
+    assert git(remote, "log", "-1", "--format=%an%n%B", "main").strip() == (
+        "github-actions[bot]\nmetrics: holdout measurement 2026-12-01 at aaaaaaa"
+    )
+    assert git(remote, "diff", "--name-only", "main^", "main").strip() == str(metrics_path)
+    print("holdout run blocks: passed (stubbed replay and concurrent local pushes)")
 
 
 def check_run_steps(source, temp):
@@ -787,3 +884,4 @@ if __name__ == "__main__":
         check_audit_notifications(temp)
         check_reconcile_steps(temp)
         check_ticket_steps(temp)
+        check_holdout_steps(temp)

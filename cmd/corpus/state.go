@@ -16,19 +16,27 @@ import (
 
 func stateCommand(command string, flags *flag.FlagSet, args []string, stdout io.Writer) error {
 	name := flags.String("corpus-name", "", "corpus name in the state bucket")
-	var dir, set, pass, reportPath, auditPath, reconcilePath *string
+	var dir, set, pass, reportPath, auditPath, reconcilePath, baseline, metricPath *string
 	required := []*string{name}
-	if command != "publish-evidence" {
+	switch command {
+	case "fetch-holdout", "fetch-holdout-baseline", "publish-recordings":
 		dir = flags.String("dir", "", "local scenario or recording directory")
 		required = append(required, dir)
 	}
-	if command != "fetch-holdout" {
+	switch command {
+	case "publish-recordings", "publish-evidence":
 		set = flags.String("scenario-set", "", "training or holdout")
 		pass = flags.String("pass", "", "recording pass")
 		auditPath = flags.String("gateway-audit", "", "original gateway audit file")
 		required = append(required, set, pass, auditPath)
 	}
 	switch command {
+	case "fetch-holdout-baseline":
+		baseline = flags.String("baseline", "", "baseline date (YYYY-MM-DD)")
+		required = append(required, baseline)
+	case "publish-holdout-metric":
+		metricPath = flags.String("file", "", "holdout metric file")
+		required = append(required, metricPath)
 	case "publish-recordings":
 		reportPath = flags.String("report", "", "recorder report JSON file")
 		required = append(required, reportPath)
@@ -53,6 +61,10 @@ func stateCommand(command string, flags *flag.FlagSet, args []string, stdout io.
 	switch command {
 	case "fetch-holdout":
 		return store.DownloadHoldout(ctx, *name, *dir)
+	case "fetch-holdout-baseline":
+		return store.DownloadHoldoutBaseline(ctx, *name, *baseline, *dir)
+	case "publish-holdout-metric":
+		return store.PublishHoldoutMetric(ctx, *name, *metricPath)
 	case "publish-evidence":
 		n, err = store.PublishEvidence(ctx, *name, *set, *pass, *auditPath, *reconcilePath)
 	default:

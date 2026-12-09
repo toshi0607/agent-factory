@@ -1,0 +1,29 @@
+name: Measure Agent Factory holdout
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      land:
+        description: Append the metric to the default branch
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  holdout:
+    permissions:
+      id-token: write
+      contents: write
+    # Replace both FACTORY_SHA placeholders with the same factory commit SHA.
+    uses: toshi0607/agent-factory/.github/workflows/p0-holdout.yml@FACTORY_SHA
+    with:
+      factory_ref: FACTORY_SHA
+      gcp_wif_provider: ${{ vars.FACTORY_GCP_WIF_PROVIDER }}
+      gcp_holdout_service_account: ${{ vars.FACTORY_GCP_HOLDOUT_SERVICE_ACCOUNT }}
+      state_bucket: ${{ vars.FACTORY_STATE_BUCKET }}
+      corpus_name: google-cloud-emulator
+      baseline: ${{ vars.FACTORY_HOLDOUT_BASELINE }}
+      land: ${{ github.event_name != 'workflow_dispatch' || inputs.land }}
