@@ -29,8 +29,12 @@ func TestClose(t *testing.T) {
 			moved: []string{"a.md"}, wantClosed: map[string]string{"a.md": alpha},
 		},
 		{
-			name: "conflicting target", keys: []string{"alpha", "zebra"}, closed: map[string]string{"z.md": "different"},
-			wantClosed: map[string]string{"z.md": "different"}, fail: true,
+			name: "reopened target is replaced", keys: []string{"alpha", "zebra"}, closed: map[string]string{"z.md": "earlier closure"},
+			moved: []string{"a.md", "z.md"}, wantClosed: map[string]string{"a.md": alpha, "z.md": zebra},
+		},
+		{
+			name: "non-regular target", keys: []string{"zebra"}, closed: map[string]string{"z.md/inner": "directory"},
+			wantClosed: map[string]string{"z.md": "<directory>"}, fail: true,
 		},
 		{name: "unknown key", keys: []string{"unused"}, wantClosed: map[string]string{}},
 	} {
@@ -82,6 +86,10 @@ func readTickets(t *testing.T, dir string) map[string]string {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
+		if entry.IsDir() {
+			got[entry.Name()] = "<directory>"
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			t.Fatal(err)
@@ -89,4 +97,27 @@ func readTickets(t *testing.T, dir string) map[string]string {
 		got[entry.Name()] = string(data)
 	}
 	return got
+}
+
+func TestReadOpen(t *testing.T) {
+	dir := t.TempDir()
+	const doc = "---\nkey: \"widgets|GetWidget|OK->UNIMPLEMENTED|\"\norigin: recording-diff\nscenarios:\n  - {name: widgets/fixture-read, step: \"1\"}\n---\nbody\n"
+	const definition = "---\nkey: widgets|definition\norigin: definition\n---\n"
+	for name, content := range map[string]string{"a.md": doc, "b.md": definition} {
+		path := filepath.Join(dir, "open", name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := ReadOpen(dir)
+	want := []Info{
+		{"a.md", "widgets|GetWidget|OK->UNIMPLEMENTED|", "recording-diff", []Occurrence{{"widgets/fixture-read", "1"}}},
+		{"b.md", "widgets|definition", "definition", nil},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("ReadOpen = %+v, %v", got, err)
+	}
 }

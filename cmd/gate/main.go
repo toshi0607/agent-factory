@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,11 +16,25 @@ import (
 	"github.com/toshi0607/agent-factory/internal/ticket"
 )
 
-const usage = "usage: gate -ticket-key <key> -before-steps <file> -after-steps <file> -after-metrics <file> -issues <dir> -scenarios <dir> -handlers <dir> -metrics-file <file> -work-id <id> -base-commit <sha> -now <RFC3339> -out <verdict.json>"
+const usage = "usage: gate -ticket-key <key> -before-steps <file> -after-steps <file> -after-metrics <file> -issues <dir> -before-issues <dir> -base-issues <dir> -scenarios <dir> -handlers <dir> -base-handlers <dir> -metrics-file <file> -work-id <id> -base-commit <sha> -now <RFC3339> -out <verdict.json>"
+
+// recordingDiff is the origin of tickets that replay writes and gate may close.
+const recordingDiff = "recording-diff"
 
 type options struct {
-	key, before, after, afterMetrics, issues, scenarios, handlers, metrics, workID, base, now, out string
+	key, before, after, afterMetrics, issues, beforeIssues, baseIssues string
+	scenarios, handlers, baseHandlers, metrics, workID, base, now, out string
 }
+
+// fixedError is a tool error whose message gate prints verbatim.
+type fixedError string
+
+func (e fixedError) Error() string { return string(e) }
+
+const (
+	errNotReproduced = fixedError("gate: base emulator does not reproduce the ticket")
+	errBaseDisagrees = fixedError("gate: base replay disagrees with committed tickets")
+)
 
 type verdict struct {
 	Pass           bool         `json:"pass"`
@@ -30,6 +45,7 @@ type verdict struct {
 	MatchingAfter  int          `json:"matching_after"`
 	Steps          int          `json:"steps"`
 	Closed         []string     `json:"closed"`
+	Reclosed       []string     `json:"reclosed"`
 	Opened         []string     `json:"opened"`
 }
 
@@ -59,6 +75,10 @@ func run(args []string, _ io.Writer, stderr io.Writer) int {
 		return 1
 	}
 	code, err := evaluate(opts)
+	if fixed, ok := errors.AsType[fixedError](err); ok {
+		fmt.Fprintln(stderr, fixed)
+		return 2
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "gate: tool error")
 		return 2
@@ -78,8 +98,11 @@ func parseOptions(args []string) (options, bool) {
 	flags.StringVar(&opts.after, "after-steps", "", "after step results")
 	flags.StringVar(&opts.afterMetrics, "after-metrics", "", "after training metrics")
 	flags.StringVar(&opts.issues, "issues", "", "issue directory")
+	flags.StringVar(&opts.beforeIssues, "before-issues", "", "issue directory written by the before replay")
+	flags.StringVar(&opts.baseIssues, "base-issues", "", "committed issue directory of the base tree")
 	flags.StringVar(&opts.scenarios, "scenarios", "", "training scenario directory")
 	flags.StringVar(&opts.handlers, "handlers", "", "handler source directory")
+	flags.StringVar(&opts.baseHandlers, "base-handlers", "", "handler source directory of the base tree")
 	flags.StringVar(&opts.metrics, "metrics-file", "", "metrics JSONL file")
 	flags.StringVar(&opts.workID, "work-id", "", "work identifier")
 	flags.StringVar(&opts.base, "base-commit", "", "base commit SHA")
@@ -107,20 +130,25 @@ func distinctOutputs(opts options) bool {
 			return false
 		}
 	}
-	issues, err := filepath.Abs(opts.issues)
-	if err != nil {
-		return false
+	for _, dir := range []string{opts.issues, opts.beforeIssues, opts.baseIssues} {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return false
+		}
+		rel, err := filepath.Rel(abs, out)
+		if err != nil || !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			return false
+		}
 	}
-	rel, err := filepath.Rel(issues, out)
-	return err == nil && strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+	return true
 }
 
 func evaluate(opts options) (int, error) {
-	before, err := readSteps(opts.before)
+	before, _, err := readSteps(opts.before)
 	if err != nil {
 		return 2, err
 	}
-	after, err := readSteps(opts.after)
+	after, outcomes, err := readSteps(opts.after)
 	if err != nil {
 		return 2, err
 	}
@@ -138,13 +166,28 @@ func evaluate(opts options) (int, error) {
 	if len(report.ToolErrors) == 0 && !report.matchesOpen(open) {
 		return 2, errors.New("ticket metrics disagree with open tickets")
 	}
-	hits, err := scanHandlers(opts.scenarios, opts.handlers)
+	targetSteps, err := checkBaseRun(opts)
+	if err != nil {
+		return 2, err
+	}
+	afterInfo, err := ticket.ReadOpen(opts.issues)
+	if err != nil {
+		return 2, err
+	}
+	hits, err := scanHandlers(opts.scenarios, opts.handlers, opts.baseHandlers)
 	if err != nil {
 		return 2, err
 	}
 	v, pending := compareRuns(before, after, report, opts.key, hits)
+	if !ticketStepsSame(targetSteps, after, outcomes) {
+		v.Reasons = insertReason(v.Reasons, "ticket-step-outcome")
+		v.Pass = false
+	}
 	if v.Pass {
-		v.Closed = report.Tickets.Stale
+		v.Closed, v.Reclosed, err = closable(opts.issues, afterInfo, report.Tickets.Stale)
+		if err != nil {
+			return 2, err
+		}
 	}
 	staged, err := stageOutput(opts.out, func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(v)
@@ -172,7 +215,7 @@ func evaluate(opts options) (int, error) {
 func compareRuns(before, after stepResults, report afterMetrics, key string, hits []sourceLine) (verdict, int) {
 	v := verdict{
 		Reasons: []string{}, Regressed: []stepID{}, CorpusText: hits, Steps: len(after),
-		Closed: []string{}, Opened: append([]string{}, report.Tickets.Opened...),
+		Closed: []string{}, Reclosed: []string{}, Opened: append([]string{}, report.Tickets.Opened...),
 	}
 	if len(report.ToolErrors) != 0 {
 		v.Reasons = append(v.Reasons, "tool-errors")
@@ -210,4 +253,96 @@ func compareRuns(before, after stepResults, report afterMetrics, key string, hit
 	}
 	v.Pass = len(v.Reasons) == 0
 	return v, pending
+}
+
+// checkBaseRun requires the before replay to reproduce exactly the committed
+// recording-diff tickets, including the target, and returns the target's steps.
+func checkBaseRun(opts options) ([]stepID, error) {
+	before, err := ticket.ReadOpen(opts.beforeIssues)
+	if err != nil {
+		return nil, err
+	}
+	committed, err := ticket.ReadOpen(opts.baseIssues)
+	if err != nil {
+		return nil, err
+	}
+	var steps []stepID
+	produced := map[string]bool{}
+	for _, info := range before {
+		if info.Origin != recordingDiff {
+			continue
+		}
+		produced[info.Key] = true
+		if info.Key == opts.key {
+			for _, occ := range info.Scenarios {
+				steps = append(steps, stepID{occ.Name, occ.Step})
+			}
+		}
+	}
+	if !produced[opts.key] || len(steps) == 0 {
+		return nil, errNotReproduced
+	}
+	expected := map[string]bool{}
+	for _, info := range committed {
+		if info.Origin == recordingDiff {
+			expected[info.Key] = true
+		}
+	}
+	if !maps.Equal(produced, expected) {
+		return nil, errBaseDisagrees
+	}
+	return steps, nil
+}
+
+// ticketStepsSame reports whether the after emulator returns the recorded
+// result code at every step listed in the target ticket.
+func ticketStepsSame(steps []stepID, after stepResults, outcomes map[stepID]string) bool {
+	for _, id := range steps {
+		switch after[id] {
+		case "match":
+		case "mismatch":
+			if outcomes[id] != "same" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// insertReason keeps reason codes in the documented order.
+func insertReason(reasons []string, reason string) []string {
+	order := []string{"tool-errors", "step-set-changed", "ticket-still-open", "ticket-step-outcome", "regression", "corpus-text"}
+	reasons = append(reasons, reason)
+	slices.SortStableFunc(reasons, func(a, b string) int {
+		return slices.Index(order, a) - slices.Index(order, b)
+	})
+	return reasons
+}
+
+// closable returns the stale recording-diff keys and the file names whose
+// closed copy already exists, so closing them replaces an earlier closure.
+func closable(issues string, open []ticket.Info, stale []string) (keys, reclosed []string, err error) {
+	keys, reclosed = []string{}, []string{}
+	origin := map[string]bool{}
+	for _, info := range open {
+		if info.Origin == recordingDiff && slices.Contains(stale, info.Key) {
+			origin[info.Key] = true
+			_, err := os.Lstat(filepath.Join(issues, "closed", info.Name))
+			switch {
+			case err == nil:
+				reclosed = append(reclosed, info.Name)
+			case !errors.Is(err, os.ErrNotExist):
+				return nil, nil, err
+			}
+		}
+	}
+	for _, key := range stale {
+		if origin[key] {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(reclosed)
+	return keys, reclosed, nil
 }

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -9,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,12 +23,17 @@ import (
 
 type ticketOptions struct {
 	manifest, replay, gate, policy, emubox, workID, now string
+	// Set by the judge for the Docker runner.
+	emulatorLabel, socketRoot string
 }
+
+// workID matches the factory run IDs that reflect accepts.
+var workID = regexp.MustCompile(`^p0-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$`)
 
 func (o ticketOptions) valid(runner string) bool {
 	_, err := time.Parse(time.RFC3339, o.now)
 	return err == nil && o.manifest != "" && o.replay != "" && o.gate != "" &&
-		o.policy != "" && strings.TrimSpace(o.workID) != "" && (runner != "docker" || o.emubox != "")
+		o.policy != "" && workID.MatchString(o.workID) && (runner != "docker" || o.emubox != "")
 }
 
 type ticketInput struct {
@@ -80,7 +88,17 @@ func loadTicketInput(opt options, repo, base, name string) (ticketInput, error) 
 	return input, err
 }
 
-func judgeTicket(ctx context.Context, opt options, tree string, env []string, input ticketInput, out *record.CheckResult) (int, error) {
+func judgeTicket(ctx context.Context, opt options, tree string, env []string, input ticketInput, out *record.CheckResult, stderr io.Writer) (int, error) {
+	if opt.runner == "docker" {
+		// A short root keeps emubox's socket path within the Unix limit.
+		root, err := os.MkdirTemp("", "ticket-sock-")
+		if err != nil {
+			return 2, errors.New("cannot create emulator socket root")
+		}
+		defer os.RemoveAll(root)
+		opt.socketRoot, opt.emulatorLabel = root, strings.ToLower(rand.Text())
+		defer sweepEmulators(opt.emulatorLabel, stderr)
+	}
 	code, err := ticketRegression(ctx, opt, tree, out)
 	if err := checkSnapshot(tree, env, out.JudgedTree); err != nil {
 		return 2, err
@@ -112,10 +130,13 @@ func judgeTicket(ctx context.Context, opt options, tree string, env []string, in
 func replayAndGate(ctx context.Context, opt options, tree string, env []string, input ticketInput, out *record.CheckResult) (int, error) {
 	before := filepath.Join(opt.work, "before")
 	after := filepath.Join(opt.work, "after")
-	for _, dir := range []string{before, after} {
-		if err := os.CopyFS(filepath.Join(dir, "issues"), os.DirFS(filepath.Join(input.baseTree, "issues"))); err != nil {
-			return 2, fmt.Errorf("copy base issues: %w", err)
-		}
+	// The before replay starts without tickets, so its open directory holds
+	// exactly the tickets the base emulator reproduces.
+	if err := os.MkdirAll(filepath.Join(before, "issues"), 0o755); err != nil {
+		return 2, err
+	}
+	if err := os.CopyFS(filepath.Join(after, "issues"), os.DirFS(filepath.Join(input.baseTree, "issues"))); err != nil {
+		return 2, fmt.Errorf("copy base issues: %w", err)
 	}
 	metricsPath := filepath.Join("metrics", "loop.jsonl")
 	metrics := filepath.Join(after, metricsPath)
@@ -129,13 +150,19 @@ func replayAndGate(ctx context.Context, opt options, tree string, env []string, 
 	if err != nil {
 		return 2, err
 	}
-	for _, dir := range []string{before, after} {
-		if err := runTicketReplay(ctx, opt, input, dir); err != nil {
-			return 2, err
-		}
+	if failed, err := runTicketReplay(ctx, opt, input, before); failed || err != nil {
+		return 2, cmp.Or(err, errors.New("before replay failed; see "+before+"-metrics.json"))
+	}
+	afterFailed, err := runTicketReplay(ctx, opt, input, after)
+	if err != nil {
+		return 2, err
 	}
 	if err := checkSnapshot(tree, env, out.JudgedTree); err != nil {
 		return 2, err
+	}
+	if afterFailed {
+		out.Failures = append(out.Failures, record.Failure{Name: "after-replay-failed", Message: "patched emulator replay failed or timed out"})
+		return 1, errors.New("after replay failed; see " + after + "-metrics.json")
 	}
 	code, err := runTicketGate(ctx, opt, tree, input, before, after, metrics, out)
 	if code != 0 || err != nil {

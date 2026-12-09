@@ -32,36 +32,50 @@ func (s stepResults) sameSet(other stepResults) bool {
 	return true
 }
 
-func readSteps(path string) (stepResults, error) {
+// readSteps returns each step's result and, for scored steps, whether the
+// emulator returned the recorded result code ("same" or "different").
+func readSteps(path string) (stepResults, map[stepID]string, error) {
 	var entries []struct {
 		stepID
-		RPC    string `json:"rpc"`
-		Result string `json:"result"`
+		RPC     string `json:"rpc"`
+		Result  string `json:"result"`
+		Outcome string `json:"outcome"`
 	}
 	if err := readJSON(path, &entries); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if entries == nil {
-		return nil, errors.New("expected a step result array")
+		return nil, nil, errors.New("expected a step result array")
 	}
 	results := make(stepResults, len(entries))
+	outcomes := make(map[stepID]string)
 	for _, entry := range entries {
 		service, slug, _ := strings.Cut(entry.Scenario, "/")
 		if service == "" || slug == "" || strings.Contains(slug, "/") ||
 			entry.Step == "" || entry.RPC == "" || strings.Contains(entry.RPC, "/") {
-			return nil, errors.New("invalid step identity or RPC")
+			return nil, nil, errors.New("invalid step identity or RPC")
 		}
+		valid := false
 		switch entry.Result {
-		case "match", "mismatch", "pending":
-		default:
-			return nil, errors.New("invalid step result")
+		case "match":
+			valid = entry.Outcome == "" || entry.Outcome == "same"
+		case "mismatch":
+			valid = entry.Outcome == "" || entry.Outcome == "same" || entry.Outcome == "different"
+		case "pending":
+			valid = entry.Outcome == ""
+		}
+		if !valid {
+			return nil, nil, errors.New("invalid step result")
 		}
 		if _, ok := results[entry.stepID]; ok {
-			return nil, errors.New("duplicate step")
+			return nil, nil, errors.New("duplicate step")
 		}
 		results[entry.stepID] = entry.Result
+		if entry.Outcome != "" {
+			outcomes[entry.stepID] = entry.Outcome
+		}
 	}
-	return results, nil
+	return results, outcomes, nil
 }
 
 type afterMetrics struct {

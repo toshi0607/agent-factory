@@ -187,7 +187,7 @@ func replayScenario(ctx context.Context, opts options, start emulatorStarter, s 
 	for group, steps := range [][]scenario.Step{s.Steps, s.Cleanup} {
 		cleanup := group == 1
 		for i, step := range steps {
-			candidate, err := execute(ctx, conn, step, cleanup, responses)
+			candidate, transportFailed, err := execute(ctx, conn, step, cleanup, responses)
 			// A cancelled call says nothing about the emulator. Stop without scoring it.
 			if ctx.Err() != nil {
 				return matching, pending, nil, append(errs, fmt.Errorf("step %s: %w", step.ID, errInterrupted))
@@ -198,7 +198,7 @@ func replayScenario(ctx context.Context, opts options, start emulatorStarter, s 
 			var score *stepResult
 			if !cleanup && opts.stepsOut != "" {
 				_, rpc, _ := strings.Cut(step.RPC, "/")
-				results[i] = stepResult{s.Name, step.ID, rpc, "pending"}
+				results[i] = stepResult{Scenario: s.Name, Step: step.ID, RPC: rpc, Result: "pending"}
 				score = &results[i]
 			}
 			if !cleanup && failed {
@@ -215,13 +215,16 @@ func replayScenario(ctx context.Context, opts options, start emulatorStarter, s 
 			if len(diffs) == 0 {
 				matching++
 				if score != nil {
-					score.Result = "match"
+					score.Result, score.Outcome = "match", "same"
 				}
 				continue
 			}
 			failed = true
 			if score != nil {
-				score.Result = "mismatch"
+				score.Result, score.Outcome = "mismatch", "different"
+				if !transportFailed && ticket.Outcome(baseline) == ticket.Outcome(candidate) {
+					score.Outcome = "same"
+				}
 			}
 			if issues != nil {
 				if err := issues.Add(s.Name, baseline, candidate, diffs); err != nil {
@@ -233,7 +236,8 @@ func replayScenario(ctx context.Context, opts options, start emulatorStarter, s 
 	return matching, pending, results, errs
 }
 
-func execute(ctx context.Context, conn *grpc.ClientConn, step scenario.Step, cleanup bool, responses map[string]proto.Message) (recording.Step, error) {
+// execute reports whether the call failed in the local transport.
+func execute(ctx context.Context, conn *grpc.ClientConn, step scenario.Step, cleanup bool, responses map[string]proto.Message) (recording.Step, bool, error) {
 	result := recording.Step{ID: step.ID, RPC: step.RPC, Cleanup: cleanup}
 	request, err := step.Resolve(scenario.Variables{
 		Project: recording.ExampleProject, Run: recording.ExampleRun, TestMember: recording.ExampleTestMember,
@@ -241,17 +245,17 @@ func execute(ctx context.Context, conn *grpc.ClientConn, step scenario.Step, cle
 	if err != nil {
 		if unresolved, ok := errors.AsType[*scenario.ResolutionError](err); ok {
 			result.Skipped = unresolved.Error()
-			return result, nil
+			return result, false, nil
 		}
-		return result, fmt.Errorf("resolve request: %w", err)
+		return result, false, fmt.Errorf("resolve request: %w", err)
 	}
 	method, err := scenario.Method(step.RPC)
 	if err != nil {
-		return result, err
+		return result, false, err
 	}
 	result.Request, err = recording.MarshalProto(request)
 	if err != nil {
-		return result, fmt.Errorf("encode request: %w", err)
+		return result, false, fmt.Errorf("encode request: %w", err)
 	}
 	response := dynamicpb.NewMessage(method.Output())
 	var receivedStatus atomic.Bool
@@ -260,7 +264,7 @@ func execute(ctx context.Context, conn *grpc.ClientConn, step scenario.Step, cle
 	if err := conn.Invoke(ctx, "/"+step.RPC, request, response); err != nil {
 		if !receivedStatus.Load() {
 			result.Error = &recording.RPCError{Code: "UNAVAILABLE", Message: "emulator transport failed", Details: []json.RawMessage{}}
-			return result, nil
+			return result, true, nil
 		}
 		st := status.Convert(err)
 		details := st.Proto().GetDetails()
@@ -270,15 +274,15 @@ func execute(ctx context.Context, conn *grpc.ClientConn, step scenario.Step, cle
 		for i, detail := range details {
 			result.Error.Details[i], err = recording.MarshalProto(detail)
 			if err != nil {
-				return result, fmt.Errorf("encode status detail: %w", err)
+				return result, false, fmt.Errorf("encode status detail: %w", err)
 			}
 		}
-		return result, nil
+		return result, false, nil
 	}
 	responses[step.ID] = response
 	result.Response, err = recording.MarshalProto(response)
 	if err != nil {
-		return result, fmt.Errorf("encode response: %w", err)
+		return result, false, fmt.Errorf("encode response: %w", err)
 	}
-	return result, nil
+	return result, false, nil
 }

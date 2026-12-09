@@ -49,7 +49,7 @@ func TestStartProcess(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			conn, stop, err := startProcess(script(t, tc.script), tc.timeout, 100*time.Millisecond)
+			conn, stop, err := startProcess(script(t, tc.script), tc.timeout, 100*time.Millisecond, "")
 			if conn != nil || stop != nil || err == nil || err.Error() != tc.wantError {
 				t.Fatalf("connection = %v, stop set = %v, error = %v", conn, stop != nil, err)
 			}
@@ -64,7 +64,7 @@ trap 'printf "terminated" > "$0.term"; exit 0' TERM
 printf 'startup log\ngoogle-cloud-emulator listening on 127.0.0.1:1234\n'
 while :; do /bin/sleep 0.02; done
 `)
-	conn, stop, err := startProcess(binary, 2*time.Second, time.Second, "-fixture", "one value")
+	conn, stop, err := startProcess(binary, 2*time.Second, time.Second, "", "-fixture", "one value")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestReplayEmulatorStartupFailure(t *testing.T) {
 		result("fetch", "GetSecret", "{}"))
 	binary := script(t, "printf 'private child stdout\\n'\nprintf 'private child stderr\\n' >&2\nexec /bin/sleep 30\n")
 	start := func(string, ...string) (*grpc.ClientConn, func() error, error) {
-		return startProcess(binary, 100*time.Millisecond, 100*time.Millisecond)
+		return startProcess(binary, 100*time.Millisecond, 100*time.Millisecond, "")
 	}
 	var stdout, stderr bytes.Buffer
 	if code := runWithStarter(f.args("holdout"), &stdout, &stderr, start); code != 2 {
@@ -103,7 +103,7 @@ printf 'google-cloud-emulator listening on 127.0.0.1:1234\n'
 while :; do /bin/sleep 0.02; done
 `)
 	const grace = 100 * time.Millisecond
-	_, stop, err := startProcess(binary, 2*time.Second, grace)
+	_, stop, err := startProcess(binary, 2*time.Second, grace, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestStartProcessUsesMinimalEnvironment(t *testing.T) {
 printf 'google-cloud-emulator listening on 127.0.0.1:1234\n'
 while :; do /bin/sleep 0.02; done
 `)
-	_, stop, err := startProcess(binary, 2*time.Second, time.Second)
+	_, stop, err := startProcess(binary, 2*time.Second, time.Second, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ trap 'exit 0' TERM
 printf 'google-cloud-emulator listening on 127.0.0.1:1234\n'
 while :; do /bin/sleep 0.02; done
 `)
-	_, stop, err := startProcess(binary, 2*time.Second, time.Second)
+	_, stop, err := startProcess(binary, 2*time.Second, time.Second, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestStartProcessRelativeBinary(t *testing.T) {
 while :; do /bin/sleep 0.02; done
 `)
 	t.Chdir(filepath.Dir(filepath.Dir(binary)))
-	_, stop, err := startProcess("./"+filepath.Join(filepath.Base(filepath.Dir(binary)), "emulator"), 2*time.Second, time.Second)
+	_, stop, err := startProcess("./"+filepath.Join(filepath.Base(filepath.Dir(binary)), "emulator"), 2*time.Second, time.Second, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func TestStartProcessDialsUnixSocket(t *testing.T) {
 	go server.Serve(lis)
 	t.Cleanup(server.Stop)
 	binary := script(t, "printf '%s%s\\n' 'google-cloud-emulator listening on unix:' \"$3\"\nexec /bin/sleep 30\n")
-	conn, stop, err := startProcess(binary, 2*time.Second, time.Second, socket)
+	conn, stop, err := startProcess(binary, 2*time.Second, time.Second, "", socket)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,5 +277,51 @@ func TestUnixEmulatorClientDialAddress(t *testing.T) {
 	_, err = sm.NewSecretManagerServiceClient(conn).GetSecret(ctx, &sm.GetSecretRequest{})
 	if status.Code(err) != codes.Unimplemented {
 		t.Fatalf("Unix target RPC returned %v", err)
+	}
+}
+
+func TestSocketDirectoryRestriction(t *testing.T) {
+	// A short root keeps the socket path within the platform limit.
+	root, err := os.MkdirTemp("/tmp", "rs-")
+	if err != nil {
+		t.Skipf("short temporary directory unavailable: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	outside := t.TempDir()
+	box := filepath.Join(root, "s-fixture")
+	if err := os.Mkdir(box, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	regular := filepath.Join(box, "file.sock")
+	if err := os.WriteFile(regular, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(box, "link.sock")
+	if err := os.Symlink(filepath.Join(outside, "target.sock"), link); err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{
+		"127.0.0.1:4000", "unix:" + filepath.Join(outside, "emu.sock"), "unix:" + filepath.Join(box, "..", "..", "emu.sock"),
+		"unix:" + regular, "unix:" + link, "unix:" + filepath.Join(box, "missing.sock"),
+	} {
+		if err := validateListeningAddress(addr, root); err == nil {
+			t.Errorf("accepted %q", addr)
+		}
+	}
+	if err := validateListeningAddress("unix:"+filepath.Join(outside, "emu.sock"), ""); err != nil {
+		t.Errorf("unrestricted Unix address rejected: %v", err)
+	}
+
+	socket := filepath.Join(box, "emu.sock")
+	lis, err := net.Listen("unix", socket)
+	if errors.Is(err, os.ErrPermission) {
+		t.Skipf("Unix bind restricted: %v", err)
+	}
+	if err != nil {
+		t.Skipf("Unix socket unavailable: %v", err)
+	}
+	defer lis.Close()
+	if err := validateListeningAddress("unix:"+socket, root); err != nil {
+		t.Errorf("socket inside the directory rejected: %v", err)
 	}
 }

@@ -47,7 +47,8 @@ against a local build and write tickets into a scratch copy of `issues/`.
 ## Judge
 
 Pass the prepare manifest and the trusted native factory tools to
-checkpatch. Use an empty work directory. Docker also requires `-image`,
+checkpatch. Use an empty work directory. `-work-id` must use the factory run
+ID format `p0-YYYYMMDDTHHMMSSZ-xxxxxxxx` that reflect requires. Docker also requires `-image`,
 `-modcache`, and a trusted native `-emubox` binary built from the same factory
 revision. See [Gate](gate.md#judge-integration) for the Unix socket contract
 that the product revision must support in Docker.
@@ -55,7 +56,7 @@ that the product revision must support in Docker.
 ```sh
 checkpatch -runner direct -product-archive "$delivery/product.tar.gz" \
   -manifest "$delivery/manifest.json" -task ticket:fixture-issue.md \
-  -patch "$candidate_patch" -work "$scratch/judge" -work-id fixture-run \
+  -patch "$candidate_patch" -work "$scratch/judge" -work-id p0-20260101T000000Z-0123abcd \
   -replay "$tools/replay" -gate "$tools/gate" -policy "$delivery/compare-policy.yaml"
 ```
 
@@ -70,8 +71,8 @@ to seconds.
 | Checkpatch exit | Ticket verdict |
 | --- | --- |
 | 0 | Regression and gate passed, and generation left the tree unchanged after applying the gate delta. |
-| 1 | Candidate patch or generation rejected, regression failed, the patched emulator failed to build, or gate rejected the change. |
-| 2 | Infrastructure error, including a base build failure, replay or gate tool failure, or generation changing files after applying the gate delta. |
+| 1 | Candidate patch or generation rejected, regression failed, the patched emulator failed to build, its replay failed or timed out (`after-replay-failed`), or gate rejected the change. |
+| 2 | Infrastructure error, including a base build failure, a base replay failure or timeout, a base replay that does not reproduce the committed tickets, a gate tool failure, or generation changing files after applying the gate delta. |
 
 When gate returns a verdict, the result JSON includes that verdict and the
 before and after matching step counts. On pass, `gate-patch.diff` contains
@@ -105,13 +106,18 @@ It applies the candidate and generation patches in a temporary checkout and
 matches their combined tree to the judge's `judged_tree`. Then it applies
 the gate patch and checks the resulting changes against `reflect.gate_outputs`.
 
-- `issues/open/*.md` files may be added or rewritten. A deletion must add a
-  file of the same name and byte-identical contents in `issues/closed/`.
-- `issues/closed/*.md` accepts only those paired additions. Existing closed
-  files are immutable.
+- `issues/open/*.md` files may be added or rewritten. A deletion must add or
+  replace the file of the same name in `issues/closed/` with byte-identical
+  contents, or leave unchanged an `issues/closed/` file that already holds
+  identical contents in the tree the patch applies to.
+- `issues/closed/*.md` accepts only additions and modifications paired with
+  such a deletion. Closed files cannot be deleted.
+- The task's ticket must be one of the deleted open tickets.
 - `metrics/loop.jsonl` gains exactly one newline-terminated line. The gate
   may create the file or add a newline separator after an unterminated last
-  line. The existing bytes must be preserved.
+  line. The existing bytes must be preserved. The new line's `work_id`,
+  `base_commit`, and `ticket_key` must equal the work ID, the base commit,
+  and the committed ticket's key.
 
 P0 verification requires the gate patch to be absent. For ticket work the
 decision records the gate patch hash, the ticket key from the committed

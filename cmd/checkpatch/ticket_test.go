@@ -75,7 +75,7 @@ func TestTicketCheckDirect(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFixtureFile(t, filepath.Join(product, "corpus/recordings", testScenario+".jsonl"), tape.String(), 0o644)
-	const ticketBody = "---\nkey: " + testTicketKey + "\n---\nfixture issue\n"
+	const ticketBody = "---\nkey: " + testTicketKey + "\norigin: recording-diff\nscenarios:\n  - {name: " + testScenario + ", step: fetch}\n---\nfixture issue\n"
 	writeFixtureFile(t, filepath.Join(product, "issues/open", testTicketName), ticketBody, 0o644)
 	writeFixtureFile(t, filepath.Join(product, "metrics/loop.jsonl"), "{}\n", 0o644)
 	testGit(t, product, "add", "-A")
@@ -119,6 +119,7 @@ func TestTicketCheckDirect(t *testing.T) {
 		{"pass", "true", "exit 0", "exit 0", "", 0, 1},
 		{"generation-changed", "true", "if test -d \"$1/issues/closed\"; then touch \"$1/changed\"; fi", "exit 0", "", 2, 1},
 		{"regression", "true", "exit 0", "exit 15", "regression", 1, 0},
+		{"after-start-failure", "true; func init() { panic(\"fixture\") }", "exit 0", "exit 0", "after-replay-failed", 1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scratch := t.TempDir()
@@ -133,14 +134,23 @@ func TestTicketCheckDirect(t *testing.T) {
 			out, code := run(t.Context(), []string{
 				"-runner", "direct", "-product-archive", archive, "-manifest", manifestPath, "-task", manifest.Task,
 				"-work", work, "-patch", patch, "-replay", replay, "-gate", filepath.Join(bins, "gate"),
-				"-policy", policy, "-work-id", "test-run", "-now", "2000-01-01T00:00:00Z",
+				"-policy", policy, "-work-id", "p0-20000101T000000Z-0123abcd", "-now", "2000-01-01T00:00:00Z",
 				"-gen-script", gen, "-regress-script", reg, "-build-script", buildScript,
 			}, io.Discard)
 			if code != tc.exit || out.CheckPassed != (code == 0) {
 				t.Fatalf("exit %d, result %+v", code, out)
 			}
-			if tc.reason != "" && (len(out.Failures) != 1 || out.Failures[0].Name != tc.reason) {
+			if tc.reason != "" && (len(out.Failures) == 0 || out.Failures[0].Name != tc.reason) {
 				t.Fatalf("failures = %+v", out.Failures)
+			}
+			if tc.name == "still-open" && (len(out.Failures) != 2 || out.Failures[1].Name != "ticket-step-outcome") {
+				t.Fatalf("failures = %+v", out.Failures)
+			}
+			if tc.name == "after-start-failure" {
+				if len(out.GateVerdict) != 0 || len(out.Failures) != 1 {
+					t.Fatalf("expected the after replay failure to stop ticket judging, got %+v", out)
+				}
+				return
 			}
 			if tc.name == "regression" {
 				if len(out.GateVerdict) != 0 || out.Regression.Status != "failed" {
@@ -255,7 +265,7 @@ while [[ $# -gt 0 ]]; do
 		-corpus-commit) [[ $2 =~ ^[0-9a-f]{40}$ ]] ;;
 		-scenarios) [[ $2 == */base-tree/corpus/scenarios ]] ;;
 		-recordings) [[ $2 == */base-tree/corpus/recordings ]] ;;
-		-issues) [[ $2 == */before/issues || $2 == */after/issues ]] ;;
+		-issues) issues=$2; [[ $2 == */before/issues || $2 == */after/issues ]] ;;
 		-steps-out) steps=$2 ;;
 		-out) metrics=$2 ;;
 		-emulator-arg) emu_args+=("$2") ;;
@@ -269,7 +279,51 @@ if [[ $status == true ]]; then
 else
 	result=mismatch
 	report='{"mode":"training","tickets":{"open":1,"stale":[]},"tool_errors":[]}'
+	mkdir -p "$issues/open"
+	printf -- '---\nkey: "%s"\norigin: recording-diff\nscenarios:\n  - {name: %s, step: fetch}\n---\nfixture issue\n' \
+		'` + testTicketKey + `' '` + testScenario + `' > "$issues/open/` + testTicketName + `"
 fi
-printf '[{"scenario":"` + testScenario + `","step":"fetch","rpc":"GetSecret","result":"%s"}]\n' "$result" > "$steps"
+outcome=$([[ $result == match ]] && echo same || echo different)
+printf '[{"scenario":"` + testScenario + `","step":"fetch","rpc":"GetSecret","result":"%s","outcome":"%s"}]\n' "$result" "$outcome" > "$steps"
 printf '%s\n' "$report" > "$metrics"
 `
+
+func TestRunTicketReplayOutcome(t *testing.T) {
+	saved := replayTimeout
+	replayTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { replayTimeout = saved })
+	work := t.TempDir()
+	input := ticketInput{baseTree: t.TempDir()}
+	for _, tc := range []struct {
+		name, script string
+		failed, err  bool
+	}{
+		{"success", "exit 0", false, false},
+		{"tool errors", "exit 2", true, false},
+		{"timeout", "trap '' TERM\nsleep 30", true, false},
+		{"missing binary", "", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := options{work: work, runner: "direct"}
+			opt.replay = filepath.Join(t.TempDir(), "replay")
+			if tc.script != "" {
+				writeTestFile(t, opt.replay, "#!/bin/bash\n"+tc.script+"\n", 0o755)
+			}
+			start := time.Now()
+			failed, err := runTicketReplay(t.Context(), opt, input, filepath.Join(work, "after"))
+			if failed != tc.failed || (err != nil) != tc.err || time.Since(start) > 10*time.Second {
+				t.Fatalf("failed %t, error %v after %v", failed, err, time.Since(start))
+			}
+		})
+	}
+}
+
+func TestTicketWorkIDFormat(t *testing.T) {
+	o := ticketOptions{manifest: "m", replay: "r", gate: "g", policy: "p", now: "2000-01-01T00:00:00Z"}
+	for id, want := range map[string]bool{"p0-20000101T000000Z-0123abcd": true, "test-run": false, "p0-20000101T000000Z-0123ABCD": false} {
+		o.workID = id
+		if got := o.valid("direct"); got != want {
+			t.Errorf("valid(%q) = %t", id, got)
+		}
+	}
+}

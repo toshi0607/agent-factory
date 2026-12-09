@@ -95,30 +95,84 @@ func readKey(file string, mode fs.FileMode) (string, error) {
 	return ParseKey(data)
 }
 
+// Occurrence is one scenario step listed in a ticket's front matter.
+type Occurrence struct {
+	Name string `yaml:"name"`
+	Step string `yaml:"step"`
+}
+
+// Info is the front matter of one open ticket file.
+type Info struct {
+	Name, Key, Origin string
+	Scenarios         []Occurrence
+}
+
+// ReadOpen reads the front matter of every ticket in the open directory.
+func ReadOpen(issuesDir string) ([]Info, error) {
+	open := filepath.Join(issuesDir, "open")
+	files, errs, err := readOpen(open)
+	if err = errors.Join(err, errors.Join(errs...)); err != nil {
+		return nil, err
+	}
+	infos := make([]Info, 0, len(files))
+	for _, file := range files {
+		data, err := os.ReadFile(filepath.Join(open, file.name))
+		if err != nil {
+			return nil, err
+		}
+		header, err := parseHeader(data)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", file.name, err)
+		}
+		infos = append(infos, Info{file.name, header.Key, header.Origin, header.Scenarios})
+	}
+	return infos, nil
+}
+
+type header struct {
+	Key       string       `yaml:"key"`
+	Origin    string       `yaml:"origin"`
+	Scenarios []Occurrence `yaml:"scenarios"`
+}
+
 // ParseKey reads the key from a ticket document.
 func ParseKey(data []byte) (string, error) {
+	var h struct {
+		Key string `yaml:"key"`
+	}
+	err := decodeFront(data, &h)
+	return h.Key, err
+}
+
+func parseHeader(data []byte) (header, error) {
+	var h header
+	err := decodeFront(data, &h)
+	return h, err
+}
+
+func decodeFront(data []byte, dest any) error {
 	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	data, ok := bytes.CutPrefix(data, []byte("---\n"))
 	if !ok {
-		return "", errors.New("missing ticket front matter")
+		return errors.New("missing ticket front matter")
 	}
 	front, _, ok := bytes.Cut(data, []byte("\n---\n"))
 	if !ok {
 		front, ok = bytes.CutSuffix(data, []byte("\n---"))
 	}
 	if !ok {
-		return "", errors.New("unterminated ticket front matter")
+		return errors.New("unterminated ticket front matter")
 	}
-	var header struct {
+	var key struct {
 		Key string `yaml:"key"`
 	}
-	if err := yaml.Unmarshal(front, &header); err != nil {
-		return "", err
+	if err := yaml.Unmarshal(front, &key); err != nil {
+		return err
 	}
-	if strings.TrimSpace(header.Key) == "" {
-		return "", errors.New("ticket front matter has no key")
+	if strings.TrimSpace(key.Key) == "" {
+		return errors.New("ticket front matter has no key")
 	}
-	return header.Key, nil
+	return yaml.Unmarshal(front, dest)
 }
 
 func (i *issue) render(commit string) string {

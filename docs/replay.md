@@ -4,7 +4,8 @@
 replay -scenarios <dir> -recordings <dir> -policy <file> \
   -emulator <binary> -mode training|holdout \
   [-emulator-arg <arg>]... [-issues <dir>] [-corpus-commit <sha>] \
-  [-out <metrics.json>] [-steps-out <steps.json>]
+  [-out <metrics.json>] [-steps-out <steps.json>] \
+  [-emulator-socket-dir <dir>]
 ```
 
 See [Corpus](corpus.md) for the YAML and JSONL layouts. Replay pairs each
@@ -25,6 +26,10 @@ on stdout, then opens an insecure gRPC connection. The announced address can be
 a nonzero port on `127.0.0.1` or `unix:<absolute-path>`. Replay uses the gRPC
 `unix://<absolute-path>` target for a Unix socket. A wrapper can accept replay's
 TCP address argument and announce the host path of a Unix socket instead.
+With `-emulator-socket-dir <absolute-dir>`, replay accepts only a Unix
+address whose parent directory resolves to a location inside that directory
+and whose path is a socket rather than a symlink. Replay rejects a TCP address
+or any other path as a tool error before dialing.
 Calls have a 10-second limit. Local transport failures produce `UNAVAILABLE`.
 At the end of the scenario, replay sends SIGTERM to the process group, sends
 SIGKILL after 5 seconds if the emulator is still running, then sends SIGKILL
@@ -71,7 +76,10 @@ pending. Cleanup contributes no scores or tickets.
 In training, `-steps-out` writes a JSON array in scenario name order and then
 in each scenario's step order. Each object has `scenario` (the full
 `<service>/<slug>` name), `step` (the step ID), `rpc` (the short method name),
-and `result` (`match`, `mismatch`, or `pending`). The array covers the steps
+and `result` (`match`, `mismatch`, or `pending`). Scored steps also have
+`outcome`: `same` when the emulator returned the recorded result code (`OK`,
+a gRPC code name, or `SKIPPED`), otherwise `different`. A local transport
+failure is always `different`. Pending steps omit `outcome`. The array covers the steps
 counted in `steps`, except that a scenario with a tool error contributes no
 entries. Replay still exits 2 on tool errors. Use a separate file from
 `-out` when preparing results for [Gate](gate.md).

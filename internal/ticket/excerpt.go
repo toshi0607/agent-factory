@@ -81,7 +81,7 @@ func excerpts(baseline, candidate recording.Step, diff compare.Diff, path fieldP
 
 func outcomeExcerpt(step recording.Step) (string, error) {
 	if step.Error == nil {
-		return outcome(step), nil
+		return Outcome(step), nil
 	}
 	data, err := json.Marshal(step.Error)
 	return truncate(data), err

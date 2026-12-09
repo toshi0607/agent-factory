@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -86,7 +87,18 @@ func buildTicketEmulator(ctx context.Context, opt options, tree, stage string) (
 	}
 }
 
-func runTicketReplay(ctx context.Context, opt options, input ticketInput, dir string) error {
+// replayTimeout bounds one replay run, including every emulator start.
+var replayTimeout = 20 * time.Minute
+
+// replayKillDelay exceeds replay's 5 s emulator shutdown window.
+const replayKillDelay = 6 * time.Second
+
+// emulatorLabelKey labels emubox containers; it matches cmd/emubox.
+const emulatorLabelKey = "agent-factory.ticket-emu"
+
+// runTicketReplay reports whether the replay failed: it exited non-zero or
+// exceeded replayTimeout. Errors are infrastructure failures.
+func runTicketReplay(ctx context.Context, opt options, input ticketInput, dir string) (bool, error) {
 	corpus := filepath.Join(input.baseTree, "corpus")
 	build := filepath.Join(opt.work, filepath.Base(dir)+"-build", "out")
 	emulator := filepath.Join(build, "emulator")
@@ -96,22 +108,59 @@ func runTicketReplay(ctx context.Context, opt options, input ticketInput, dir st
 		"-steps-out", dir + "-steps.json", "-out", dir + "-metrics.json"}
 	if opt.runner == "docker" {
 		emulator = opt.emubox
-		for _, arg := range []string{"-image", opt.image, "-binary-dir", build, "--"} {
+		args = append(args, "-emulator-socket-dir", opt.socketRoot)
+		for _, arg := range []string{"-image", opt.image, "-binary-dir", build,
+			"-label", opt.emulatorLabel, "-socket-root", opt.socketRoot, "--"} {
 			args = append(args, "-emulator-arg", arg)
 		}
 	}
 	args = append(args, "-emulator", emulator,
 		"-emulator-arg", "-project-number", "-emulator-arg", "example-project=123456789012")
 
-	cmd := exec.CommandContext(ctx, opt.replay, args...)
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.Dir = opt.work
-	// Replay stops the emulator process group before exiting.
-	code, err := runLoggedCommand(ctx, cmd, io.Discard, io.Discard, 8*time.Second)
-	if err != nil || code != 0 {
-		return fmt.Errorf("%s replay failed; see %s", filepath.Base(dir), dir+"-metrics.json")
+	runCtx, cancel := context.WithTimeout(ctx, replayTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, opt.replay, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// SIGTERM lets replay stop its emulators. On expiry, the replay process
+	// group is killed if replay outlives its own emulator shutdown window.
+	var kill *time.Timer
+	cmd.Cancel = func() error {
+		if ctx.Err() == nil {
+			group := -cmd.Process.Pid
+			kill = time.AfterFunc(replayKillDelay, func() { syscall.Kill(group, syscall.SIGKILL) })
+		}
+		return cmd.Process.Signal(syscall.SIGTERM)
 	}
-	return nil
+	cmd.Dir = opt.work
+	code, err := runLoggedCommand(runCtx, cmd, io.Discard, io.Discard, 8*time.Second)
+	if kill != nil {
+		kill.Stop()
+	}
+	switch {
+	case ctx.Err() != nil:
+		return false, fmt.Errorf("%s replay interrupted", filepath.Base(dir))
+	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		return true, nil
+	case err != nil:
+		return false, fmt.Errorf("%s replay could not run", filepath.Base(dir))
+	}
+	return code != 0, nil
+}
+
+// sweepEmulators removes containers left with this run's label.
+func sweepEmulators(label string, stderr io.Writer) {
+	ctx, cancel := context.WithTimeout(context.Background(), dockerControlTimeout)
+	defer cancel()
+	ids, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label="+emulatorLabelKey+"="+label).Output()
+	if err != nil {
+		fmt.Fprintln(stderr, "checkpatch: cannot list emulator containers")
+		return
+	}
+	if fields := strings.Fields(string(ids)); len(fields) != 0 {
+		if exec.CommandContext(ctx, "docker", append([]string{"rm", "-f"}, fields...)...).Run() != nil {
+			fmt.Fprintln(stderr, "checkpatch: cannot remove emulator containers")
+		}
+	}
 }
 
 func runTicketGate(ctx context.Context, opt options, tree string, input ticketInput, before, after, metrics string, out *record.CheckResult) (int, error) {
@@ -119,7 +168,9 @@ func runTicketGate(ctx context.Context, opt options, tree string, input ticketIn
 	code, err := runCommand(ctx, io.Discard, io.Discard, opt.gate,
 		"-ticket-key", input.key, "-before-steps", before+"-steps.json", "-after-steps", after+"-steps.json",
 		"-after-metrics", after+"-metrics.json", "-issues", filepath.Join(after, "issues"),
+		"-before-issues", filepath.Join(before, "issues"), "-base-issues", filepath.Join(input.baseTree, "issues"),
 		"-scenarios", filepath.Join(input.baseTree, "corpus", "scenarios"), "-handlers", filepath.Join(tree, "services"),
+		"-base-handlers", filepath.Join(input.baseTree, "services"),
 		"-metrics-file", metrics, "-work-id", opt.workID, "-base-commit", input.manifest.BaseCommit,
 		"-now", opt.now, "-out", path)
 	if err != nil || (code != 0 && code != 3) {

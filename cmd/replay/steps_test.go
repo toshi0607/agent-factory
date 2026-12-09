@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,14 +15,18 @@ import (
 
 	sm "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
+
+	"github.com/toshi0607/agent-factory/internal/recording"
 )
 
 func TestStepsOut(t *testing.T) {
-	const early = `{"scenario":"secretmanager/amber-comet","step":"fetch","rpc":"GetSecret","result":"match"}`
-	const middle = `{"scenario":"secretmanager/copper-moon","step":"fetch","rpc":"GetSecret","result":"match"}`
-	const match = `{"scenario":"secretmanager/violet-orbit","step":"z-fetch","rpc":"GetSecret","result":"match"},{"scenario":"secretmanager/violet-orbit","step":"a-update","rpc":"UpdateSecret","result":"match"}`
-	const mismatch = `{"scenario":"secretmanager/violet-orbit","step":"z-fetch","rpc":"GetSecret","result":"mismatch"},{"scenario":"secretmanager/violet-orbit","step":"a-update","rpc":"UpdateSecret","result":"pending"}`
+	const early = `{"scenario":"secretmanager/amber-comet","step":"fetch","rpc":"GetSecret","result":"match","outcome":"same"}`
+	const middle = `{"scenario":"secretmanager/copper-moon","step":"fetch","rpc":"GetSecret","result":"match","outcome":"same"}`
+	const match = `{"scenario":"secretmanager/violet-orbit","step":"z-fetch","rpc":"GetSecret","result":"match","outcome":"same"},{"scenario":"secretmanager/violet-orbit","step":"a-update","rpc":"UpdateSecret","result":"match","outcome":"same"}`
+	const mismatch = `{"scenario":"secretmanager/violet-orbit","step":"z-fetch","rpc":"GetSecret","result":"mismatch","outcome":"same"},{"scenario":"secretmanager/violet-orbit","step":"a-update","rpc":"UpdateSecret","result":"pending"}`
 	for _, tc := range []struct {
 		name, want string
 		mismatch   bool
@@ -110,5 +116,58 @@ func TestStepsOutHoldoutUsage(t *testing.T) {
 	}
 	if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("step output exists: %v", err)
+	}
+}
+
+func TestStepsOutOutcome(t *testing.T) {
+	f := newFixture(t)
+	// The emulator answers NOT_FOUND with its own message, or fails in transport,
+	// which must differ even from a recorded UNAVAILABLE.
+	recorded := map[string]recording.Step{
+		"amber-comet":  result("fetch", "GetSecret", "{}"),
+		"cedar-orbit":  failure("fetch", "GetSecret", "NOT_FOUND", "recorded message"),
+		"copper-moon":  failure("fetch", "GetSecret", "UNIMPLEMENTED", "recorded message"),
+		"violet-orbit": failure("fetch", "GetSecret", "UNAVAILABLE", "recorded message"),
+	}
+	for slug, step := range recorded {
+		f.add(t, slug, "GetSecret", strings.ReplaceAll(getScenario, "%[1]s", slug), false, step)
+	}
+	start := func(string, ...string) (*grpc.ClientConn, func() error, error) {
+		return serve(t, secretServer{get: func(req *sm.GetSecretRequest) (*sm.Secret, error) {
+			return nil, status.Error(codes.NotFound, "emulator message")
+		}})
+	}
+	transport := func(binary string, args ...string) (*grpc.ClientConn, func() error, error) {
+		if !strings.Contains(binary, "transport") {
+			return start(binary, args...)
+		}
+		conn, err := newEmulatorClient("bufconn", grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+			return nil, errors.New("fixture dial failure")
+		}))
+		return conn, conn.Close, err
+	}
+	want := map[string]string{"amber-comet": "different", "cedar-orbit": "same", "copper-moon": "different", "violet-orbit": "different"}
+	for _, binary := range []string{"fake-emulator", "transport-emulator"} {
+		out := filepath.Join(t.TempDir(), "steps.json")
+		args := f.args("training", "-steps-out", out)
+		args = append(args, "-emulator", binary)
+		runWithStarter(args, io.Discard, io.Discard, transport)
+		var results []stepResult
+		if err := json.Unmarshal([]byte(readFile(t, out)), &results); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range results {
+			slug := strings.TrimPrefix(r.Scenario, "secretmanager/")
+			expected := want[slug]
+			if binary == "transport-emulator" {
+				expected = "different"
+			}
+			if r.Result != "mismatch" || r.Outcome != expected {
+				t.Errorf("%s %s: result %q outcome %q, want mismatch %q", binary, slug, r.Result, r.Outcome, expected)
+			}
+		}
+		if len(results) != 4 {
+			t.Errorf("%s: %d results", binary, len(results))
+		}
 	}
 }

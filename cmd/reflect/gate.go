@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"path"
 	"strings"
 	"unicode"
@@ -40,14 +41,20 @@ func inspectGate(dir string, p policy.Policy, ticket string, patch []byte, d *de
 	if problem != nil {
 		return problem
 	}
-	if problem := checkGateChanges(dir, changes); problem != nil {
+	if problem := checkGateChanges(dir, d.TreeSHA, ticket, changes); problem != nil {
+		return problem
+	}
+	if problem := checkGateMetrics(dir, changes, *d, key); problem != nil {
 		return problem
 	}
 	d.TreeSHA, d.TicketKey = tree, key
 	return nil
 }
 
-func checkGateChanges(dir string, changes []treeChange) *failure {
+// checkGateChanges accepts open ticket rewrites and additions, and moves of
+// open tickets to closed. A move may add a closed copy, replace an earlier
+// closure, or rely on an identical closed copy already in the base tree.
+func checkGateChanges(dir, base, ticket string, changes []treeChange) *failure {
 	byPath := make(map[string]treeChange, len(changes))
 	for _, change := range changes {
 		byPath[change.path] = change
@@ -55,29 +62,66 @@ func checkGateChanges(dir string, changes []treeChange) *failure {
 	for _, change := range changes {
 		switch {
 		case policy.MatchPath(openTickets+"*.md", change.path):
-			if change.newMode == absentMode {
-				closed := byPath[closedTickets+path.Base(change.path)]
-				if closed.oldMode != absentMode || closed.newBlob != change.oldBlob {
-					return rejectPath("open ticket deletion requires an identical closed addition", change.path)
+			if change.newMode != absentMode {
+				continue
+			}
+			closedPath := closedTickets + path.Base(change.path)
+			if closed, ok := byPath[closedPath]; ok {
+				if closed.newMode == absentMode || closed.newBlob != change.oldBlob {
+					return rejectPath("open ticket deletion requires an identical closed copy", change.path)
 				}
+				continue
+			}
+			blob, problem := regularBlob(dir, base, closedPath)
+			if problem != nil {
+				return problem
+			}
+			if blob != change.oldBlob {
+				return rejectPath("open ticket deletion requires an identical closed copy", change.path)
 			}
 		case policy.MatchPath(closedTickets+"*.md", change.path):
-			if change.oldMode != absentMode {
-				return rejectPath("closed ticket cannot be modified or deleted", change.path)
+			if change.newMode == absentMode {
+				return rejectPath("closed ticket cannot be deleted", change.path)
 			}
 			open := byPath[openTickets+path.Base(change.path)]
-			if open.newMode != absentMode || open.oldBlob != change.newBlob {
-				return rejectPath("closed ticket addition requires an identical open deletion", change.path)
+			if open.path == "" || open.newMode != absentMode || open.oldBlob != change.newBlob {
+				return rejectPath("closed ticket change requires an identical open deletion", change.path)
 			}
 		case change.path == gateMetrics:
 		default:
 			return rejectPath("unsupported gate output", change.path)
 		}
 	}
-	return checkGateMetrics(dir, byPath[gateMetrics])
+	if moved := byPath[openTickets+ticket]; moved.path == "" || moved.newMode != absentMode {
+		return reject("gate patch must close the task's ticket")
+	}
+	return nil
 }
 
-func checkGateMetrics(dir string, change treeChange) *failure {
+// regularBlob returns the blob of a regular file in tree, or "" if absent.
+func regularBlob(dir, tree, name string) (string, *failure) {
+	entry, err := patchcheck.Git(dir, nil, "ls-tree", "-z", tree, "--", name)
+	if err != nil {
+		return "", failed("cannot read closed ticket")
+	}
+	if len(entry) == 0 {
+		return "", nil
+	}
+	fields := strings.Fields(strings.SplitN(string(entry), "\t", 2)[0])
+	if len(fields) != 3 || !regularOrAbsent(fields[0]) || fields[1] != "blob" {
+		return "", rejectPath("closed ticket is not a regular file", name)
+	}
+	return fields[2], nil
+}
+
+// checkGateMetrics requires one appended line that names this work.
+func checkGateMetrics(dir string, changes []treeChange, d decision, key string) *failure {
+	var change treeChange
+	for _, c := range changes {
+		if c.path == gateMetrics {
+			change = c
+		}
+	}
 	if change.path == "" || change.newMode == absentMode {
 		return reject("gate patch must append one line to " + gateMetrics)
 	}
@@ -100,6 +144,15 @@ func checkGateMetrics(dir string, change treeChange) *failure {
 	}
 	if !ok || len(appended) < 2 || bytes.IndexByte(appended, '\n') != len(appended)-1 {
 		return reject("gate patch must append one line to " + gateMetrics)
+	}
+	var line struct {
+		WorkID     string `json:"work_id"`
+		BaseCommit string `json:"base_commit"`
+		TicketKey  string `json:"ticket_key"`
+	}
+	if json.Unmarshal(appended, &line) != nil || line.WorkID != d.WorkID ||
+		line.BaseCommit != d.BaseCommit || line.TicketKey != key {
+		return reject("gate metrics line does not match the work")
 	}
 	return nil
 }

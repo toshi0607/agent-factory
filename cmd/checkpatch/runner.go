@@ -31,7 +31,7 @@ func judge(ctx context.Context, opt options, tree string, env []string, input ti
 		return 2, fmt.Errorf("snapshot generated worktree: %w", err)
 	}
 	if input.key != "" {
-		return judgeTicket(ctx, opt, tree, env, input, out)
+		return judgeTicket(ctx, opt, tree, env, input, out, stderr)
 	}
 
 	checkOut, checkLog := filepath.Join(opt.work, "out"), filepath.Join(opt.work, "check-script.log")

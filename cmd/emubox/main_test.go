@@ -2,15 +2,20 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
 
 func TestCreateArgs(t *testing.T) {
-	got := createArgs("fixture-box", "fixture-image", "/built bins", "/sockets", 12, 34, []string{"-project-number", "example-project=123456789012"})
+	got := createArgs("fixture-box", "fixture-run", "fixture-image", "/built bins", "/sockets", 12, 34, []string{"-project-number", "example-project=123456789012"})
 	want := []string{
-		"create", "--name", "fixture-box", "--pull", "never", "--network", "none", "--cap-drop", "ALL",
+		"create", "--rm", "--name", "fixture-box", "--label", "agent-factory.ticket-emu=fixture-run",
+		"--pull", "never", "--network", "none", "--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "1024", "--memory", "4g",
 		"--log-driver", "none", "--user", "12:34", "-v", "/built bins:/product:ro", "-v", "/sockets:/sock:rw",
 		"--entrypoint", "/product/emulator", "fixture-image", "-addr", "unix:/sock/emu.sock",
@@ -25,8 +30,59 @@ func TestForwardListening(t *testing.T) {
 	var out bytes.Buffer
 	input := strings.Repeat("x", 1<<20) + "\nprivate startup detail\n" + listeningPrefix + "unix:/arbitrary.sock\n" +
 		listeningPrefix + "unix:/sock/emu.sock\r\nprivate shutdown detail\n"
-	forwardListening(strings.NewReader(input), &out, "/fresh/emu.sock")
-	if want := listeningPrefix + "unix:/fresh/emu.sock\n"; out.String() != want {
-		t.Fatalf("stdout = %q, want %q", out.String(), want)
+	var checked string
+	err := forwardListening(strings.NewReader(input), &out, "/fresh/emu.sock", func(path string) error {
+		checked = path
+		return nil
+	})
+	if want := listeningPrefix + "unix:/fresh/emu.sock\n"; err != nil || out.String() != want || checked != "/fresh/emu.sock" {
+		t.Fatalf("stdout = %q, error %v, want %q", out.String(), err, want)
+	}
+
+	out.Reset()
+	err = forwardListening(strings.NewReader(listeningPrefix+"unix:/sock/emu.sock\n"), &out, "/fresh/emu.sock", func(string) error {
+		return errors.New("fixture rejection")
+	})
+	if err == nil || out.Len() != 0 {
+		t.Fatalf("rejected socket announced: %q, %v", out.String(), err)
+	}
+}
+
+func TestCheckSocket(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "regular.sock")
+	if err := os.WriteFile(regular, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.sock")
+	if err := os.Symlink(regular, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{regular, link, filepath.Join(dir, "missing.sock")} {
+		if checkSocket(path) == nil {
+			t.Errorf("accepted %s", filepath.Base(path))
+		}
+	}
+
+	short, err := os.MkdirTemp("/tmp", "eb-")
+	if err != nil {
+		t.Skipf("short temporary directory unavailable: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(short) })
+	socket := filepath.Join(short, "emu.sock")
+	lis, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Skipf("Unix bind unavailable: %v", err)
+	}
+	defer lis.Close()
+	if err := checkSocket(socket); err != nil {
+		t.Fatalf("socket rejected: %v", err)
+	}
+	socketLink := filepath.Join(short, "link.sock")
+	if err := os.Symlink(socket, socketLink); err != nil {
+		t.Fatal(err)
+	}
+	if checkSocket(socketLink) == nil {
+		t.Fatal("symlink to a socket accepted")
 	}
 }

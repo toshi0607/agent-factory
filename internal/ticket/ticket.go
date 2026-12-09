@@ -74,7 +74,7 @@ func (s *Set) Add(name string, baseline, candidate recording.Step, diffs []compa
 func (s *Set) addDiff(service, shortRPC string, occ occurrence, baseline, candidate recording.Step, diff compare.Diff) error {
 	parts := parsePath(diff.Path)
 	path := parts.normalized()
-	baseOutcome, candidateOutcome := outcome(baseline), outcome(candidate)
+	baseOutcome, candidateOutcome := Outcome(baseline), Outcome(candidate)
 	key := strings.Join([]string{service, shortRPC, baseOutcome + "->" + candidateOutcome, path}, "|")
 	if existing := s.issues[key]; existing != nil {
 		existing.scenarios[occ] = struct{}{}
@@ -101,7 +101,8 @@ func (s *Set) addDiff(service, shortRPC string, occ occurrence, baseline, candid
 	return nil
 }
 
-func outcome(step recording.Step) string {
+// Outcome is the result code of a step: its error code, SKIPPED, or OK.
+func Outcome(step recording.Step) string {
 	switch {
 	case step.Error != nil:
 		return step.Error.Code

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"google.golang.org/grpc/grpclog"
@@ -17,8 +18,8 @@ import (
 )
 
 type options struct {
-	scenarios, recordings, policy, emulator, mode, issues, corpusCommit, out, stepsOut string
-	emulatorArgs                                                                       []string
+	scenarios, recordings, policy, emulator, mode, issues, corpusCommit, out, stepsOut, socketDir string
+	emulatorArgs                                                                                  []string
 }
 
 type summary struct {
@@ -48,19 +49,20 @@ type stepResult struct {
 	Step     string `json:"step"`
 	RPC      string `json:"rpc"`
 	Result   string `json:"result"`
+	Outcome  string `json:"outcome,omitempty"`
 }
 
 func main() {
 	grpclog.SetLoggerV2(grpclog.NewLoggerV2(io.Discard, io.Discard, io.Discard))
 	// On SIGINT or SIGTERM, replay stops the current emulator before exiting.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := runContext(ctx, os.Args[1:], os.Stdout, os.Stderr, startEmulator)
+	code := runContext(ctx, os.Args[1:], os.Stdout, os.Stderr, nil)
 	stop()
 	os.Exit(code)
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	return runWithStarter(args, stdout, stderr, startEmulator)
+	return runWithStarter(args, stdout, stderr, nil)
 }
 
 func runWithStarter(args []string, stdout, stderr io.Writer, start emulatorStarter) int {
@@ -84,21 +86,28 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, st
 	flags.StringVar(&opts.corpusCommit, "corpus-commit", "unknown", "corpus commit SHA")
 	flags.StringVar(&opts.out, "out", "", "metrics JSON file")
 	flags.StringVar(&opts.stepsOut, "steps-out", "", "training step results JSON file")
+	flags.StringVar(&opts.socketDir, "emulator-socket-dir", "", "directory that must contain the announced Unix socket")
 
 	parseErr := flags.Parse(args)
-	invalidTrainingFlag := false
+	invalidFlag := false
 	flags.Visit(func(f *flag.Flag) {
 		if (f.Name == "issues" || f.Name == "steps-out") && (opts.mode == "holdout" || f.Value.String() == "") {
-			invalidTrainingFlag = true
+			invalidFlag = true
+		}
+		if f.Name == "emulator-socket-dir" && !filepath.IsAbs(f.Value.String()) {
+			invalidFlag = true
 		}
 	})
 	if parseErr != nil || flags.NArg() != 0 || opts.scenarios == "" || opts.recordings == "" ||
 		opts.policy == "" || opts.emulator == "" || (opts.mode != "training" && opts.mode != "holdout") ||
-		invalidTrainingFlag {
-		fmt.Fprintln(stderr, "usage: replay -scenarios <dir> -recordings <dir> -policy <file> -emulator <binary> -mode training|holdout [-emulator-arg <arg>]... [-issues <dir>] [-corpus-commit <sha>] [-out <metrics.json>] [-steps-out <steps.json>]")
+		invalidFlag {
+		fmt.Fprintln(stderr, "usage: replay -scenarios <dir> -recordings <dir> -policy <file> -emulator <binary> -mode training|holdout [-emulator-arg <arg>]... [-issues <dir>] [-corpus-commit <sha>] [-out <metrics.json>] [-steps-out <steps.json>] [-emulator-socket-dir <dir>]")
 		return 1
 	}
 
+	if start == nil {
+		start = emulatorStarterFor(opts.socketDir)
+	}
 	report := replay(ctx, opts, start)
 	var output any = report
 	if opts.mode == "holdout" {

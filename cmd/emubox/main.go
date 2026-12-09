@@ -3,16 +3,19 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,8 +25,16 @@ import (
 const (
 	containerSocket = "/sock/emu.sock"
 	listeningPrefix = "google-cloud-emulator listening on "
-	controlTimeout  = 2 * time.Second
+	// labelKey marks every emulator container so checkpatch can sweep them.
+	labelKey = "agent-factory.ticket-emu"
+	// controlTimeout bounds create and inspect, which a signal also aborts.
+	controlTimeout = 10 * time.Second
+	// stopBudget bounds stop and removal together. Replay sends SIGTERM and
+	// sends SIGKILL after its 5 s shutdownLimit, so the budget stays below it.
+	stopBudget = 4 * time.Second
 )
+
+var labelValue = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
@@ -40,12 +51,15 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 	addr := flags.String("addr", "", "address argument supplied by replay")
 	image := flags.String("image", "", "local Docker image")
 	binaryDir := flags.String("binary-dir", "", "directory containing emulator")
+	label := flags.String("label", "", "value of the container label "+labelKey)
+	socketRoot := flags.String("socket-root", "", "parent of the per-run socket directory")
 	if flags.Parse(args) != nil || *addr != "127.0.0.1:0" || *image == "" || strings.HasPrefix(*image, "-") ||
-		!filepath.IsAbs(*binaryDir) || strings.ContainsAny(*binaryDir, ":,") {
+		!filepath.IsAbs(*binaryDir) || strings.ContainsAny(*binaryDir, ":,") || !labelValue.MatchString(*label) ||
+		(*socketRoot != "" && !filepath.IsAbs(*socketRoot)) {
 		return errors.New("invalid wrapper arguments")
 	}
 
-	sockets, err := os.MkdirTemp("", "s-")
+	sockets, err := os.MkdirTemp(*socketRoot, "s-")
 	if err != nil {
 		return errors.New("cannot create emulator socket directory")
 	}
@@ -62,12 +76,18 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 	}
 	name := "ticket-emu-" + strings.ToLower(rand.Text())
 	// Arm removal before asking Docker to create the container.
+	var stopDeadline time.Time
 	defer func() {
-		if !dockerControl("rm", "-fv", name) && err == nil {
+		if stopDeadline.IsZero() {
+			stopDeadline = time.Now().Add(stopBudget)
+		}
+		removeCtx, cancel := context.WithDeadline(context.Background(), stopDeadline)
+		defer cancel()
+		if !removeContainer(removeCtx, name) && err == nil {
 			err = errors.New("cannot remove emulator container")
 		}
 	}()
-	if !dockerControl(createArgs(name, *image, *binaryDir, sockets, uid, gid, flags.Args())...) {
+	if !dockerControl(ctx, createArgs(name, *label, *image, *binaryDir, sockets, uid, gid, flags.Args())...) {
 		return errors.New("cannot create emulator container")
 	}
 	if ctx.Err() != nil {
@@ -85,7 +105,9 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 		return errors.New("cannot open emulator output pipe")
 	}
 	defer output.Close()
-	cmd := exec.CommandContext(ctx, "docker", "start", "--attach", name)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	cmd := exec.CommandContext(runCtx, "docker", "start", "--attach", name)
 	cmd.Stdout = writer
 	err = cmd.Start()
 	writer.Close()
@@ -93,33 +115,61 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 		return errors.New("cannot start emulator container")
 	}
 
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	go func() {
-		defer close(done)
-		forwardListening(output, stdout, filepath.Join(sockets, "emu.sock"))
+		err := forwardListening(output, stdout, filepath.Join(sockets, "emu.sock"), checkSocket)
+		if err != nil {
+			cancelRun()
+		}
+		done <- err
 	}()
 	err = cmd.Wait()
 	if ctx.Err() != nil {
-		// Forward SIGTERM to the container, with a bounded grace period.
-		dockerControl("stop", "--signal", "SIGTERM", "--time", "1", name)
+		// Forward SIGTERM to the container; stop and removal share stopBudget.
+		stopDeadline = time.Now().Add(stopBudget)
+		stopCtx, cancel := context.WithDeadline(context.Background(), stopDeadline)
+		exec.CommandContext(stopCtx, "docker", "stop", "--signal", "SIGTERM", "--time", "1", name).Run()
+		cancel()
 		err = nil
 	}
-	<-done
+	if socketErr := <-done; socketErr != nil {
+		return socketErr
+	}
 	if err != nil {
 		return errors.New("emulator container exited unsuccessfully")
 	}
 	return nil
 }
 
-func dockerControl(args ...string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), controlTimeout)
+func dockerControl(ctx context.Context, args ...string) bool {
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
 	defer cancel()
 	return exec.CommandContext(ctx, "docker", args...).Run() == nil
 }
 
-func createArgs(name, image, binaries, sockets string, uid, gid int, args []string) []string {
+// removeContainer force-removes the container. --rm may have removed it
+// already, so a failed removal succeeds when Docker no longer knows the name.
+func removeContainer(ctx context.Context, name string) bool {
+	if exec.CommandContext(ctx, "docker", "rm", "-fv", name).Run() == nil {
+		return true
+	}
+	out, err := exec.CommandContext(ctx, "docker", "container", "inspect", "--format", "{{.Id}}", name).CombinedOutput()
+	return err != nil && ctx.Err() == nil && bytes.Contains(out, []byte("No such"))
+}
+
+// checkSocket requires the announced path to be a Unix socket, not a symlink.
+func checkSocket(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode().Type() != fs.ModeSocket {
+		return errors.New("emulator socket is not a Unix socket")
+	}
+	return nil
+}
+
+func createArgs(name, label, image, binaries, sockets string, uid, gid int, args []string) []string {
 	return append([]string{
-		"create", "--name", name, "--pull", "never", "--network", "none", "--cap-drop", "ALL",
+		"create", "--rm", "--name", name, "--label", labelKey + "=" + label,
+		"--pull", "never", "--network", "none", "--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "1024", "--memory", "4g",
 		"--log-driver", "none", "--user", strconv.Itoa(uid) + ":" + strconv.Itoa(gid),
 		"-v", binaries + ":/product:ro", "-v", sockets + ":/sock:rw",
@@ -127,18 +177,23 @@ func createArgs(name, image, binaries, sockets string, uid, gid int, args []stri
 	}, args...)
 }
 
-func forwardListening(input io.Reader, output io.Writer, hostSocket string) {
+// forwardListening announces hostSocket once the container reports its
+// socket and check accepts the host path.
+func forwardListening(input io.Reader, output io.Writer, hostSocket string, check func(string) error) error {
 	reader := bufio.NewReader(input)
 	partial := false
 	for {
 		line, more, err := reader.ReadLine()
 		if err != nil {
-			return
+			return nil
 		}
 		if !partial && !more && string(line) == listeningPrefix+"unix:"+containerSocket {
+			if err := check(hostSocket); err != nil {
+				return err
+			}
 			fmt.Fprintln(output, listeningPrefix+"unix:"+hostSocket)
 			io.Copy(io.Discard, reader)
-			return
+			return nil
 		}
 		partial = more
 	}

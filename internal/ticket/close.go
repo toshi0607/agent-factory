@@ -24,6 +24,8 @@ func OpenKeys(issuesDir string) ([]string, error) {
 }
 
 // Close moves matching open tickets to closed and returns their sorted file names.
+// An existing closed copy with different content is replaced by the open file;
+// an identical copy is kept and the open file is removed.
 func Close(issuesDir string, keys []string) (moved []string, err error) {
 	if len(keys) == 0 {
 		return nil, nil
@@ -74,10 +76,7 @@ func Close(issuesDir string, keys []string) (moved []string, err error) {
 		if err != nil {
 			return nil, err
 		}
-		if !bytes.Equal(dest, src) {
-			return nil, fmt.Errorf("closed ticket differs: %s", target)
-		}
-		identical[file.name] = true
+		identical[file.name] = bytes.Equal(dest, src)
 	}
 
 	if err := os.MkdirAll(closed, 0o755); err != nil {

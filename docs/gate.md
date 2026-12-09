@@ -9,7 +9,9 @@ network connections.
 gate -ticket-key <key> \
   -before-steps <before.json> -after-steps <after.json> \
   -after-metrics <after-metrics.json> -issues <dir> \
-  -scenarios <training-dir> -handlers <handler-dir> -metrics-file <metrics.jsonl> \
+  -before-issues <dir> -base-issues <dir> \
+  -scenarios <training-dir> -handlers <handler-dir> -base-handlers <dir> \
+  -metrics-file <metrics.jsonl> \
   -work-id <id> -base-commit <sha> -now <RFC3339> -out <verdict.json>
 ```
 
@@ -19,18 +21,23 @@ gate -ticket-key <key> \
   emulators with the same scenarios, recordings, and comparison policy.
   Supply the corresponding `-steps-out` files as `-before-steps` and
   `-after-steps`.
+- Run the before replay with `-issues` pointing to a directory without open
+  tickets, so that its `open/` holds exactly the tickets the base emulator
+  produces. Supply that directory as `-before-issues` and the base tree's
+  committed issue directory as `-base-issues`.
 - Start with the open issues from before the fix. Run the after replay with
   `-issues` pointing to this issue directory and `-out` pointing to
   `-after-metrics`. The after replay writes current and newly opened tickets
   under `open/` and reports vanished keys in `tickets.stale`. Pass that same
   issue directory to gate before changing its contents.
-- Supply the training scenario directory as `-scenarios` and the handler
-  sources for the after emulator as `-handlers`. Supply the target's front
-  matter key as `-ticket-key`.
+- Supply the training scenario directory as `-scenarios`, the handler
+  sources for the after emulator as `-handlers`, and the base tree's handler
+  sources as `-base-handlers`. A missing base directory makes every handler
+  file new. Supply the target's front matter key as `-ticket-key`.
 - Set `-work-id` and `-base-commit` for the metrics record. Gate checks that
   `-now` is RFC3339 and records the supplied string. Choose a
   `-metrics-file` for the JSON Lines log and a separate `-out` path outside
-  the issue directory and apart from the replay inputs. The verdict's
+  the three issue directories and apart from the replay inputs. The verdict's
   parent directory must exist.
 
 Keep the emulator under test from writing any gate inputs or outputs,
@@ -42,22 +49,41 @@ write access to its outputs and the issue directory while it runs.
 
 For [ticket work](ticket-work.md), checkpatch builds the base emulator and the
 patched emulator after generation and regression checks. Both replays use the
-base scenarios, recordings, and corpus commit, with separate copies of the base
-issues. Checkpatch passes both step reports, the after metrics and issues, and
-the patched handler directory to gate. Gate appends its metrics line to a scratch
+base scenarios, recordings, and corpus commit. The before replay starts from an
+empty issue directory and the after replay from a copy of the base issues.
+Checkpatch passes both step reports and issue directories, the after metrics,
+the committed base issues, and the patched and base handler directories to
+gate. A before replay that exits non-zero or exceeds its time limit is an
+infrastructure error. An after replay that exits non-zero, for example because
+the patched emulator does not start, crashes on startup, or announces a
+malformed address, or that exceeds its limit is a failed verdict named
+`after-replay-failed`. Each replay run has a 20-minute limit. On expiry
+checkpatch sends SIGTERM to replay and kills replay's process group 6 seconds
+later. Gate appends its metrics line to a scratch
 copy of `metrics/loop.jsonl`, or creates the scratch file if the tree has none.
 
 With the Docker runner, trusted replay and gate run on the host. Builds and
 regression use the existing network-disabled build environment. The base and
 candidate builds each have a separate writable build cache. For each
-scenario, replay launches the trusted `emubox` wrapper, which starts a container
-with `--network none`, dropped capabilities, no new privileges, a read-only
-root filesystem, a 1024 PID limit, and a 4 GiB memory limit. The two mounts
+scenario, replay launches the trusted `emubox` wrapper, which creates a container
+with `--rm`, the label `agent-factory.ticket-emu=<token>`, `--network none`,
+dropped capabilities, no new privileges, a read-only root filesystem, a 1024
+PID limit, and a 4 GiB memory limit. Checkpatch generates the token for each
+judge run and, on every exit from ticket judging, force-removes the containers
+that carry it within a bounded time. It reports a failure to stderr with a
+fixed message. The two mounts
 are the build directory (read-only) and a fresh per-scenario socket directory
 (read-write). The product must listen with `-addr unix:/sock/emu.sock` and print
-`google-cloud-emulator listening on unix:/sock/emu.sock`. The wrapper announces
-the socket's host path, forwards termination, and removes the container and
-socket directory. The P0 internal bridge uses an isolated gateway, which
+`google-cloud-emulator listening on unix:/sock/emu.sock`. The wrapper creates the socket directory
+inside a short-lived root that checkpatch creates under the system temporary
+directory. Before announcing the socket's host path, the wrapper requires it
+to be a Unix socket rather than a symlink. Checkpatch passes the root to
+replay as `-emulator-socket-dir`, so replay dials no other path. On
+termination the wrapper forwards SIGTERM with `docker stop --time 1`, then
+removes the container and socket directory. Stop and removal share a 4-second
+budget, which stays below replay's 5-second SIGTERM-to-SIGKILL window for the
+wrapper's process group. Create and inspect calls have a 10-second limit and
+end early on termination. The P0 internal bridge uses an isolated gateway, which
 prevents the host from connecting to it.
 
 The emulator container has no mounts for the corpus, step reports, issue
@@ -76,19 +102,38 @@ appear in the verdict in the order shown.
 | `tool-errors` | The after replay reports no tool errors. |
 | `step-set-changed` | Both step files contain the same set of scenario and step pairs. |
 | `ticket-still-open` | The target key appears in the after metrics' `tickets.stale` list. A key absent from the preceding open ticket set is a usage error. |
+| `ticket-step-outcome` | At every scenario step listed in the target ticket written by the before replay, the after result is `match`, or `mismatch` with `outcome` `same`. The patched emulator must return the recorded result code there, although field differences may remain. |
 | `regression` | Every step marked `match` before is still present and marked `match` after. |
 | `corpus-text` | No unquoted Go string literal contains a training scenario slug of at least eight characters, `example-project`, or `123456789012`. |
 
+The rule against regressions also keeps the after matching count at or above
+the before count. A fix need not raise it: implementing an unimplemented RPC
+often replaces one `unimplemented` key with field-level keys at the same step.
+
+Before evaluating the rules, gate checks the base run. The target key must be
+among the `recording-diff` tickets in `-before-issues/open`; otherwise gate
+exits 2 with `gate: base emulator does not reproduce the ticket`. The
+`recording-diff` keys there must equal those committed in `-base-issues/open`;
+otherwise gate exits 2 with `gate: base replay disagrees with committed
+tickets`. Tickets with another origin, such as definition tickets, are ignored
+by this comparison.
+
 The string check is case-sensitive and walks the handler directory
-recursively. It skips `*.gen.go`, `*_test.go`, and files with the standard
-Go generated-code comment. The verdict lists only the relative file path
+recursively. It skips `*.gen.go` and `*_test.go`, and files whose content is
+identical to the same path under `-base-handlers`. Within a `+` expression,
+it joins each run of adjacent string literals, including parenthesized ones,
+and matches the joined text. It does not evaluate other expressions, such as
+`fmt.Sprintf` calls or concatenation through named constants. The verdict lists only the relative file path
 and physical line number of each finding. It includes at most 50 source
 locations and 50 regressed steps, along with both matching counts and the
 number of steps in the after file.
 
 New tickets are allowed and their sorted keys appear in `opened`. On
-pass, gate closes all vanished keys and lists them in `closed`, then
-appends one JSON object to the metrics log. It creates the metrics log
+pass, gate closes the vanished keys of `recording-diff` tickets and lists
+them in `closed`. Tickets with another origin are never closed. A closed
+copy with different content is replaced by the open file, and an identical
+copy is kept while the open file is removed. Either way, gate lists the file
+name in `reclosed`. Gate then appends one JSON object to the metrics log. It creates the metrics log
 and its parent directories as needed. The record contains the supplied
 time, work ID, base commit and ticket key, the before and after step and
 ticket counts, the after pending count, and the sorted closed and opened
@@ -100,5 +145,5 @@ keys. On a rejected verdict, gate writes only the verdict.
 | --- | --- |
 | `0` | The fix passed, tickets were closed, and the metrics and verdict were written. |
 | `1` | Invalid usage or a target key that was not open before the after replay. |
-| `2` | Tool error, such as malformed or unreadable input or an I/O failure. |
+| `2` | Tool error, such as malformed or unreadable input or an I/O failure, or a base run that does not reproduce the committed tickets. |
 | `3` | The fix failed one or more verdict rules and the verdict was written. |

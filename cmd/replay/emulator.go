@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -29,13 +30,16 @@ const (
 	listeningLine = "google-cloud-emulator listening on "
 )
 
-func startEmulator(binary string, args ...string) (*grpc.ClientConn, func() error, error) {
-	return startProcess(binary, startupLimit, shutdownLimit, args...)
+// emulatorStarterFor starts emulators; a nonempty socketDir must contain the announced Unix socket.
+func emulatorStarterFor(socketDir string) emulatorStarter {
+	return func(binary string, args ...string) (*grpc.ClientConn, func() error, error) {
+		return startProcess(binary, startupLimit, shutdownLimit, socketDir, args...)
+	}
 }
 
 // startProcess runs the emulator with only PATH and a private HOME and TMPDIR
 // in its own process group, so stop can end any processes it starts.
-func startProcess(binary string, startup, shutdown time.Duration, args ...string) (*grpc.ClientConn, func() error, error) {
+func startProcess(binary string, startup, shutdown time.Duration, socketDir string, args ...string) (*grpc.ClientConn, func() error, error) {
 	home, err := os.MkdirTemp("", "replay-emulator-")
 	if err != nil {
 		return nil, nil, err
@@ -99,7 +103,7 @@ func startProcess(binary string, startup, shutdown time.Duration, args ...string
 		if !ok {
 			return nil, nil, errors.Join(errors.New("emulator stdout closed before the listening line"), stop())
 		}
-		if err := validateListeningAddress(addr); err != nil {
+		if err := validateListeningAddress(addr, socketDir); err != nil {
 			return nil, nil, errors.Join(err, stop())
 		}
 		conn, err := newEmulatorClient(addr)
@@ -128,17 +132,44 @@ func readListeningAddress(output io.Reader, listening chan<- string) {
 	}
 }
 
-func validateListeningAddress(addr string) error {
+func validateListeningAddress(addr, socketDir string) error {
 	if socket, ok := strings.CutPrefix(addr, "unix:"); ok {
 		if !filepath.IsAbs(socket) || strings.ContainsRune(socket, 0) {
 			return errors.New("emulator Unix socket path must be absolute")
 		}
+		if socketDir != "" {
+			return checkSocketPath(socket, socketDir)
+		}
 		return nil
+	}
+	if socketDir != "" {
+		return errors.New("emulator must listen on a Unix socket")
 	}
 	host, port, err := net.SplitHostPort(addr)
 	portNumber, portErr := strconv.ParseUint(port, 10, 16)
 	if err != nil || host != "127.0.0.1" || portErr != nil || portNumber == 0 {
 		return errors.New("emulator listening address must be 127.0.0.1 with a nonzero numeric port")
+	}
+	return nil
+}
+
+// checkSocketPath requires a socket file, not a symlink, below socketDir.
+func checkSocketPath(socket, socketDir string) error {
+	root, err := filepath.EvalSymlinks(socketDir)
+	if err != nil {
+		return errors.New("cannot resolve emulator socket directory")
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(socket))
+	if err != nil {
+		return errors.New("cannot resolve emulator socket parent")
+	}
+	rel, err := filepath.Rel(root, parent)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errors.New("emulator Unix socket is outside the socket directory")
+	}
+	info, err := os.Lstat(socket)
+	if err != nil || info.Mode().Type() != fs.ModeSocket {
+		return errors.New("emulator Unix socket path is not a socket")
 	}
 	return nil
 }
