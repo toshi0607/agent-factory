@@ -120,7 +120,7 @@ func TestReserveCommand(t *testing.T) {
 			}
 			if tc.state.month != "2026-11" || tc.state.workID != "work-1" ||
 				!maps.Equal(tc.state.counts, map[string]int{"sm-read": 60, "sm-write": 20, "tasks-write": 10}) ||
-				!maps.Equal(tc.state.monthly, map[string]int{"sm-read": 6000, "sm-write": 3000, "tasks-write": 500}) ||
+				!maps.Equal(tc.state.monthly, map[string]int{"sm-read": 6000, "sm-write": 6000, "tasks-write": 500}) ||
 				tc.state.meta != (factorystate.ReservationMeta{RunID: "42", RunAttempt: "2"}) {
 				t.Fatalf("reservation passed to ledger = %+v", tc.state)
 			}

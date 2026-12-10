@@ -26,7 +26,7 @@ func TestOptionalExternalPolicy(t *testing.T) {
 	if p.External.StopAfterDenials != 40 {
 		t.Fatalf("unexpected external denial limit: %d", p.External.StopAfterDenials)
 	}
-	if p.External.Budgets.MonthlyCalls["sm-write"] != 3_000 || p.External.Budgets.JobCalls["sm-write"] != 20 ||
+	if p.External.Budgets.MonthlyCalls["sm-write"] != 6_000 || p.External.Budgets.JobCalls["sm-write"] != 20 ||
 		p.External.Budgets.RecordJobCalls["sm-write"] != 500 || p.External.Budgets.RecordJobCalls["sm-read"] != 500 {
 		t.Fatalf("unexpected external budgets: %+v", p.External.Budgets)
 	}
@@ -66,18 +66,18 @@ func TestInvalidExternalPolicies(t *testing.T) {
 		{"upstream port", "secretmanager.googleapis.com:443", "secretmanager.googleapis.com:8443", "upstream"},
 		{"upstream missing subdomain", "secretmanager.googleapis.com:443", "googleapis.com:443", "upstream"},
 		{"upstream bracketed hostname", "secretmanager.googleapis.com:443", "\"[secretmanager.googleapis.com]:443\"", "upstream"},
-		{"missing monthly category", "sm-write: 3000, ", "", "requires positive monthly_calls and job_calls"},
+		{"missing monthly category", "sm-write: 6000, ", "", "requires positive monthly_calls and job_calls"},
 		{"missing job category", "sm-write: 20, ", "", "requires positive monthly_calls and job_calls"},
-		{"unused monthly category", "sm-write: 3000,", "sm-write: 3000, unused: 1,", "external budget \"unused\""},
+		{"unused monthly category", "sm-write: 6000,", "sm-write: 6000, unused: 1,", "external budget \"unused\""},
 		{"unused job category", "sm-write: 20,", "sm-write: 20, unused: 1,", "external job_calls budget \"unused\""},
 		{"zero budget", "sm-write: 20,", "sm-write: 0,", "positive integer"},
 		{"negative budget", "sm-write: 20,", "sm-write: -1,", "positive integer"},
 		{"float budget", "sm-write: 20,", "sm-write: 20.5,", "positive integer"},
 		{"quoted budget", "sm-write: 20,", "sm-write: \"20\",", "positive integer"},
 		{"unused record category", "record_job_calls: {", "record_job_calls: {unused: 1, ", "record_job_calls <= monthly_calls"},
-		{"record exceeds monthly", "record_job_calls: {sm-write: 500", "record_job_calls: {sm-write: 3001", "record_job_calls <= monthly_calls"},
+		{"record exceeds monthly", "record_job_calls: {sm-write: 500", "record_job_calls: {sm-write: 6001", "record_job_calls <= monthly_calls"},
 		{"zero record budget", "record_job_calls: {sm-write: 500", "record_job_calls: {sm-write: 0", "positive integer"},
-		{"job exceeds monthly", "sm-write: 20,", "sm-write: 3001,", "job_calls <= monthly_calls"},
+		{"job exceeds monthly", "sm-write: 20,", "sm-write: 6001,", "job_calls <= monthly_calls"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			source := strings.Replace(string(data), tt.old, tt.replacement, 1)

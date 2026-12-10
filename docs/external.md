@@ -72,7 +72,7 @@ set with `corpus check -min-per-rpc 0` before starting the gateway. It reports t
 violation count.
 
 `gateway reserve -job-budget record_job_calls` reserves 500 reads and 500
-writes against the monthly limits of 6,000 reads and 3,000 writes. The recorder
+writes against the monthly limits of 6,000 reads and 6,000 writes. The recorder
 runs for at most 15 minutes on the same internal network as the acceptance
 client and receives the reserved counts as `-reserved-read` and
 `-reserved-write`. It reads the scenarios and policy from read-only mounts and
