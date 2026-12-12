@@ -94,11 +94,11 @@ def mutations(source):
     yield "remove timeout", replace(source, "timeout --signal=TERM --kill-after=10 300 docker run", "docker run")
     yield "remove stdout limit", replace(source, "| head -c 1048576 > \"$RUNNER_TEMP/external/client.json\"", '> "$RUNNER_TEMP/external/client.json"')
 
-    recorder = "900 docker run --name p0-ext-client --network p0-ext-net"
+    recorder = "1500 docker run --name p0-ext-client --network p0-ext-net"
     for change in ("--env GITHUB_TOKEN", "--network host", "--privileged"):
         yield f"recorder with {change}", replace(source, recorder, f"{recorder} {change}")
-    yield "recorder without timeout", replace(source, "timeout --signal=TERM --kill-after=75 900 docker run", "docker run")
-    yield "recorder without cleanup grace", replace(source, "--kill-after=75 900", "--kill-after=10 900")
+    yield "recorder without timeout", replace(source, "timeout --signal=TERM --kill-after=75 1500 docker run", "docker run")
+    yield "recorder without cleanup grace", replace(source, "--kill-after=75 1500", "--kill-after=10 1500")
     yield "recorder without reservations", replace(
         source, ' \\\n            -reserved-read "$RESERVED_READ" -reserved-write "$RESERVED_WRITE" 2>/dev/null', " 2>/dev/null"
     )

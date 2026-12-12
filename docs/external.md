@@ -77,7 +77,7 @@ monthly budget is exhausted, record mode skips recording and fails the workflow
 after the audit job finishes. The audit still records `external=success`, so
 the budget skip does not set the stop flag.
 
-The recorder runs for at most 15 minutes on the same internal network as the
+The recorder runs for at most 25 minutes on the same internal network as the
 acceptance client and receives the reserved counts as `-reserved-read` and
 `-reserved-write`. It reads the scenarios and policy from read-only mounts and
 writes redacted JSON Lines to its output directory. It uses the recorder

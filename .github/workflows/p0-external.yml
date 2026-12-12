@@ -331,7 +331,7 @@ jobs:
           mkdir -m 0700 "$private/recordings"
           sudo chown 65534:65534 "$private/recordings"
           # The recorder needs up to 60 seconds after SIGTERM for cleanup and its sweep.
-          timeout --signal=TERM --kill-after=75 900 docker run --name p0-ext-client --network p0-ext-net \
+          timeout --signal=TERM --kill-after=75 1500 docker run --name p0-ext-client --network p0-ext-net \
             --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
             --pids-limit 64 --memory 256m --log-driver=none --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
             --mount type=bind,source="$RUNNER_TEMP/bin/recorder",target=/opt/factory/recorder,readonly \
