@@ -1,0 +1,20 @@
+name: secretmanager/delete-created
+rpc_under_test: DeleteSecret
+cost: free
+steps:
+  - id: create
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/CreateSecret
+    request:
+      parent: projects/${PROJECT}
+      secret_id: ${RUN}-delete-created-a
+      secret: {replication: {automatic: {}}}
+  - id: get
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/GetSecret
+    request: {name: 'projects/${PROJECT}/secrets/${RUN}-delete-created-a'}
+  - id: remove
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/DeleteSecret
+    request: {name: 'projects/${PROJECT}/secrets/${RUN}-delete-created-a'}
+cleanup:
+  - id: delete
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/DeleteSecret
+    request: {name: 'projects/${PROJECT}/secrets/${RUN}-delete-created-a'}

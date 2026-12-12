@@ -1,0 +1,20 @@
+name: secretmanager/version-access
+rpc_under_test: AccessSecretVersion
+cost: free
+steps:
+  - id: create
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/CreateSecret
+    request:
+      parent: projects/${PROJECT}
+      secret_id: ${RUN}-version-access-a
+      secret: {replication: {automatic: {}}}
+  - id: add
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/AddSecretVersion
+    request: {parent: 'projects/${PROJECT}/secrets/${RUN}-version-access-a', payload: {data: aGVsbG8=}}
+  - id: access
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/AccessSecretVersion
+    request: {name: 'projects/${PROJECT}/secrets/${RUN}-version-access-a/versions/1'}
+cleanup:
+  - id: delete
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/DeleteSecret
+    request: {name: 'projects/${PROJECT}/secrets/${RUN}-version-access-a'}

@@ -1,0 +1,79 @@
+product: {repository: example/product, module: example.com/product}
+toolchain:
+  go:
+    version: go1.26.0
+    filename: go1.26.0.linux-amd64.tar.gz
+    url: https://example.com/go.tar.gz
+    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    size_bytes: 1
+egress:
+  test: {allowed_hosts: [example.com]}
+roles:
+  test: {agent: test, model: test, prompt: prompt.md, budget: {llm_usd_cents: 1, minutes: 1}}
+external:
+  stop_after_denials: 2
+  resource_patterns:
+    secret: "projects/{project}/secrets/{run}-*"
+    subscription: "projects/{project}/subscriptions/{run}-*"
+    topic: "projects/{project}/topics/{run}-*"
+    queue: "projects/{project}/locations/*/queues/{run}-*"
+  lists:
+    test_members: ["serviceAccount:{test_member}"]
+    iam_roles: ["roles/secretmanager.secretAccessor"]
+  budgets:
+    monthly_calls: {sm-read: 100, sm-write: 100, ps-write: 10, tasks-write: 10}
+    job_calls: {sm-read: 10, sm-write: 10, ps-write: 10, tasks-write: 10}
+  services:
+    google.cloud.secretmanager.v1.SecretManagerService:
+      upstream: secretmanager.googleapis.com:443
+      methods:
+        SetIamPolicy:
+          category: sm-write
+          fields: [resource, policy, policy.version, policy.etag, policy.bindings, policy.bindings.role, policy.bindings.members]
+          resources:
+            - {id: resource, expr: 'request.resource', pattern: secret}
+          conditions:
+            - {id: iam-roles, expr: 'has(request.policy) && request.policy.bindings.all(b, b.role in iam_roles)'}
+            - {id: iam-members, expr: 'request.policy.bindings.all(b, b.members.all(m, m in test_members))'}
+        GetIamPolicy:
+          category: sm-read
+          fields: [resource, options, options.requested_policy_version]
+          resources:
+            - {id: resource, expr: 'request.resource', pattern: secret}
+        TestIamPermissions:
+          category: sm-read
+          fields: [resource, permissions]
+          resources:
+            - {id: resource, expr: 'request.resource', pattern: secret}
+        ListSecretVersions:
+          category: sm-read
+          fields: [parent, filter]
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: secret}
+          conditions:
+            - {id: filter-size, expr: 'request.filter.size() <= 1048576'}
+        UpdateSecret:
+          category: sm-write
+          fields: [secret, secret.name, secret.create_time.*, update_mask, update_mask.paths]
+          resources:
+            - {id: name, expr: 'request.secret.name', pattern: secret}
+    google.pubsub.v1.Subscriber:
+      upstream: pubsub.googleapis.com:443
+      methods:
+        CreateSubscription:
+          category: ps-write
+          fields: [name, topic, enable_message_ordering]
+          resources:
+            - {id: name, expr: 'request.name', pattern: subscription}
+            - {id: topic, expr: 'request.topic', pattern: topic}
+    google.cloud.tasks.v2.CloudTasks:
+      upstream: cloudtasks.googleapis.com:443
+      methods:
+        CreateTask:
+          category: tasks-write
+          fields: [parent, response_view]
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: queue}
+compare:
+  opaque:
+    - {message: google.cloud.secretmanager.v1.Secret, field: etag, kind: value}

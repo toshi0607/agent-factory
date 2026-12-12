@@ -29,6 +29,7 @@ type summary struct {
 	Steps         int     `json:"steps"`
 	MatchingSteps int     `json:"matching_steps"`
 	MatchRate     float64 `json:"match_rate"`
+	PendingSteps  int     `json:"pending_steps"`
 }
 
 type rpcMetrics struct {
@@ -38,7 +39,6 @@ type rpcMetrics struct {
 
 type trainingMetrics struct {
 	summary
-	PendingSteps int                   `json:"pending_steps"`
 	PerRPC       map[string]rpcMetrics `json:"per_rpc"`
 	Tickets      ticket.Metrics        `json:"tickets"`
 	ToolErrors   []string              `json:"tool_errors"`

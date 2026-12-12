@@ -32,6 +32,7 @@ type method struct {
 	service, name, category, upstream string
 	input                             protoreflect.MessageType
 	fields                            fieldSet
+	conditionFields                   map[string]bool
 	resources                         []resourceRule
 	conditions                        []expression
 }
@@ -141,14 +142,16 @@ func loadMethod(input protoreflect.MessageDescriptor, spec policy.ExternalMethod
 		maps.Copy(covered, referenced)
 		m.resources = append(m.resources, resourceRule{expression{rule.ID, program}, patterns[rule.Pattern]})
 	}
+	m.conditionFields = make(map[string]bool)
 	for _, rule := range spec.Conditions {
 		program, tree, err := compile(conditionsEnv, rule.Expr, cel.BoolType)
 		if err != nil {
 			return method{}, fmt.Errorf("condition rule %q: %w", rule.ID, err)
 		}
 		m.conditions = append(m.conditions, expression{rule.ID, program})
-		markRequestFields(tree.NativeRep(), tree.NativeRep().Expr(), requestScope, covered)
+		markRequestFields(tree.NativeRep(), tree.NativeRep().Expr(), requestScope, m.conditionFields)
 	}
+	maps.Copy(covered, m.conditionFields)
 	maxCoveredLen := 0
 	for path := range covered {
 		maxCoveredLen = max(maxCoveredLen, len(path))
@@ -178,4 +181,43 @@ func compile(env *cel.Env, source string, resultTypes ...*cel.Type) (cel.Program
 	}
 	program, err := env.Program(tree, cel.CostLimit(evaluationCostLimit))
 	return program, tree, err
+}
+
+// Category returns the budget category of an allowed method.
+func (e *Engine) Category(fullMethod string) (string, bool) {
+	m, ok := e.methods[fullMethod]
+	return m.category, ok
+}
+
+// Categories returns the sorted budget categories of a service's allowed methods.
+func (e *Engine) Categories(service string) []string {
+	seen := make(map[string]bool)
+	for _, m := range e.methods {
+		if m.service == service {
+			seen[m.category] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+// FieldAllowed reports whether the method's field list allows a request field path.
+func (e *Engine) FieldAllowed(fullMethod, path string) bool {
+	m, ok := e.methods[fullMethod]
+	return ok && m.fields.allows(path)
+}
+
+// ConditionField reports whether a condition reads the request field path,
+// one of its ancestors, or one of its descendants.
+func (e *Engine) ConditionField(fullMethod, path string) bool {
+	m, ok := e.methods[fullMethod]
+	if !ok {
+		return true
+	}
+	for referenced := range m.conditionFields {
+		if referenced == path || strings.HasPrefix(referenced, path+".") || strings.HasPrefix(path, referenced+".") ||
+			strings.HasSuffix(referenced, ".*") {
+			return true
+		}
+	}
+	return false
 }

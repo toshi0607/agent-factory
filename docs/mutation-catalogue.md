@@ -223,3 +223,13 @@ short, except under `create-id-length`, which sets the total on purpose.
   holdout and change the split of existing files.
 - Whether a denied step produces a recording line, and how it counts
   against `stop_after_denials`.
+
+## Resolved
+
+- Field list: exact paths plus `.*` subtrees (`internal/extpolicy/decide.go:251`, `internal/extpolicy/fields.go:24`).
+- Pattern `*`: the capture must match `[A-Za-z0-9_-]+`, so `/`, `.`, `~` and the empty string are denied (`internal/extpolicy/decide.go:49`, `:230`).
+- Run prefix: `corpus check` requires the scenario's own slug (`internal/scenario/check.go:108`), so rule 3 holds.
+- `create-id-length` stays disabled: recordings redact the run ID to `r0` (`internal/recording/redact.go:23`); the gateway accepts 6 to 21 characters (`internal/extpolicy/decide.go:47`), which is not a documented length.
+- FieldMask: scenarios write one comma-separated lowerCamelCase string, because requests pass through protojson (`internal/scenario/resolve.go:188`); the policy names the decoded field `update_mask.paths`.
+- Split: generated scenarios go to training only and never through `corpus split` (docs/corpus.md, Mutation).
+- Denials: a refused step drops the scenario's recording (`cmd/recorder/record.go:218`, `:108`) and counts once against `stop_after_denials` (`internal/gateway/server.go:286`).

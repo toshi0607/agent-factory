@@ -1,0 +1,14 @@
+name: secretmanager/create-labels
+rpc_under_test: CreateSecret
+cost: free
+steps:
+  - id: create
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/CreateSecret
+    request:
+      parent: projects/${PROJECT}
+      secret_id: ${RUN}-create-labels-a
+      secret: {replication: {automatic: {}}, labels: {env: test}}
+cleanup:
+  - id: delete
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/DeleteSecret
+    request: {name: 'projects/${PROJECT}/secrets/${RUN}-create-labels-a'}

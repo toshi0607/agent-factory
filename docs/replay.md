@@ -62,7 +62,8 @@ step references. An unresolved reference produces a skipped outcome.
 ## Metrics
 
 Replay writes one JSON object to stdout or to `-out`. Both modes include
-`mode`, `scenarios`, `steps`, `matching_steps`, and `match_rate`. Counts cover
+`mode`, `scenarios`, `steps`, `matching_steps`, `match_rate`, and
+`pending_steps`. Counts cover
 validated scenario/recording pairs. The match rate divides matching steps
 by all non-cleanup steps, including pending steps. An empty run has rate 0.
 In a successful replay, `scenarios` is also the number of emulator starts.
@@ -71,10 +72,10 @@ Replay executes every step and then cleanup. It scores the matching prefix
 and the first non-cleanup difference. Subsequent non-cleanup steps are
 pending. Cleanup contributes no scores or tickets.
 
-- Training also emits `pending_steps`, `per_rpc` (steps and matching steps
+- Training also emits `per_rpc` (steps and matching steps
   grouped by `rpc_under_test`), `tickets` (`open`, `by_kind`, `stale`), and
   `tool_errors` (diagnostic strings).
-- Holdout emits only the five shared fields. On tool errors, stderr contains
+- Holdout emits only the six shared fields. On tool errors, stderr contains
   only the error count. Otherwise stderr is empty. `-issues` is invalid in
   holdout mode, as are `-steps-out` and `-emulator-cover-dir`.
 

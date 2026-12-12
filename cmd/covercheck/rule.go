@@ -293,7 +293,7 @@ func (r reuseRules) unlock(expr ast.Expr) bool {
 		return false
 	}
 	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok || (sel.Sel.Name != "Unlock" && sel.Sel.Name != "RUnlock") {
+	if !ok || (sel.Sel.Name != "Unlock" && sel.Sel.Name != "RUnlock") || !lockReceiver(sel.X) {
 		return false
 	}
 	if selection := r.info.Selections[sel]; selection != nil {
@@ -304,6 +304,21 @@ func (r reuseRules) unlock(expr ast.Expr) bool {
 	id, _ := ast.Unparen(sel.X).(*ast.Ident)
 	_, packageFunc := r.info.Uses[id].(*types.PkgName)
 	return !packageFunc
+}
+
+// lockReceiver reports whether expr is built only from identifiers, field
+// selectors, and parentheses, so evaluating it has no side effects.
+func lockReceiver(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return true
+	case *ast.ParenExpr:
+		return lockReceiver(e.X)
+	case *ast.SelectorExpr:
+		return lockReceiver(e.X)
+	default:
+		return false
+	}
 }
 
 func (r reuseRules) value(expr ast.Expr) bool {

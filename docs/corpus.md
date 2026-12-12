@@ -73,6 +73,8 @@ corpus check -scenarios <dir> -policy <file> [-min-per-rpc 8]
 corpus split -scenarios <dir> -training-out <dir> -holdout-out <dir>
 corpus index -dir <holdout-scenario-or-baseline-recording-dir>
 corpus double -a <pass-1-dir> -b <pass-2-dir> -policy <file>
+corpus mutate -scenarios <training-dir> -policy <file> -out <new-dir> -max <n> \
+  -job-write <n> -job-read <n> [-previous <keys-file>] -keys-out <keys-file>
 ```
 
 - `check` reports the file count, violations, and per-RPC counts as JSON.
@@ -101,6 +103,43 @@ Two skipped steps match. Field diffs use proto paths such as
 `secrets[0].name` and `labels["key"]`. Repeated elements are order-sensitive.
 Opaque values listed in `compare.opaque` must keep a one-to-one mapping
 across steps. Opaque timestamps must also keep their relative ordering.
+
+## Mutation
+
+`mutate` derives neighbouring scenarios from the training scenarios with the
+operators, rules, selection, and naming in
+[the mutation catalogue](mutation-catalogue.md). Pass only training
+scenarios as `-scenarios`: a neighbour of a holdout scenario would leak
+holdout inputs. The command writes at most `-max` (1 to 1,000) scenarios to
+`-out/<service>/<slug>.yaml`. `-out` must be new or empty. Every file passes
+`check` with the policy, using the sample runtime of `check` and the
+shortest and longest project and run IDs the gateway accepts. The command
+checks the complete set again before moving it into `-out`.
+
+The budget counts one recording pass. Each scenario costs its step and
+cleanup calls in their policy categories plus the recorder's sweep reserve:
+3 reads per scenario and 1 write per create-shaped call. Categories ending
+in `-read` use `-job-read` and categories ending in `-write` use
+`-job-write`; each service needs exactly one of each. The base scenarios
+count as already recorded in the job. Their cost is subtracted first, and
+10% of the remainder (rounded up) is kept as a margin.
+
+`-keys-out` receives the lines of `-previous`, then one stable key per chosen
+scenario in selection order. Pass that file as `-previous` in the next
+round so chosen candidates are not generated again. Stdout gets one JSON
+object without request contents: `bases`, `candidates` (operator variants
+enumerated), `dropped` (`unchanged_request`, `check_violation`, `oversize`,
+`previous_round`, `duplicate_request`, `collapsed_base`, `over_budget`),
+`chosen`, `chosen_per_rpc`, `chosen_per_operator`, and `estimated_calls`
+per category for one pass of the bases and the chosen scenarios. A
+candidate counts under the first reason that applies, in the order
+previous round, oversize, check violation (including the generator's own
+cleanup and placeholder rules), and unchanged request. Tool errors, including
+a slug hash collision, exit 1 and write nothing.
+
+Generated scenarios are training data only. Add them to the training set
+after `split`, and never pass them through `split`, which assigns holdout by
+name hash.
 
 ## Operator procedure
 
@@ -210,11 +249,14 @@ The build job downloads Go modules before building the emulator and factory
 tools in containers with networking disabled. The measurement job
 runs the emulator in `emubox` with networking and container logging disabled.
 It publishes one JSON line with `time`, `product_commit`, `baseline`,
-`scenarios`, `steps`, `matching_steps`, and `match_rate` to the step summary,
+`scenarios`, `steps`, `matching_steps`, `match_rate`, and `pending_steps` to
+the step summary,
 the `holdout-metric` artifact, and
 `corpus/<corpus_name>/holdout/metrics/<run_id>-<run_attempt>.json` in the
 state bucket. The land job validates the line and, when enabled, appends it
-to `metrics/holdout.jsonl` on the product's default branch.
+to `metrics/holdout.jsonl` on the product's default branch. `pending_steps`
+counts steps not evaluated because an earlier step in the same scenario did
+not match. Lines written before the field existed omit it and remain valid.
 
 Keep the installed product workflow out of `reconcile.workflows` in the
 policy. This workflow writes no audit objects. Reconcile ignores unlisted

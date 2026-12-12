@@ -91,7 +91,7 @@ func TestReplayEmulatorStartupFailure(t *testing.T) {
 	if code := runWithStarter(f.args("holdout"), &stdout, &stderr, start); code != 2 {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, &stdout, &stderr)
 	}
-	want := `{"mode":"holdout","scenarios":1,"steps":1,"matching_steps":0,"match_rate":0}` + "\n"
+	want := `{"mode":"holdout","scenarios":1,"steps":1,"matching_steps":0,"match_rate":0,"pending_steps":0}` + "\n"
 	if stdout.String() != want || stderr.String() != "tool errors: 1\n" {
 		t.Fatalf("stdout %q, stderr %q", &stdout, &stderr)
 	}

@@ -89,7 +89,7 @@ func Method(rpc string) (protoreflect.MethodDescriptor, error) {
 
 // Load reads YAML files in dir and reports schema, path, and template violations.
 func Load(dir string) ([]Scenario, []Violation, error) {
-	return load(dir, ".", nil)
+	return load(os.DirFS(dir), ".", nil)
 }
 
 // LoadFile reads one scenario from a slash-separated path relative to dir.
@@ -97,7 +97,7 @@ func LoadFile(dir, file string) (Scenario, []Violation, error) {
 	if path.Ext(file) != ".yaml" {
 		return Scenario{}, nil, fmt.Errorf("expected a .yaml scenario file: %q", file)
 	}
-	scenarios, violations, err := load(dir, file, nil)
+	scenarios, violations, err := load(os.DirFS(dir), file, nil)
 	if err != nil {
 		return Scenario{}, nil, err
 	}
@@ -107,12 +107,11 @@ func LoadFile(dir, file string) (Scenario, []Violation, error) {
 	return scenarios[0], violations, nil
 }
 
-func load(dir, start string, checkStep func(Step, func(string, string, string))) ([]Scenario, []Violation, error) {
+func load(root fs.FS, start string, checkStep func(Step, func(string, string, string))) ([]Scenario, []Violation, error) {
 	scenarios := []Scenario{}
 	violations := []Violation{}
 	names := make(map[string]string)
 	files := 0
-	root := os.DirFS(dir)
 	visit := func(file string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err

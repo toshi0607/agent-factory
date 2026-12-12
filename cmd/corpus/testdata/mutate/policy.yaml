@@ -1,0 +1,67 @@
+product: {repository: example/product, module: example.com/product}
+toolchain:
+  go:
+    version: go1.26.0
+    filename: go1.26.0.linux-amd64.tar.gz
+    url: https://example.com/go.tar.gz
+    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    size_bytes: 1
+egress:
+  test: {allowed_hosts: [example.com]}
+roles:
+  test: {agent: test, model: test, prompt: prompt.md, budget: {llm_usd_cents: 1, minutes: 1}}
+external:
+  stop_after_denials: 2
+  resource_patterns:
+    project: "projects/{project}"
+    secret: "projects/{project}/secrets/{run}-*"
+    secret_version: "projects/{project}/secrets/{run}-*/versions/*"
+  budgets:
+    monthly_calls: {sm-read: 100, sm-write: 100}
+    job_calls: {sm-read: 10, sm-write: 10}
+  services:
+    google.cloud.secretmanager.v1.SecretManagerService:
+      upstream: secretmanager.googleapis.com:443
+      methods:
+        CreateSecret:
+          category: sm-write
+          fields: [parent, secret_id, secret, secret.replication, secret.replication.automatic, secret.labels, secret.ttl.*, secret.expire_time.*]
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: project}
+            - {id: name, expr: 'request.parent + "/secrets/" + request.secret_id', pattern: secret}
+        GetSecret:
+          category: sm-read
+          fields: [name]
+          resources:
+            - {id: name, expr: 'request.name', pattern: secret}
+        DeleteSecret:
+          category: sm-write
+          fields: [name, etag]
+          resources:
+            - {id: name, expr: 'request.name', pattern: secret}
+        ListSecrets:
+          category: sm-read
+          fields: [parent, page_size, page_token, filter]
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: project}
+          conditions:
+            - {id: list-filter, expr: 'request.filter == "name:" + run + "-"'}
+            - {id: list-page-size, expr: 'request.page_size <= 100'}
+        AccessSecretVersion:
+          category: sm-read
+          fields: [name]
+          resources:
+            - {id: name, expr: 'request.name', pattern: secret_version}
+        AddSecretVersion:
+          category: sm-write
+          fields: [parent, payload, payload.data, payload.data_crc32c]
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: secret}
+        UpdateSecret:
+          category: sm-write
+          fields: [secret, secret.name, secret.labels, secret.etag, update_mask, update_mask.paths]
+          resources:
+            - {id: name, expr: 'request.secret.name', pattern: secret}
+compare:
+  opaque:
+    - {message: google.cloud.secretmanager.v1.Secret, field: etag, kind: value}

@@ -12,16 +12,18 @@ import (
 )
 
 const holdoutCommit = "0123456789abcdef0123456789abcdef01234567"
-const holdoutSummary = `{"mode":"holdout","scenarios":3,"steps":4,"matching_steps":3,"match_rate":0.75}`
+const holdoutSummary = `{"mode":"holdout","scenarios":3,"steps":4,"matching_steps":3,"match_rate":0.75,"pending_steps":0}`
 const holdoutLine = `{"time":"2026-12-07T03:17:00Z","product_commit":"` + holdoutCommit +
-	`","baseline":"2026-12-01","scenarios":3,"steps":4,"matching_steps":3,"match_rate":0.75}` + "\n"
+	`","baseline":"2026-12-01","scenarios":3,"steps":4,"matching_steps":3,"match_rate":0.75,"pending_steps":0}` + "\n"
+
+const pendingFrom, pendingTo = `"matching_steps":3,"match_rate":0.75,"pending_steps":0`, `"matching_steps":1,"match_rate":0.25,"pending_steps":2`
 
 func TestHoldoutMetricCommand(t *testing.T) {
 	for _, tc := range []struct {
 		name, summary, commit, baseline, stamp, want string
 	}{
 		{"valid", holdoutSummary, strings.ToUpper(holdoutCommit), "2026-12-01", "2026-12-07T03:17:00Z", holdoutLine},
-		{"empty", `{"mode":"holdout","scenarios":0,"steps":0,"matching_steps":0,"match_rate":0}`,
+		{"empty", `{"mode":"holdout","scenarios":0,"steps":0,"matching_steps":0,"match_rate":0,"pending_steps":0}`,
 			holdoutCommit, "2026-12-01", "2026-12-07T03:17:00Z",
 			strings.Replace(holdoutLine, `"scenarios":3,"steps":4,"matching_steps":3,"match_rate":0.75`,
 				`"scenarios":0,"steps":0,"matching_steps":0,"match_rate":0`, 1)},
@@ -30,6 +32,12 @@ func TestHoldoutMetricCommand(t *testing.T) {
 		{"summary has details", strings.TrimSuffix(holdoutSummary, "}") + `,"per_rpc":{"private":1}}`,
 			holdoutCommit, "2026-12-01", "2026-12-07T03:17:00Z", ""},
 		{"summary has a missing count", strings.Replace(holdoutSummary, `"scenarios":3,`, "", 1),
+			holdoutCommit, "2026-12-01", "2026-12-07T03:17:00Z", ""},
+		{"pending steps", strings.Replace(holdoutSummary, pendingFrom, pendingTo, 1),
+			holdoutCommit, "2026-12-01", "2026-12-07T03:17:00Z", strings.Replace(holdoutLine, pendingFrom, pendingTo, 1)},
+		{"summary without pending steps", strings.Replace(holdoutSummary, `,"pending_steps":0`, "", 1),
+			holdoutCommit, "2026-12-01", "2026-12-07T03:17:00Z", ""},
+		{"summary has pending steps without a mismatch", strings.Replace(holdoutSummary, `"pending_steps":0`, `"pending_steps":1`, 1),
 			holdoutCommit, "2026-12-01", "2026-12-07T03:17:00Z", ""},
 		{"summary has inconsistent rate", strings.Replace(holdoutSummary, "0.75", "0.25", 1),
 			holdoutCommit, "2026-12-01", "2026-12-07T03:17:00Z", ""},
@@ -69,6 +77,12 @@ func TestCheckHoldoutMetricCommand(t *testing.T) {
 	}{
 		{"valid", holdoutLine, true},
 		{"no newline", strings.TrimSuffix(holdoutLine, "\n"), true},
+		{"without pending steps", strings.Replace(holdoutLine, `,"pending_steps":0`, "", 1), true},
+		{"pending steps", strings.Replace(holdoutLine, pendingFrom, pendingTo, 1), true},
+		{"pending steps without a mismatch", strings.Replace(holdoutLine, pendingFrom,
+			`"matching_steps":1,"match_rate":0.25,"pending_steps":3`, 1), false},
+		{"negative pending steps", strings.Replace(holdoutLine, `"pending_steps":0`, `"pending_steps":-1`, 1), false},
+		{"null pending steps", strings.Replace(holdoutLine, `"pending_steps":0`, `"pending_steps":null`, 1), false},
 		{"exactly 512 bytes", strings.Repeat(" ", 512-len(holdoutLine)) + holdoutLine, true},
 		{"oversized", strings.Repeat(" ", 513-len(holdoutLine)) + holdoutLine, false},
 		{"extra line", holdoutLine + "\n", false},

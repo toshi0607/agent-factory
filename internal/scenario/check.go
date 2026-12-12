@@ -2,7 +2,9 @@ package scenario
 
 import (
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 
@@ -35,8 +37,19 @@ func countByRPC(scenarios []Scenario) map[string]int {
 
 // Check validates the corpus and evaluates sample requests through the gateway policy.
 func Check(dir string, engine *extpolicy.Engine, runtime extpolicy.Runtime, minimum int) (Report, error) {
+	scenarios, violations, err := load(os.DirFS(dir), ".", policyCheck(engine, runtime))
+	return report(scenarios, violations, minimum), err
+}
+
+// CheckFS validates the scenarios in root as Check does, without the per-RPC
+// minimum, and returns them with their compiled request templates.
+func CheckFS(root fs.FS, engine *extpolicy.Engine, runtime extpolicy.Runtime) ([]Scenario, []Violation, error) {
+	return load(root, ".", policyCheck(engine, runtime))
+}
+
+func policyCheck(engine *extpolicy.Engine, runtime extpolicy.Runtime) func(Step, func(string, string, string)) {
 	vars := Variables{Project: runtime.Project, Run: runtime.Run, TestMember: runtime.TestMember}
-	scenarios, violations, err := load(dir, ".", func(step Step, report func(string, string, string)) {
+	return func(step Step, report func(string, string, string)) {
 		if step.method == nil {
 			return
 		}
@@ -63,8 +76,10 @@ func Check(dir string, engine *extpolicy.Engine, runtime extpolicy.Runtime, mini
 			}
 			report(step.ID, "policy", detail)
 		}
-	})
+	}
+}
 
+func report(scenarios []Scenario, violations []Violation, minimum int) Report {
 	counts := make(map[string]int)
 	var counted []Scenario
 	for _, s := range scenarios {
@@ -86,7 +101,7 @@ func Check(dir string, engine *extpolicy.Engine, runtime extpolicy.Runtime, mini
 				rpc, trainingCounts[rpc], holdoutCounts[rpc], MinTrainingPerRPC, MinHoldoutPerRPC)})
 		}
 	}
-	return Report{len(scenarios), violations, counts}, err
+	return Report{len(scenarios), violations, counts}
 }
 
 func (s Step) checkResources(slug string, report func(string, string, string)) {

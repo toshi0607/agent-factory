@@ -36,6 +36,8 @@ func TestCovercheckReplay(t *testing.T) {
 		{"allowed_unlock", "p.mu.Unlock()\n p.mu.RUnlock()\n return nil", false},
 		{"unlock_argument", "p.Unlock(p.answer(0))\n return nil", true},
 		{"runlock_argument", "p.RUnlock(p.answer(0))\n return emu.Unimplemented(\"GetSecret\")", true},
+		{"allowed_paren_unlock", "(s.mu).RUnlock()\n return nil", false},
+		{"unlock_call_receiver", "p.locker(fmt.Sprint(p.cold(7))).Unlock()\n return nil", true},
 		{"allowed_values", "return &result{}", false},
 		{"allowed_comment", "// only a comment\n /* still just a comment */\n  return fmt.Errorf(\"unchanged\")", false},
 		{"guess", "return fmt.Errorf(\"guess\")", true},
@@ -81,6 +83,8 @@ func Unimplemented(...string) error { return emu.Unimplemented("base") }
 func (p *handler) Unimplemented() error { return nil }
 func (p *handler) Unlock(v int) { p.value = v }
 func (p *handler) RUnlock(v int) { p.value = v }
+func (p *handler) locker(string) *sync.RWMutex { return &p.mu }
+func (p *handler) cold(v int) int { return v }
 func helper(p *handler) int { return p.value }
 func (p *handler) answer(v int) int { return v }
 func (p *handler) duplicate() int { return p.value }
@@ -122,6 +126,11 @@ func Replay(b bool) {
 				condition = "grpcCodes := codes; b"
 				if tree == base {
 					code = "_ = grpcCodes; " + code
+				}
+			case "allowed_paren_unlock":
+				condition = "s := p; b"
+				if tree == base {
+					code = "_ = s; " + code
 				}
 			case "shadowed_import":
 				condition = "emu := p; b"
@@ -623,5 +632,35 @@ func TestNewHandlerFilesAndTruncation(t *testing.T) {
 		if v != (coverreport.Violation{File: "services/x/handler.go", StartLine: i + 2, EndLine: i + 2}) {
 			t.Fatalf("violation %d = %+v", i, v)
 		}
+	}
+}
+
+// Truncation on a file's last block must stop before the next file's blocks
+// are read; that file's block lies outside its source.
+func TestTruncationBetweenFiles(t *testing.T) {
+	baseDir, afterDir := t.TempDir(), t.TempDir()
+	base, err := os.OpenRoot(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer base.Close()
+	after, err := os.OpenRoot(afterDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer after.Close()
+	profile := map[string][]block{"services/x/later.go": {{blockRange{position{50, 1}, position{50, 2}}, 0}}}
+	source := "package x\n"
+	for i := range coverreport.MaxViolations + 1 {
+		line := fmt.Sprintf("func cold%d() int { return 7 }", i)
+		source += line + "\n"
+		at := blockRange{position{i + 2, strings.IndexByte(line, '{') + 1}, position{i + 2, len(line) + 1}}
+		profile["services/x/handler.go"] = append(profile["services/x/handler.go"], block{at, 0})
+	}
+	writeFile(t, afterDir, "services/x/handler.go", source)
+	writeFile(t, afterDir, "services/x/later.go", "package x\n")
+	result := coverreport.Result{Complete: true, CheckedBlocks: new(0)}
+	if err := checkSources(t.TempDir(), base, after, fixtureModule, profile, &result); err != nil || !result.Truncated {
+		t.Fatalf("err %v, truncated %t", err, result.Truncated)
 	}
 }

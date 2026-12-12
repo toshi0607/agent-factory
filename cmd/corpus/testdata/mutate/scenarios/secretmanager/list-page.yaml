@@ -1,0 +1,8 @@
+name: secretmanager/list-page
+rpc_under_test: ListSecrets
+cost: free
+steps:
+  - id: list
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/ListSecrets
+    request: {parent: 'projects/${PROJECT}', filter: 'name:${RUN}-', page_size: 10}
+cleanup: []

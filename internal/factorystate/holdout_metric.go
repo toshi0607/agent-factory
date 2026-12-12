@@ -35,6 +35,8 @@ type holdoutMetric struct {
 	Steps         int     `json:"steps"`
 	MatchingSteps int     `json:"matching_steps"`
 	MatchRate     float64 `json:"match_rate"`
+	// PendingSteps is absent from lines written before it was recorded.
+	PendingSteps *int `json:"pending_steps,omitempty"`
 }
 
 func validBaseline(baseline string) bool {
@@ -45,13 +47,18 @@ func validBaseline(baseline string) bool {
 func (m *holdoutMetric) countsAndRate() map[string]any {
 	return map[string]any{
 		"scenarios": &m.Scenarios, "steps": &m.Steps,
-		"matching_steps": &m.MatchingSteps, "match_rate": &m.MatchRate,
+		"matching_steps": &m.MatchingSteps, "match_rate": &m.MatchRate, "pending_steps": &m.PendingSteps,
 	}
 }
 
 func (m holdoutMetric) validCountsAndRate() bool {
 	if m.Scenarios < 0 || m.Scenarios > maxHoldoutCount || m.Steps < 0 || m.Steps > maxHoldoutCount ||
 		m.MatchingSteps < 0 || m.MatchingSteps > m.Steps || m.MatchRate < 0 || m.MatchRate > 1 {
+		return false
+	}
+	// A scenario's pending steps follow its first mismatching step.
+	if m.PendingSteps != nil && *m.PendingSteps != 0 &&
+		(*m.PendingSteps < 0 || *m.PendingSteps >= m.Steps-m.MatchingSteps) {
 		return false
 	}
 	if m.Steps == 0 {
@@ -68,9 +75,10 @@ func (m holdoutMetric) validMetadata() bool {
 	return err == nil
 }
 
-// decodeHoldoutFields requires every exact field name once and rejects nulls,
-// which encoding/json would otherwise accept for strings and numbers.
-func decodeHoldoutFields(data []byte, fields map[string]any) bool {
+// decodeHoldoutFields requires every exact field name once, except the
+// optional ones, and rejects nulls, which encoding/json would otherwise accept
+// for strings and numbers.
+func decodeHoldoutFields(data []byte, fields map[string]any, optional ...string) bool {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
 		return false
@@ -86,6 +94,9 @@ func decodeHoldoutFields(data []byte, fields map[string]any) bool {
 			json.Unmarshal(value, fields[name]) != nil {
 			return false
 		}
+		delete(fields, name)
+	}
+	for _, name := range optional {
 		delete(fields, name)
 	}
 	token, err := decoder.Token()
@@ -144,7 +155,7 @@ func readHoldoutMetric(file string) ([]byte, error) {
 	fields["time"] = &metric.Time
 	fields["product_commit"] = &metric.ProductCommit
 	fields["baseline"] = &metric.Baseline
-	if !ok || bytes.ContainsAny(line, "\r\n") || !decodeHoldoutFields(line, fields) ||
+	if !ok || bytes.ContainsAny(line, "\r\n") || !decodeHoldoutFields(line, fields, "pending_steps") ||
 		!metric.validMetadata() || !metric.validCountsAndRate() {
 		return nil, errMetric
 	}

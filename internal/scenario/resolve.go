@@ -117,6 +117,12 @@ func fieldPath(message protoreflect.MessageDescriptor, path string) []access {
 	return fields
 }
 
+// Example builds the request as Check evaluates it: fixed variables and an
+// example value for each response placeholder.
+func (s Step) Example(vars Variables) (proto.Message, error) {
+	return s.request(vars, nil, true)
+}
+
 // Resolve builds a dynamic request using successful earlier responses keyed by step ID.
 func (s Step) Resolve(vars Variables, responses map[string]proto.Message) (proto.Message, error) {
 	return s.request(vars, responses, false)

@@ -256,7 +256,7 @@ func TestReplayMatchAndHoldout(t *testing.T) {
 					t.Fatalf("training output = %s", got)
 				}
 			default:
-				want := `{"mode":"holdout","scenarios":1,"steps":2,"matching_steps":2,"match_rate":1}` + "\n"
+				want := `{"mode":"holdout","scenarios":1,"steps":2,"matching_steps":2,"match_rate":1,"pending_steps":0}` + "\n"
 				got := stdout.String()
 				if tc.toFile {
 					if got != "" {
@@ -434,7 +434,7 @@ func TestReplayToolErrors(t *testing.T) {
 				t.Fatalf("exit %d, starts %d, stdout %q, stderr %q", code, starts, &stdout, &stderr)
 			}
 			if mode == "holdout" {
-				want := `{"mode":"holdout","scenarios":1,"steps":1,"matching_steps":1,"match_rate":1}` + "\n"
+				want := `{"mode":"holdout","scenarios":1,"steps":1,"matching_steps":1,"match_rate":1,"pending_steps":0}` + "\n"
 				if stdout.String() != want || stderr.String() != "tool errors: 1\n" {
 					t.Fatalf("stdout %q, stderr %q", &stdout, &stderr)
 				}
@@ -551,7 +551,7 @@ func TestReplayUnresolvedVariables(t *testing.T) {
 			if code := runWithStarter(f.args("holdout"), &stdout, &stderr, start); code != 0 {
 				t.Fatalf("exit %d, stdout %q, stderr %q", code, &stdout, &stderr)
 			}
-			want := `{"mode":"holdout","scenarios":1,"steps":2,"matching_steps":1,"match_rate":0.5}` + "\n"
+			want := `{"mode":"holdout","scenarios":1,"steps":2,"matching_steps":1,"match_rate":0.5,"pending_steps":0}` + "\n"
 			if stdout.String() != want || stderr.Len() != 0 {
 				t.Fatalf("stdout %q, stderr %q", &stdout, &stderr)
 			}
