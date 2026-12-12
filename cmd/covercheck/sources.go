@@ -130,6 +130,7 @@ func checkSources(scratch string, base, after *os.Root, module string, profile m
 			return errInput
 		}
 		pkg := newSourcePackage()
+		pkg.module = module
 		for _, name := range names {
 			if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 				continue
@@ -154,6 +155,10 @@ func checkSources(scratch string, base, after *os.Root, module string, profile m
 		}
 		if err := pkg.check(scratch, base, dir, module+"/"+dir, profile, mapped, result); err != nil {
 			return err
+		}
+		if result.Truncated {
+			// The result is already a failure.
+			return nil
 		}
 	}
 	if profile == nil {
@@ -267,6 +272,9 @@ func (p *sourcePackage) check(scratch string, base *os.Root, dir, importPath str
 		}
 	}
 	for _, file := range p.sources {
+		if result.Truncated {
+			return nil
+		}
 		source := p.parsed[file.name]
 		blocks := profile[file.name]
 		if len(blocks) != 0 {
@@ -302,6 +310,9 @@ func (p *sourcePackage) check(scratch string, base *os.Root, dir, importPath str
 		}
 		changed := source.addedCode(added)
 		for _, b := range blocks {
+			if result.Truncated {
+				return nil
+			}
 			if b.count != 0 {
 				continue
 			}

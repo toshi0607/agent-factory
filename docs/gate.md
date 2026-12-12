@@ -195,6 +195,11 @@ walks the handler directory recursively.
   `codes.Unimplemented` as the first argument to `Error`, `Errorf`, or
   `New`. Imported names must be unshadowed in package and enclosing
   function scopes. Earlier return results follow rule R's expression rules.
+  An imported `Unimplemented` does not count when its package is the
+  product module's `services` package or lies under it.
+  Each argument of these calls after the code must be a string literal or
+  follow rule R's expression rules, and `Unlock` and `RUnlock` take no
+  arguments.
 - **R** allows return statements and calls to release locks with `Unlock`
   or `RUnlock`. Return values and helper arguments may use identifiers,
   field selectors, address-of, the literals `""` and `0`, empty composite

@@ -83,7 +83,7 @@ func (s parsedSource) receiverTypeParameter(id *ast.Ident) bool {
 	return false
 }
 
-func (s parsedSource) unimplemented(p *sourcePackage, expr ast.Expr) bool {
+func (s parsedSource) unimplemented(p *sourcePackage, rules reuseRules, expr ast.Expr) bool {
 	call, ok := ast.Unparen(expr).(*ast.CallExpr)
 	if !ok {
 		return false
@@ -92,31 +92,35 @@ func (s parsedSource) unimplemented(p *sourcePackage, expr ast.Expr) bool {
 	case *ast.Ident:
 		pkg := s.tree.Name.Name
 		return fn.Name == "Unimplemented" && p.unchangedUnimplemented[pkg] &&
-			(fn.Obj == nil || fn.Obj == p.packageObject(pkg, fn.Name)) && !s.receiverTypeParameter(fn)
+			(fn.Obj == nil || fn.Obj == p.packageObject(pkg, fn.Name)) && !s.receiverTypeParameter(fn) &&
+			rules.arguments(call.Args)
 	case *ast.SelectorExpr:
 		switch fn.Sel.Name {
 		case "Unimplemented":
-			return s.imported(p, fn.X) != ""
+			// Packages under services/ are what a patch may edit.
+			importPath, services := s.imported(p, fn.X), p.module+"/services"
+			return importPath != "" && importPath != services && !strings.HasPrefix(importPath, services+"/") &&
+				rules.arguments(call.Args)
 		case "Error", "Errorf":
-			return s.statusCall(p, fn, call.Args)
+			return s.statusCall(p, rules, fn, call.Args)
 		case "Err":
 			status, ok := ast.Unparen(fn.X).(*ast.CallExpr)
 			if !ok || len(call.Args) != 0 {
 				return false
 			}
 			newStatus, ok := ast.Unparen(status.Fun).(*ast.SelectorExpr)
-			return ok && newStatus.Sel.Name == "New" && s.statusCall(p, newStatus, status.Args)
+			return ok && newStatus.Sel.Name == "New" && s.statusCall(p, rules, newStatus, status.Args)
 		}
 	}
 	return false
 }
 
-func (s parsedSource) statusCall(p *sourcePackage, fn *ast.SelectorExpr, args []ast.Expr) bool {
+func (s parsedSource) statusCall(p *sourcePackage, rules reuseRules, fn *ast.SelectorExpr, args []ast.Expr) bool {
 	if s.imported(p, fn.X) != grpcStatus || len(args) == 0 {
 		return false
 	}
 	code, ok := ast.Unparen(args[0]).(*ast.SelectorExpr)
-	return ok && code.Sel.Name == "Unimplemented" && s.imported(p, code.X) == grpcCodes
+	return ok && code.Sel.Name == "Unimplemented" && s.imported(p, code.X) == grpcCodes && rules.arguments(args[1:])
 }
 
 // Read base siblings only if the after package declares an Unimplemented function.

@@ -331,8 +331,11 @@ func (r *report) checkFailures(runs []workflowRun, index auditIndex, cfg policy.
 		}
 		var conclusion string
 		_ = json.Unmarshal(run.Conclusion, &conclusion)
-		if conclusion != "failure" || runStage == "external" && index.skippedExternalBudget(run) {
+		if conclusion != "failure" {
 			return
+		}
+		if runStage == "external" && index.skippedExternalBudget(run) {
+			continue
 		}
 		if failures == 0 {
 			latest = run.ID

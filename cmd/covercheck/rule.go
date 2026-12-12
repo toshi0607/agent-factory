@@ -23,6 +23,7 @@ type parsedSource struct {
 }
 
 type sourcePackage struct {
+	module                 string
 	sources                []sourceFile
 	fset                   *token.FileSet
 	parsed                 map[string]parsedSource
@@ -191,7 +192,7 @@ func (s parsedSource) allowed(p *sourcePackage, importPath string, profile map[s
 			}
 			value := stmt.Results[last]
 			reuse = reuse && rules.value(value)
-			unimplemented = unimplemented && s.unimplemented(p, value)
+			unimplemented = unimplemented && s.unimplemented(p, rules, value)
 		case *ast.ExprStmt:
 			if !rules.unlock(stmt.X) {
 				return false
@@ -288,7 +289,7 @@ func callable(expr ast.Expr) ast.Expr {
 
 func (r reuseRules) unlock(expr ast.Expr) bool {
 	call, ok := ast.Unparen(expr).(*ast.CallExpr)
-	if !ok {
+	if !ok || len(call.Args) != 0 {
 		return false
 	}
 	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
@@ -335,6 +336,15 @@ func (r reuseRules) value(expr ast.Expr) bool {
 	default:
 		return false
 	}
+}
+
+func (r reuseRules) arguments(args []ast.Expr) bool {
+	for _, arg := range args {
+		if lit, ok := ast.Unparen(arg).(*ast.BasicLit); !(ok && lit.Kind == token.STRING) && !r.value(arg) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r reuseRules) executedCall(expr ast.Expr) bool {

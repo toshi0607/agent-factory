@@ -22,8 +22,11 @@ func TestCovercheckReplay(t *testing.T) {
 		name, code string
 		violation  bool
 	}{
-		{"allowed_call", "return emu.Unimplemented()", false},
-		{"allowed_base_call", "return Unimplemented()", false},
+		{"allowed_call", "return emu.Unimplemented(\"GetSecret\")", false},
+		{"allowed_base_call", "return Unimplemented(\"GetSecret\")", false},
+		{"service_unimplemented", "return emu.Unimplemented(\"GetSecret\")", true},
+		{"services_root_unimplemented", "return emu.Unimplemented(\"GetSecret\")", true},
+		{"bad_base_argument", "return Unimplemented(fmt.Sprint(p.answer(0)))", true},
 		{"allowed_status_error", "return status.Error(grpcCodes.Unimplemented, \"not implemented\")", false},
 		{"allowed_status_errorf", "return status.Errorf(grpcCodes.Unimplemented, \"not implemented\")", false},
 		{"allowed_status_new", "return status.New(grpcCodes.Unimplemented, \"not implemented\").Err()", false},
@@ -31,6 +34,8 @@ func TestCovercheckReplay(t *testing.T) {
 		{"allowed_helper", "return helper(\n p,\n )", false},
 		{"allowed_method", "return p.answer(p.value)", false},
 		{"allowed_unlock", "p.mu.Unlock()\n p.mu.RUnlock()\n return nil", false},
+		{"unlock_argument", "p.Unlock(p.answer(0))\n return nil", true},
+		{"runlock_argument", "p.RUnlock(p.answer(0))\n return emu.Unimplemented(\"GetSecret\")", true},
 		{"allowed_values", "return &result{}", false},
 		{"allowed_comment", "// only a comment\n /* still just a comment */\n  return fmt.Errorf(\"unchanged\")", false},
 		{"guess", "return fmt.Errorf(\"guess\")", true},
@@ -58,19 +63,24 @@ func TestCovercheckReplay(t *testing.T) {
 	}
 	for _, tree := range []string{base, after} {
 		writeFixtureModule(t, tree)
+		// Present in both trees so only the handler's import changes.
+		writeFile(t, tree, "services/b/b.go", "package b\nfunc Unimplemented(string) int { return 7 }\n")
+		writeFile(t, tree, "services/root.go", "package services\nfunc Unimplemented(string) int { return 7 }\n")
 		writeFile(t, tree, "main.go", `package main
 import "google.golang.org/grpc/services/fixture"
 func main() { fixture.Replay(false) }
 `)
 		writeFile(t, tree, "services/fixture/helper.go", `package fixture
-import ("sync"; "google.golang.org/grpc/emu")
+import ("sync"; "google.golang.org/grpc/internal/emu")
 type handler struct { value int; mu sync.RWMutex }
 type other struct{}
 type result struct {value int}
 type external interface {answer(int) int}
 var codes = struct{ Unimplemented int }{}
-func Unimplemented() error { return emu.Unimplemented("base") }
+func Unimplemented(...string) error { return emu.Unimplemented("base") }
 func (p *handler) Unimplemented() error { return nil }
+func (p *handler) Unlock(v int) { p.value = v }
+func (p *handler) RUnlock(v int) { p.value = v }
 func helper(p *handler) int { return p.value }
 func (p *handler) answer(v int) int { return v }
 func (p *handler) duplicate() int { return p.value }
@@ -93,7 +103,16 @@ func Replay(b bool) {
 				code = "return fmt.Errorf(\"unchanged\")"
 			}
 			condition := "b"
+			emuImport := fixtureModule + "/internal/emu"
 			switch tc.name {
+			case "service_unimplemented":
+				if tree == after {
+					emuImport = fixtureModule + "/services/b"
+				}
+			case "services_root_unimplemented":
+				if tree == after {
+					emuImport = fixtureModule + "/services"
+				}
 			case "local_function":
 				condition = "Unimplemented := p.Unimplemented; b"
 				if tree == base {
@@ -111,7 +130,7 @@ func Replay(b bool) {
 				}
 			}
 			writeFile(t, tree, "services/fixture/"+tc.name+".go", `package fixture
-import ("fmt"; "google.golang.org/grpc/emu"; "google.golang.org/grpc/status"; grpcCodes "google.golang.org/grpc/codes")
+import ("fmt"; emu `+fmt.Sprintf("%q", emuImport)+`; "google.golang.org/grpc/status"; grpcCodes "google.golang.org/grpc/codes")
 var _, _, _, _ = fmt.Errorf, emu.Unimplemented, status.Error, grpcCodes.Unimplemented
 func `+tc.name+`(b bool, p *handler, e external, helper func(*handler) int) any {
  if `+condition+` {
@@ -262,9 +281,9 @@ type Status struct { message string }
 func New(code int, message string) *Status { return &Status{message} }
 func (s *Status) Err() error { return errors.New(s.message) }
 func Error(code int, message string) error { return New(code, message).Err() }
-func Errorf(code int, message string) error { return Error(code, message) }
+func Errorf(code int, message string, _ ...any) error { return Error(code, message) }
 `)
-	writeFile(t, tree, "emu/emu.go", `package emu
+	writeFile(t, tree, "internal/emu/emu.go", `package emu
 import (
  "google.golang.org/grpc/codes"
  "google.golang.org/grpc/status"
@@ -325,7 +344,11 @@ func TestUnrecordedHandlerReturns(t *testing.T) {
 	}{
 		{"existing_helper", "nil, secretNotFound(parent)", false},
 		{"added_helper", "nil, addedSecretNotFound(parent)", false},
-		{"unimplemented", "nil, emu.Unimplemented(\"X\")", false},
+		{"unimplemented", "nil, emu.Unimplemented(\"GetSecret\")", false},
+		{"unimplemented_nested_call", "nil, emu.Unimplemented(fmt.Sprint(secretNotFound(parent)))", true},
+		{"unimplemented_errorf", "nil, status.Errorf(codes.Unimplemented, \"x %s\", parent)", false},
+		{"unimplemented_errorf_helper", "nil, status.Errorf(codes.Unimplemented, \"x %s\", secretNotFound(parent))", false},
+		{"unimplemented_new_nested_call", "nil, status.New(codes.Unimplemented, fmt.Sprint(parent)).Err()", true},
 		{"invalid_argument", "nil, status.Errorf(codes.InvalidArgument, \"bad parent\")", true},
 		{"guessed_value", "7, emu.Unimplemented(\"X\")", true},
 		{"changed_function", "nil, Unimplemented()", true},
@@ -358,8 +381,8 @@ func secretNotFound(parent string) error { return errors.New(parent) }
 				answer = tc.answer
 			}
 			writeFile(t, tree, service+tc.name+".go", `package fixture
-import ("google.golang.org/grpc/emu"; "google.golang.org/grpc/status"; "google.golang.org/grpc/codes")
-var _, _, _ = emu.Unimplemented, status.Errorf, codes.InvalidArgument
+import ("fmt"; "google.golang.org/grpc/internal/emu"; "google.golang.org/grpc/status"; "google.golang.org/grpc/codes")
+var _, _, _, _ = fmt.Sprint, emu.Unimplemented, status.Errorf, codes.InvalidArgument
 func `+tc.name+`(recorded bool, parent string) (any, error) {
  if recorded {
   return `+answer+`
@@ -574,7 +597,7 @@ func TestNewHandlerFilesAndTruncation(t *testing.T) {
 	profile := make(map[string][]block)
 	var source strings.Builder
 	source.WriteString("package x\n")
-	for i := range coverreport.MaxViolations + 1 {
+	for i := range coverreport.MaxViolations + 2 {
 		fmt.Fprintf(&source, "func cold%d() int { return 7 }\n", i)
 	}
 	for _, name := range []string{"services/x/handler.go", "services/x/handler.gen.go", "services/x/handler_test.go"} {
@@ -587,6 +610,7 @@ func TestNewHandlerFilesAndTruncation(t *testing.T) {
 			profile[name] = append(profile[name], block{blockRange{position{i + 2, start}, position{i + 2, len(line) + 1}}, 0})
 		}
 	}
+	writeFile(t, afterDir, "services/y/later.go", "unparsable source after the cap\n")
 	result := coverreport.Result{Complete: true, CheckedBlocks: new(0)}
 	if err := checkSources(t.TempDir(), base, after, fixtureModule, profile, &result); err != nil {
 		t.Fatal(err)

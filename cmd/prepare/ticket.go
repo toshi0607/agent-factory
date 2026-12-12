@@ -25,7 +25,10 @@ Unimplemented function, a same-package Unimplemented function whose
 declaration is byte-identical to base, or gRPC status.Error, status.Errorf,
 or status.New(...).Err() with the imported codes.Unimplemented as the first
 argument to Error, Errorf, or New, using unshadowed import names and following
-rule R for all earlier results. Rule R allows returns of simple values and
+rule R for all earlier results. An imported Unimplemented from the module's
+services package or a package under it does not count. Every argument of
+these calls other than the code must be a string literal or follow rule R,
+and Unlock/RUnlock take no arguments. Rule R allows returns of simple values and
 calls to same-package functions or unambiguous methods with at least one
 coverage block and with every block executed, including patch-added helpers,
 and permits Unlock/RUnlock method calls to release locks.

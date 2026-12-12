@@ -364,22 +364,28 @@ func TestConsecutiveFailuresUseStageMapping(t *testing.T) {
 func TestConsecutiveFailuresExternalBudgetSkip(t *testing.T) {
 	const externalFile = "factory-p0-external.yml"
 	for _, tc := range []struct {
-		name, externalResult string
-		attempt              int
-		reserved, wantStop   bool
+		name, externalResult, want string
+		attempt                    int
+		reserved, newerFailure     bool
 	}{
-		{"budget skip", "success", 1, false, false},
-		{"external failure", "failure", 1, false, true},
-		{"reservation present", "success", 1, true, true},
-		{"skip on earlier attempt", "success", 2, false, true},
+		{"budget skip", "success", "", 1, false, false},
+		{"budget skip within streak", "success", "112", 1, false, true},
+		{"external failure", "failure", "110", 1, false, false},
+		{"reservation present", "success", "110", 1, true, false},
+		{"skip on earlier attempt", "success", "110", 2, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
-			f.writeRuns(
+			runs := []workflowRun{
 				runJSON(102, 1, workFile, cutoffRun, "completed", `"failure"`),
 				runJSON(108, 1, workFile, "2026-12-01T00:03:00Z", "completed", `"failure"`),
 				runJSON(110, tc.attempt, externalFile, nowRun, "completed", `"failure"`),
-			)
+			}
+			if tc.newerFailure {
+				runs = append(runs, runJSON(112, 1, workFile, "2026-12-01T00:05:00Z", "completed", `"failure"`))
+				f.audit("2026-12", "112", "1", "work", "job", nil)
+			}
+			f.writeRuns(runs...)
 			for _, id := range []string{"102", "108"} {
 				f.audit("2026-12", id, "1", "work", "job", nil)
 			}
@@ -405,12 +411,13 @@ func TestConsecutiveFailuresExternalBudgetSkip(t *testing.T) {
 			f.store.audits["audit/2026-12/110-1-external.jsonl"] = data
 
 			got, mismatch, err := f.run("skip")
-			if err != nil || mismatch != tc.wantStop || got.StopSet != tc.wantStop || (f.store.stopCalls != 0) != tc.wantStop {
+			wantStop := tc.want != ""
+			if err != nil || mismatch != wantStop || got.StopSet != wantStop || (f.store.stopCalls != 0) != wantStop {
 				t.Fatalf("mismatch = %t, stop = %t, stop calls = %d, findings = %+v, error = %v",
 					mismatch, got.StopSet, f.store.stopCalls, got.Findings, err)
 			}
-			if tc.wantStop {
-				requireFindings(t, got, finding{"failures-in-a-row", "110"})
+			if wantStop {
+				requireFindings(t, got, finding{"failures-in-a-row", tc.want})
 			} else {
 				requireFindings(t, got)
 			}
