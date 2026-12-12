@@ -111,7 +111,7 @@ external:
   budgets:
     monthly_calls: {sm-write: 6000, sm-read: 6000, tasks-write: 500}
     job_calls: {sm-write: 20, sm-read: 60, tasks-write: 10}
-    record_job_calls: {sm-write: 500, sm-read: 500}
+    record_job_calls: {sm-write: 1000, sm-read: 1000}
   services:
     google.cloud.secretmanager.v1.SecretManagerService:
       upstream: secretmanager.googleapis.com:443

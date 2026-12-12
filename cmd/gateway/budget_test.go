@@ -151,7 +151,7 @@ func TestReserveRecordBudget(t *testing.T) {
 				return
 			}
 			reservation, err := readReservation(out)
-			want := map[string]int{"sm-read": 500, "sm-write": 500}
+			want := map[string]int{"sm-read": 1000, "sm-write": 1000}
 			if err != nil || !maps.Equal(reservation.Reserved, want) || !maps.Equal(state.counts, want) {
 				t.Fatalf("reservation = %+v, state counts %v, err %v", reservation, state.counts, err)
 			}

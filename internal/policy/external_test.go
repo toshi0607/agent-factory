@@ -27,7 +27,7 @@ func TestOptionalExternalPolicy(t *testing.T) {
 		t.Fatalf("unexpected external denial limit: %d", p.External.StopAfterDenials)
 	}
 	if p.External.Budgets.MonthlyCalls["sm-write"] != 6_000 || p.External.Budgets.JobCalls["sm-write"] != 20 ||
-		p.External.Budgets.RecordJobCalls["sm-write"] != 500 || p.External.Budgets.RecordJobCalls["sm-read"] != 500 {
+		p.External.Budgets.RecordJobCalls["sm-write"] != 1_000 || p.External.Budgets.RecordJobCalls["sm-read"] != 1_000 {
 		t.Fatalf("unexpected external budgets: %+v", p.External.Budgets)
 	}
 }
@@ -75,8 +75,8 @@ func TestInvalidExternalPolicies(t *testing.T) {
 		{"float budget", "sm-write: 20,", "sm-write: 20.5,", "positive integer"},
 		{"quoted budget", "sm-write: 20,", "sm-write: \"20\",", "positive integer"},
 		{"unused record category", "record_job_calls: {", "record_job_calls: {unused: 1, ", "record_job_calls <= monthly_calls"},
-		{"record exceeds monthly", "record_job_calls: {sm-write: 500", "record_job_calls: {sm-write: 6001", "record_job_calls <= monthly_calls"},
-		{"zero record budget", "record_job_calls: {sm-write: 500", "record_job_calls: {sm-write: 0", "positive integer"},
+		{"record exceeds monthly", "record_job_calls: {sm-write: 1000", "record_job_calls: {sm-write: 6001", "record_job_calls <= monthly_calls"},
+		{"zero record budget", "record_job_calls: {sm-write: 1000", "record_job_calls: {sm-write: 0", "positive integer"},
 		{"job exceeds monthly", "sm-write: 20,", "sm-write: 6001,", "job_calls <= monthly_calls"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
