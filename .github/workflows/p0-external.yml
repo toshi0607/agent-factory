@@ -56,6 +56,8 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    outputs:
+      reserved: ${{ steps.reserve.outputs.reserved }}
     env:
       CHECK_IMAGE: golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0
     steps:
@@ -736,3 +738,23 @@ jobs:
           name: ${{ github.run_attempt == '1' && 'p0-audit' || format('{0}-{1}', 'p0-audit', github.run_attempt) }}
           path: ${{ runner.temp }}/audit
           if-no-files-found: warn
+
+  outcome:
+    needs: [external, record]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Report a skipped recording
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          EXTERNAL_RESULT: ${{ needs.external.result }}
+          RESERVED: ${{ needs.external.outputs.reserved }}
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" == record && "$EXTERNAL_RESULT" == success && "$RESERVED" != true ]]; then
+            printf '::error::Monthly external-call budget exhausted. Recording did not start.\n'
+            exit 1
+          fi

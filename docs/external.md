@@ -72,9 +72,13 @@ set with `corpus check -min-per-rpc 0` before starting the gateway. It reports t
 violation count.
 
 `gateway reserve -job-budget record_job_calls` reserves 500 reads and 500
-writes against the monthly limits of 6,000 reads and 6,000 writes. The recorder
-runs for at most 15 minutes on the same internal network as the acceptance
-client and receives the reserved counts as `-reserved-read` and
+writes against the monthly limits of 6,000 reads and 6,000 writes. If the
+monthly budget is exhausted, record mode skips recording and fails the workflow
+after the audit job finishes. The audit still records `external=success`, so
+the budget skip does not set the stop flag.
+
+The recorder runs for at most 15 minutes on the same internal network as the
+acceptance client and receives the reserved counts as `-reserved-read` and
 `-reserved-write`. It reads the scenarios and policy from read-only mounts and
 writes redacted JSON Lines to its output directory. It uses the recorder
 account name to redact identifiers. Each scenario ends with its cleanup and a

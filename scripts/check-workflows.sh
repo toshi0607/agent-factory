@@ -131,8 +131,11 @@ if not isinstance(workflow, dict):
 if workflow_file in stage_jobs:
     jobs = workflow.get("jobs")
     stage = stage_jobs[workflow_file]
-    if not isinstance(jobs, dict) or set(jobs) != (stage | {"record", "notify"}):
-        fail(workflow_file, "define the stage jobs and exactly one record and notify job")
+    expected = stage | {"record", "notify"}
+    if workflow_file == external_file:
+        expected.add("outcome")
+    if not isinstance(jobs, dict) or set(jobs) != expected:
+        fail(workflow_file, "define only the expected stage, record, notify, and external outcome jobs")
     record = jobs["record"]
     needs = record.get("needs")
     if isinstance(needs, str):
@@ -760,8 +763,10 @@ abort "#{workflow_file}: define the workflow as a mapping" unless workflow.is_a?
 if stage_jobs.key?(workflow_file)
   jobs = workflow["jobs"]
   stage = stage_jobs.fetch(workflow_file)
-  unless jobs.is_a?(Hash) && jobs.keys.sort == (stage + %w[record notify]).sort
-    abort "#{workflow_file}: define the stage jobs and exactly one record and notify job"
+  expected = stage + %w[record notify]
+  expected << "outcome" if workflow_file == external_file
+  unless jobs.is_a?(Hash) && jobs.keys.sort == expected.sort
+    abort "#{workflow_file}: define only the expected stage, record, notify, and external outcome jobs"
   end
   record = jobs["record"]
   unless Array(record["needs"]).sort == stage.sort
@@ -2345,6 +2350,8 @@ validate_workflow() {
             [[ $reconcile_caller_permissions == 1 ]] || fail "grant only id-token: write, contents: read, actions: read, and issues: write to job $name" ;;
           "$reconcile_workflow":notify|.github/workflows/p0-run.yml:notify|.github/workflows/p0-check-only.yml:notify|          "$reflect_workflow":notify|"$external_workflow":notify)
             [[ $issues_only == 1 ]] || fail "grant only issues: write to job $name" ;;
+          "$external_workflow":outcome)
+            [[ $empty == 1 && -z $uses ]] || fail 'run the outcome job with permissions: {} and no reusable workflow' ;;
           *)
             [[ $issues_write == 0 ]] || fail "grant issues: write only to notify and the callers that invoke it" ;;
         esac
@@ -2405,6 +2412,9 @@ validate_workflow() {
         IFS= read -r -d '' artifact_path
         IFS= read -r -d '' step_name
         [[ ${uses%%@*} != *[[:upper:]]* ]] || fail "use a lowercase action name in job $name"
+        if [[ $file:$name == "$external_workflow":outcome && -n $uses ]]; then
+          fail 'use only shell steps in the outcome job'
+        fi
         ((++step_number))
         if [[ $file == .github/workflows/* && $run_line != 0 ]]; then
           validate_session_invocations "$script" "$run_line"

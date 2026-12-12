@@ -361,6 +361,63 @@ func TestConsecutiveFailuresUseStageMapping(t *testing.T) {
 	requireFindings(t, got, finding{"failures-in-a-row", "110"})
 }
 
+func TestConsecutiveFailuresExternalBudgetSkip(t *testing.T) {
+	const externalFile = "factory-p0-external.yml"
+	for _, tc := range []struct {
+		name, externalResult string
+		attempt              int
+		reserved, wantStop   bool
+	}{
+		{"budget skip", "success", 1, false, false},
+		{"external failure", "failure", 1, false, true},
+		{"reservation present", "success", 1, true, true},
+		{"skip on earlier attempt", "success", 2, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.writeRuns(
+				runJSON(102, 1, workFile, cutoffRun, "completed", `"failure"`),
+				runJSON(108, 1, workFile, "2026-12-01T00:03:00Z", "completed", `"failure"`),
+				runJSON(110, tc.attempt, externalFile, nowRun, "completed", `"failure"`),
+			)
+			for _, id := range []string{"102", "108"} {
+				f.audit("2026-12", id, "1", "work", "job", nil)
+			}
+			b, err := auditlog.New("external", "110", "1", "", f.auditAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Append("job", map[string]any{"results": map[string]string{"external": tc.externalResult}}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.reserved {
+				err = b.Append("external", map[string]any{"reserved": map[string]int{"sm-read": 500}})
+			} else {
+				err = b.Append("missing", map[string]any{"file": "reservation"})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := b.Bytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.store.audits["audit/2026-12/110-1-external.jsonl"] = data
+
+			got, mismatch, err := f.run("skip")
+			if err != nil || mismatch != tc.wantStop || got.StopSet != tc.wantStop || (f.store.stopCalls != 0) != tc.wantStop {
+				t.Fatalf("mismatch = %t, stop = %t, stop calls = %d, findings = %+v, error = %v",
+					mismatch, got.StopSet, f.store.stopCalls, got.Findings, err)
+			}
+			if tc.wantStop {
+				requireFindings(t, got, finding{"failures-in-a-row", "110"})
+			} else {
+				requireFindings(t, got)
+			}
+		})
+	}
+}
+
 func TestSessionReconciliation(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

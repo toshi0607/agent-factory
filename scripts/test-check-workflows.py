@@ -126,7 +126,8 @@ def mutations(source):
     )
 
     yield "notify with OIDC", replace(source, "      issues: write\n", "      issues: write\n      id-token: write\n")
-    yield "record without always()", replace(source, "    if: ${{ always() }}\n", "")
+    record = "  record:\n    needs: external\n"
+    yield "record without always()", replace(source, record + "    if: ${{ always() }}\n", record)
     job = source.index("  notify:\n")
     yield "issues write in external", source[:job].replace(
         "      id-token: write\n      contents: read\n",
@@ -289,8 +290,8 @@ def check_parsers(source, temp):
                 ("ticket check without -emubox", '              -emubox "$RUNNER_TEMP/bin/emubox" -work-id',
                  "              -work-id", check_step),
                 ("ticket check with the direct runner", "-runner docker -image", "-runner direct -image", check_step),
-                ("ticket check with the delivered comparison file", '-gate "$RUNNER_TEMP/bin/gate" -policy policy/',
-                 '-gate "$RUNNER_TEMP/bin/gate" -policy "$RUNNER_TEMP/artifacts/p0-product/', check_step),
+                ("ticket check with the delivered comparison file", '-covercheck "$RUNNER_TEMP/bin/covercheck" -policy policy/',
+                 '-covercheck "$RUNNER_TEMP/bin/covercheck" -policy "$RUNNER_TEMP/artifacts/p0-product/', check_step),
                 ("staging copies a replay report", "for name in gate-patch.diff gate-verdict.json; do",
                  "for name in gate-patch.diff gate-verdict.json after-steps.json; do", stage_step),
                 ("check artifact uploads the work directory", verdict_path,

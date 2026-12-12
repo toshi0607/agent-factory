@@ -67,7 +67,9 @@ UTC months, and more months for older trailer commits (below).
   earlier, logs of the current run, and all logs when the listing is
   incomplete are accepted.
 - The newest completed factory runs, excluding workflows mapped to
-  `reconcile`, are checked for consecutive failures.
+  `reconcile`, are checked for consecutive failures. A failed external run
+  breaks the streak if its verified audit for the same attempt records
+  `external=success` and only missing artifacts, including the reservation.
 - The Claude check uses seven days of unarchived sessions. A verified start
   event or the in-progress record accounts for a session. The grace period
   covers sessions created while the record still has no session ID. The

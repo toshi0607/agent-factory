@@ -21,13 +21,14 @@ import (
 const monthLayout = "2006-01"
 
 type auditIndex struct {
-	valid     map[string]bool
-	attempts  map[string][]int
-	corrupt   []string
-	wrong     []string
-	unlisted  []string
-	reflected []reflection
-	sessions  map[string]bool
+	valid       map[string]bool
+	attempts    map[string][]int
+	budgetSkips map[string]bool
+	corrupt     []string
+	wrong       []string
+	unlisted    []string
+	reflected   []reflection
+	sessions    map[string]bool
 }
 
 // auditSource reads audit objects and decides which logs may be used.
@@ -42,7 +43,10 @@ type auditSource struct {
 }
 
 func newAuditIndex() auditIndex {
-	return auditIndex{valid: make(map[string]bool), attempts: make(map[string][]int), sessions: make(map[string]bool)}
+	return auditIndex{
+		valid: make(map[string]bool), attempts: make(map[string][]int),
+		budgetSkips: make(map[string]bool), sessions: make(map[string]bool),
+	}
 }
 
 type reflection struct {
@@ -122,6 +126,9 @@ func (index *auditIndex) add(ctx context.Context, src auditSource, objects []fac
 			index.unlisted = append(index.unlisted, object.Name)
 			continue
 		}
+		if first.Stage == "external" && isBudgetSkip(lines) {
+			index.budgetSkips[object.Name] = true
+		}
 		for _, line := range lines {
 			index.addEvent(object.Name, line)
 		}
@@ -136,6 +143,27 @@ func objectMatchesLog(name string, line auditlog.Line) bool {
 	month := strings.SplitN(name, "/", 3)[1]
 	want, err := auditlog.ObjectName(month, line.RunID, line.RunAttempt, line.Stage)
 	return err == nil && want == name
+}
+
+// A budget skip leaves a successful external job and no external artifact.
+func isBudgetSkip(lines []auditlog.Line) bool {
+	var job struct {
+		Results map[string]string `json:"results"`
+	}
+	if lines[0].Event != "job" || json.Unmarshal(lines[0].Data, &job) != nil || job.Results["external"] != "success" {
+		return false
+	}
+	missingReservation := false
+	for _, line := range lines[1 : len(lines)-1] {
+		var artifact struct {
+			File string `json:"file"`
+		}
+		if line.Event != "missing" || json.Unmarshal(line.Data, &artifact) != nil {
+			return false
+		}
+		missingReservation = missingReservation || artifact.File == "reservation"
+	}
+	return missingReservation
 }
 
 func (i *auditIndex) addEvent(object string, line auditlog.Line) {
@@ -279,18 +307,31 @@ func (r *report) checkRuns(runs []workflowRun, index auditIndex, cfg policy.Reco
 	}
 }
 
-func (r *report) checkFailures(runs []workflowRun, cfg policy.Reconcile) {
+func (i auditIndex) skippedExternalBudget(run workflowRun) bool {
+	created := monthStart(run.CreatedAt)
+	id, attempt := strconv.FormatInt(run.ID, 10), strconv.Itoa(run.Attempt)
+	for _, offset := range []int{0, 1} {
+		name, err := auditlog.ObjectName(created.AddDate(0, offset, 0).Format(monthLayout), id, attempt, "external")
+		if err == nil && i.budgetSkips[name] {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *report) checkFailures(runs []workflowRun, index auditIndex, cfg policy.Reconcile) {
 	r.Checks["failures"] = "checked"
 	threshold := int(cfg.ConsecutiveFailures)
 	var latest int64
 	failures := 0
 	for _, run := range runs {
-		if cfg.Workflows[path.Base(run.Path)] == "reconcile" {
+		runStage := cfg.Workflows[path.Base(run.Path)]
+		if runStage == "reconcile" {
 			continue
 		}
 		var conclusion string
 		_ = json.Unmarshal(run.Conclusion, &conclusion)
-		if conclusion != "failure" {
+		if conclusion != "failure" || runStage == "external" && index.skippedExternalBudget(run) {
 			return
 		}
 		if failures == 0 {
@@ -336,7 +377,7 @@ func (c command) compare(ctx context.Context, store stateStore, p policy.Policy,
 		r.addAuditFindings(index)
 	}
 	if runsErr == nil {
-		r.checkFailures(listing.compared, *p.Reconcile)
+		r.checkFailures(listing.compared, index, *p.Reconcile)
 	}
 	return errors.Join(runsErr, auditErr, commitsErr, sessionsErr)
 }
