@@ -115,8 +115,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           go build -o "$RUNNER_TEMP/bin/prepare" ./cmd/prepare
           if [[ "$TASK" == ticket:* ]]; then
-            # The agent sandbox runs this replay binary, so it must be static.
+            # The agent sandbox requires static Linux binaries.
             CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/bin/replay-linux-amd64" ./cmd/replay
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/bin/covercheck-linux-amd64" ./cmd/covercheck
           fi
       - name: Prepare session inputs
         id: prepare
@@ -129,7 +130,8 @@ jobs:
         run: |
           args=()
           if [[ "$TASK" == ticket:* ]]; then
-            args=(-role "$ROLE" -replay "$RUNNER_TEMP/bin/replay-linux-amd64")
+            args=(-role "$ROLE" -replay "$RUNNER_TEMP/bin/replay-linux-amd64" \
+              -covercheck "$RUNNER_TEMP/bin/covercheck-linux-amd64")
           fi
           "$RUNNER_TEMP/bin/prepare" -policy policy/google-cloud-emulator.yaml \
             -product ../product -task "$TASK" -out "$RUNNER_TEMP/files" "${args[@]}"
@@ -478,6 +480,7 @@ jobs:
           if [[ "$TASK" == ticket:* ]]; then
             go build -o "$RUNNER_TEMP/bin/replay" ./cmd/replay
             go build -o "$RUNNER_TEMP/bin/gate" ./cmd/gate
+            go build -o "$RUNNER_TEMP/bin/covercheck" ./cmd/covercheck
             go build -o "$RUNNER_TEMP/bin/emubox" ./cmd/emubox
           fi
       - name: Create check artifact directories
@@ -529,7 +532,7 @@ jobs:
             fi
             # Replay and gate run here as trusted tools; emubox runs each emulator in a container.
             ticket=(-manifest "$RUNNER_TEMP/artifacts/p0-product/manifest.json" -replay "$RUNNER_TEMP/bin/replay" \
-              -gate "$RUNNER_TEMP/bin/gate" -policy policy/google-cloud-emulator.yaml \
+              -gate "$RUNNER_TEMP/bin/gate" -covercheck "$RUNNER_TEMP/bin/covercheck" -policy policy/google-cloud-emulator.yaml \
               -emubox "$RUNNER_TEMP/bin/emubox" -work-id "${work_id//\"/}")
           fi
           status=0

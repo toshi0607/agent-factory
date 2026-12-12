@@ -1,0 +1,359 @@
+package main
+
+import (
+	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"slices"
+	"unicode"
+)
+
+type sourceFile struct {
+	name string
+	data []byte
+}
+
+type parsedSource struct {
+	sourceFile
+	tree *ast.File
+	pos  *token.File
+}
+
+type sourcePackage struct {
+	sources []sourceFile
+	fset    *token.FileSet
+	parsed  map[string]parsedSource
+	rules   map[string]reuseRules
+}
+
+func newSourcePackage() *sourcePackage {
+	return &sourcePackage{fset: token.NewFileSet(), rules: make(map[string]reuseRules)}
+}
+
+func (p *sourcePackage) parse() error {
+	if p.parsed != nil {
+		return nil
+	}
+	p.parsed = make(map[string]parsedSource, len(p.sources))
+	for _, file := range p.sources {
+		tree, err := parser.ParseFile(p.fset, file.name, file.data, parser.ParseComments|parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		p.parsed[file.name] = parsedSource{file, tree, p.fset.File(tree.Pos())}
+	}
+	return nil
+}
+
+func (s parsedSource) offset(p position) (int, bool) {
+	if p.line > s.pos.LineCount() {
+		return 0, false
+	}
+	start := s.pos.Offset(s.pos.LineStart(p.line))
+	end := s.pos.Size()
+	if p.line < s.pos.LineCount() {
+		end = s.pos.Offset(s.pos.LineStart(p.line+1)) - 1
+	}
+	if p.column-1 > end-start {
+		return 0, false
+	}
+	return start + p.column - 1, true
+}
+
+func (s parsedSource) bounds(b blockRange) (token.Pos, token.Pos, bool) {
+	start, a := s.offset(b.start)
+	end, z := s.offset(b.end)
+	return s.pos.Pos(start), s.pos.Pos(end), a && z
+}
+
+type span struct{ start, end token.Pos }
+type spans []span
+
+func (s parsedSource) overlapsCode(ranges spans, start, end token.Pos) bool {
+	i, _ := slices.BinarySearchFunc(ranges, start, func(s span, start token.Pos) int {
+		if s.end <= start {
+			return -1
+		}
+		return 1
+	})
+	for _, code := range ranges[i:] {
+		lo, hi := max(start, code.start), min(end, code.end)
+		if lo >= hi {
+			break
+		}
+		if len(bytes.TrimSpace(s.data[s.pos.Offset(lo):s.pos.Offset(hi)])) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s parsedSource) addedCode(lines []lineRange) spans {
+	var comments, code spans
+	for _, group := range s.tree.Comments {
+		for _, comment := range group.List {
+			start, end := comment.Pos(), comment.End()
+			// The AST drops carriage returns from comment text.
+			data := s.data[s.pos.Offset(start):]
+			if bytes.HasPrefix(data, []byte("//")) {
+				if i := bytes.IndexByte(data, '\n'); i >= 0 {
+					end = start + token.Pos(i)
+				} else {
+					end = s.pos.Pos(len(s.data))
+				}
+			} else if i := bytes.Index(data[2:], []byte("*/")); i >= 0 {
+				end = start + token.Pos(i+4)
+			}
+			comments = append(comments, span{start, end})
+		}
+	}
+	keep := func(start, end token.Pos) {
+		raw := s.data[s.pos.Offset(start):s.pos.Offset(end)]
+		left := bytes.TrimLeftFunc(raw, unicode.IsSpace)
+		if content := bytes.TrimRightFunc(left, unicode.IsSpace); len(content) > 0 {
+			start += token.Pos(len(raw) - len(left))
+			code = append(code, span{start, start + token.Pos(len(content))})
+		}
+	}
+	for _, lines := range lines {
+		for line := lines.start; line < min(lines.end, s.pos.LineCount()+1); line++ {
+			start, end := s.pos.LineStart(line), s.pos.Pos(len(s.data))
+			if line < s.pos.LineCount() {
+				end = s.pos.LineStart(line + 1)
+			}
+			for len(comments) != 0 && comments[0].end <= start {
+				comments = comments[1:]
+			}
+			for _, c := range comments {
+				if c.start >= end {
+					break
+				}
+				if start < c.start {
+					keep(start, c.start)
+				}
+				start = max(start, c.end)
+			}
+			if start < end {
+				keep(start, end)
+			}
+		}
+	}
+	return code
+}
+
+func (s parsedSource) allowed(p *sourcePackage, importPath string, profile map[string][]block, added spans, start, end token.Pos) bool {
+	var unimplemented, addedExpr bool
+	var statements []ast.Stmt
+	ast.Inspect(s.tree, func(n ast.Node) bool {
+		if n == nil || n.End() <= start || n.Pos() >= end {
+			return false
+		}
+		if expr, ok := n.(ast.Expr); ok {
+			addedExpr = addedExpr || s.overlapsCode(added, max(start, expr.Pos()), min(end, expr.End()))
+			if expr.Pos() >= start && expr.End() <= end && isUnimplemented(expr) {
+				unimplemented = true
+				return false
+			}
+		}
+		if stmt, ok := n.(ast.Stmt); ok && stmt.Pos() >= start {
+			// The braces and case labels delimit coverage blocks. Their
+			// statements are visited independently.
+			switch stmt.(type) {
+			case *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
+			default:
+				statements = append(statements, stmt)
+			}
+		}
+		return true
+	})
+	if unimplemented {
+		return true
+	}
+	if len(statements) == 0 {
+		return !addedExpr
+	}
+	for _, stmt := range statements {
+		switch stmt := stmt.(type) {
+		case *ast.ReturnStmt:
+			for _, value := range stmt.Results {
+				if !p.reuse(s.tree.Name.Name, importPath, profile).value(value) {
+					return false
+				}
+			}
+		case *ast.ExprStmt:
+			rules := p.reuse(s.tree.Name.Name, importPath, profile)
+			if !rules.unlock(stmt.X) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isUnimplemented(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.SelectorExpr:
+		pkg, ok := e.X.(*ast.Ident)
+		return ok && pkg.Name == "codes" && e.Sel.Name == "Unimplemented"
+	case *ast.CallExpr:
+		switch fun := callable(e.Fun).(type) {
+		case *ast.Ident:
+			return fun.Name == "Unimplemented"
+		case *ast.SelectorExpr:
+			return fun.Sel.Name == "Unimplemented"
+		}
+	}
+	return false
+}
+
+// Use local type information to distinguish same-package methods from
+// imported methods, interface dispatch, and function-valued fields. Imports
+// are deliberately left unresolved: the check never loads dependencies.
+type reuseRules struct {
+	info     types.Info
+	executed map[token.Pos]bool
+}
+
+func (p *sourcePackage) reuse(pkg, importPath string, profile map[string][]block) reuseRules {
+	if rules, ok := p.rules[pkg]; ok {
+		return rules
+	}
+	rules := reuseRules{
+		info:     types.Info{Uses: make(map[*ast.Ident]types.Object), Selections: make(map[*ast.SelectorExpr]*types.Selection)},
+		executed: make(map[token.Pos]bool),
+	}
+	var files []*ast.File
+	methods := make(map[string]int)
+	for _, file := range p.sources {
+		s := p.parsed[file.name]
+		if s.tree.Name.Name != pkg {
+			continue
+		}
+		files = append(files, s.tree)
+		for _, d := range s.tree.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv != nil {
+				methods[fn.Name.Name]++
+			}
+		}
+	}
+	cfg := types.Config{Error: func(error) {}}
+	_, _ = cfg.Check(importPath, p.fset, files, &rules.info)
+	for _, file := range files {
+		for _, d := range file.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Body == nil || (fn.Recv != nil && methods[fn.Name.Name] != 1) {
+				continue
+			}
+			pos := p.fset.File(fn.Pos())
+			if fullyExecuted(pos, fn.Body, profile[pos.Name()]) {
+				rules.executed[fn.Name.Pos()] = true
+			}
+		}
+	}
+	p.rules[pkg] = rules
+	return rules
+}
+
+func fullyExecuted(file *token.File, body *ast.BlockStmt, blocks []block) bool {
+	positionOf := func(pos token.Pos) position {
+		p := file.PositionFor(pos, false)
+		return position{p.Line, p.Column}
+	}
+	start, end := positionOf(body.Pos()), positionOf(body.End())
+	i, _ := slices.BinarySearchFunc(blocks, start, func(b block, pos position) int {
+		return comparePosition(b.start, pos)
+	})
+	seen := false
+	for _, b := range blocks[i:] {
+		if comparePosition(b.start, end) >= 0 {
+			break
+		}
+		if comparePosition(b.end, end) <= 0 {
+			if b.count == 0 {
+				return false
+			}
+			seen = true
+		}
+	}
+	return seen
+}
+
+func callable(expr ast.Expr) ast.Expr {
+	switch e := ast.Unparen(expr).(type) {
+	case *ast.IndexExpr:
+		return ast.Unparen(e.X)
+	case *ast.IndexListExpr:
+		return ast.Unparen(e.X)
+	default:
+		return e
+	}
+}
+
+func (r reuseRules) unlock(expr ast.Expr) bool {
+	call, ok := ast.Unparen(expr).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || (sel.Sel.Name != "Unlock" && sel.Sel.Name != "RUnlock") {
+		return false
+	}
+	if selection := r.info.Selections[sel]; selection != nil {
+		return selection.Kind() == types.MethodVal || selection.Kind() == types.MethodExpr
+	}
+	// A method on an imported type (such as sync.Mutex) may be unresolved,
+	// but an imported package's function is not a method.
+	id, _ := ast.Unparen(sel.X).(*ast.Ident)
+	_, packageFunc := r.info.Uses[id].(*types.PkgName)
+	return !packageFunc
+}
+
+func (r reuseRules) value(expr ast.Expr) bool {
+	switch e := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		return true
+	case *ast.SelectorExpr:
+		if selection := r.info.Selections[e]; selection != nil && selection.Kind() != types.FieldVal {
+			return false
+		}
+		id, _ := ast.Unparen(e.X).(*ast.Ident)
+		_, imported := r.info.Uses[id].(*types.PkgName)
+		return !imported && r.value(e.X)
+	case *ast.UnaryExpr:
+		return e.Op == token.AND && r.value(e.X)
+	case *ast.BasicLit:
+		return e.Value == "0" || e.Value == `""` || e.Value == "``"
+	case *ast.CompositeLit:
+		return len(e.Elts) == 0
+	case *ast.CallExpr:
+		if !r.executedCall(e.Fun) {
+			return false
+		}
+		for _, arg := range e.Args {
+			if !r.value(arg) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (r reuseRules) executedCall(expr ast.Expr) bool {
+	var obj types.Object
+	switch fun := callable(expr).(type) {
+	case *ast.Ident:
+		obj = r.info.Uses[fun]
+	case *ast.SelectorExpr:
+		if selection := r.info.Selections[fun]; selection != nil && r.value(fun.X) {
+			obj = selection.Obj()
+		}
+	}
+	fn, ok := obj.(*types.Func)
+	return ok && r.executed[fn.Pos()]
+}

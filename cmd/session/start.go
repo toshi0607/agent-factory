@@ -224,6 +224,7 @@ func parseManifest(data []byte, goTool policy.Go) (delivery.Manifest, error) {
 			return m, errors.New("invalid ticket manifest task or corpus commit")
 		}
 		required[work.ReplayFile] = false
+		required[work.CovercheckFile] = false
 		required[work.CompareFile] = false
 	}
 	for _, item := range m.Files {

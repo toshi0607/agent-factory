@@ -4,9 +4,12 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"slices"
 	"strings"
+
+	"github.com/toshi0607/agent-factory/internal/coverreport"
 )
 
 type stepID struct {
@@ -139,4 +142,34 @@ func readJSON(path string, dest any) error {
 		return err
 	}
 	return json.Unmarshal(data, dest)
+}
+
+type unrecordedReport struct {
+	Complete   *bool                   `json:"complete"`
+	Violations []coverreport.Violation `json:"violations"`
+}
+
+func readUnrecorded(path string) (unrecordedReport, error) {
+	var report unrecordedReport
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return report, errors.New("expected a regular coverage result")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return report, err
+	}
+	defer f.Close()
+	const limit = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(data) > limit || json.Unmarshal(data, &report) != nil ||
+		report.Complete == nil || report.Violations == nil || len(report.Violations) > coverreport.MaxViolations {
+		return report, errors.New("invalid coverage result")
+	}
+	for _, v := range report.Violations {
+		if v.File == "" || v.StartLine < 1 || v.EndLine < v.StartLine {
+			return report, errors.New("invalid coverage violation")
+		}
+	}
+	return report, nil
 }

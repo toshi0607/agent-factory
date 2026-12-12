@@ -34,9 +34,9 @@ const (
 )
 
 // emulatorStarterFor starts emulators; a nonempty socketDir must contain the announced Unix socket.
-func emulatorStarterFor(socketDir string) emulatorStarter {
+func emulatorStarterFor(socketDir, coverDir string) emulatorStarter {
 	return func(binary string, args ...string) (*grpc.ClientConn, func() error, error) {
-		return startProcess(binary, startupLimitFor(socketDir), shutdownLimit, socketDir, args...)
+		return startProcess(binary, startupLimitFor(socketDir), shutdownLimit, socketDir, coverDir, args...)
 	}
 }
 
@@ -51,13 +51,16 @@ func startupLimitFor(socketDir string) time.Duration {
 
 // startProcess runs the emulator with only PATH and a private HOME and TMPDIR
 // in its own process group, so stop can end any processes it starts.
-func startProcess(binary string, startup, shutdown time.Duration, socketDir string, args ...string) (*grpc.ClientConn, func() error, error) {
+func startProcess(binary string, startup, shutdown time.Duration, socketDir, coverDir string, args ...string) (*grpc.ClientConn, func() error, error) {
 	home, err := os.MkdirTemp("", "replay-emulator-")
 	if err != nil {
 		return nil, nil, err
 	}
 	cmd := exec.Command(binary, append([]string{"-addr", "127.0.0.1:0"}, args...)...)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home}
+	if coverDir != "" {
+		cmd.Env = append(cmd.Env, "GOCOVERDIR="+coverDir)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	output, writer, err := os.Pipe()
 	if err != nil {

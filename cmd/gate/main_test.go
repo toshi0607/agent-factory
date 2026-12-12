@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/toshi0607/agent-factory/internal/coverreport"
 	"github.com/toshi0607/agent-factory/internal/gatemsg"
 	"github.com/toshi0607/agent-factory/internal/ticket"
 )
@@ -45,13 +46,14 @@ func newGateFixture(t *testing.T) gateFixture {
 	dir := t.TempDir()
 	f := gateFixture{t, options{
 		key: targetKey, before: filepath.Join(dir, "before.json"), after: filepath.Join(dir, "after.json"),
-		afterMetrics: filepath.Join(dir, "after-metrics.json"), issues: filepath.Join(dir, "issues"),
+		afterMetrics: filepath.Join(dir, "after-metrics.json"), unrecorded: filepath.Join(dir, "unrecorded.json"), issues: filepath.Join(dir, "issues"),
 		beforeIssues: filepath.Join(dir, "before-issues"), baseIssues: filepath.Join(dir, "base-issues"),
 		scenarios: filepath.Join(dir, "scenarios"), handlers: filepath.Join(dir, "handlers"),
 		baseHandlers: filepath.Join(dir, "base-handlers"),
 		metrics:      filepath.Join(dir, "logs", "training.jsonl"), out: filepath.Join(dir, "verdict.json"),
 		workID: "work-fixture", base: "abc123", now: "2026-12-01T12:34:56+09:00",
 	}}
+	f.write(f.opts.unrecorded, `{"complete":true,"checked_blocks":0,"violations":[]}`)
 	for _, slug := range []string{"amber-comet", "cedar-orbit", "short"} {
 		f.write(filepath.Join(f.opts.scenarios, "secretmanager", slug+".yaml"), fmt.Sprintf(`name: secretmanager/%[1]s
 rpc_under_test: GetSecret
@@ -149,7 +151,7 @@ func (f gateFixture) args() []string {
 	o := f.opts
 	return []string{"-ticket-key", o.key, "-before-steps", o.before, "-after-steps", o.after, "-after-metrics", o.afterMetrics,
 		"-issues", o.issues, "-before-issues", o.beforeIssues, "-base-issues", o.baseIssues,
-		"-scenarios", o.scenarios, "-handlers", o.handlers, "-base-handlers", o.baseHandlers, "-metrics-file", o.metrics,
+		"-unrecorded", o.unrecorded, "-scenarios", o.scenarios, "-handlers", o.handlers, "-base-handlers", o.baseHandlers, "-metrics-file", o.metrics,
 		"-work-id", o.workID, "-base-commit", o.base, "-now", o.now, "-out", o.out}
 }
 
@@ -483,4 +485,52 @@ func readTestFile(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func TestGateUnrecorded(t *testing.T) {
+	t.Run("missing", func(t *testing.T) {
+		f := newGateFixture(t)
+		f.write(f.opts.unrecorded, `{"complete":false,"violations":[]}`)
+		f.run(3, "")
+		v := f.verdict()
+		if v.Pass || !slices.Equal(v.Reasons, []string{"coverage-missing"}) || v.Unrecorded == nil || len(v.Unrecorded) != 0 {
+			t.Fatalf("verdict = %+v", v)
+		}
+	})
+	t.Run("violations and reason order", func(t *testing.T) {
+		f := newGateFixture(t)
+		f.setSteps(f.opts.after, "mismatch:different")
+		f.setReport(2, []string{extraKey}, nil, []string{"fixture diagnostic"})
+		f.write(filepath.Join(f.opts.handlers, "handler.go"), "package fixture\nconst text = \"example-project\"\n")
+		rows := make([]coverreport.Violation, 60)
+		for i := range rows {
+			rows[i] = coverreport.Violation{File: "services/fixture/handler.go", StartLine: i + 1, EndLine: i + 2}
+		}
+		data, err := json.Marshal(coverreport.Result{Complete: true, CheckedBlocks: new(len(rows)), Violations: rows})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.write(f.opts.unrecorded, string(data))
+		f.run(3, "")
+		v := f.verdict()
+		want := []string{"tool-errors", "step-set-changed", "ticket-still-open", "ticket-step-outcome", "regression", "unrecorded-branch", "corpus-text"}
+		if v.Pass || !slices.Equal(v.Reasons, want) || !slices.Equal(v.Unrecorded, rows[:50]) {
+			t.Fatalf("verdict = %+v", v)
+		}
+		f.write(f.opts.unrecorded, `{"complete":false,"violations":[]}`)
+		f.run(3, "")
+		if got := f.verdict().Reasons; !slices.Equal(got, slices.Replace(want, 5, 6, "coverage-missing")) {
+			t.Fatalf("coverage-missing order = %v", got)
+		}
+	})
+	t.Run("invalid report", func(t *testing.T) {
+		f := newGateFixture(t)
+		f.write(f.opts.unrecorded, `{"violations":[]}`)
+		f.run(2, gatemsg.ToolError+"\n")
+	})
+	t.Run("report and output must differ", func(t *testing.T) {
+		f := newGateFixture(t)
+		f.opts.out = f.opts.unrecorded
+		f.run(1, gatemsg.Usage+"\n")
+	})
 }

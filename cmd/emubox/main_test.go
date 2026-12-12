@@ -12,7 +12,7 @@ import (
 )
 
 func TestCreateArgs(t *testing.T) {
-	got := createArgs("fixture-box", "fixture-run", "fixture-image", "/built bins", "/sockets", 12, 34, []string{"-project-number", "example-project=123456789012"})
+	got := createArgs("fixture-box", "fixture-run", "fixture-image", "/built bins", "/sockets", 12, 34, false, []string{"-project-number", "example-project=123456789012"})
 	want := []string{
 		"create", "--rm", "--name", "fixture-box", "--label", "agent-factory.ticket-emu=fixture-run",
 		"--pull", "never", "--network", "none", "--cap-drop", "ALL",
@@ -23,6 +23,11 @@ func TestCreateArgs(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("Docker args = %q, want %q", got, want)
+	}
+	boxed := createArgs("fixture-box", "fixture-run", "fixture-image", "/built bins", "/sockets", 12, 34, true, got[len(got)-2:])
+	withCover := slices.Insert(slices.Clone(want), slices.Index(want, "--entrypoint"), "-e", "GOCOVERDIR=/sock/cover")
+	if !slices.Equal(boxed, withCover) {
+		t.Fatalf("Docker coverage args = %q, want %q", boxed, withCover)
 	}
 }
 
@@ -84,5 +89,34 @@ func TestCheckSocket(t *testing.T) {
 	}
 	if checkSocket(socketLink) == nil {
 		t.Fatal("symlink to a socket accepted")
+	}
+}
+
+func TestCollectCoverage(t *testing.T) {
+	hash := strings.Repeat("a", 32)
+	meta, counters := "covmeta."+hash, "covcounters."+hash+".123.456"
+	sockets, dest := t.TempDir(), t.TempDir()
+	cover := filepath.Join(sockets, "cover")
+	if err := os.Mkdir(cover, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{meta, counters, "covmeta." + strings.ToUpper(hash), counters + ".extra", "ignored"} {
+		if err := os.WriteFile(filepath.Join(cover, name), []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(cover, "covcounters."+hash+".1.1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(counters, filepath.Join(cover, "covcounters."+hash+".2.2")); err != nil {
+		t.Fatal(err)
+	}
+	collectCoverage(sockets, dest)
+	entries, err := os.ReadDir(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].Name() != counters || entries[1].Name() != meta {
+		t.Fatalf("collected %v", entries)
 	}
 }

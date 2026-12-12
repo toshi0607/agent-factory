@@ -49,7 +49,7 @@ func TestTicketCheckDirect(t *testing.T) {
 	if err := os.Mkdir(bins, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", bins, "./cmd/replay", "./cmd/gate")
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", bins, "./cmd/replay", "./cmd/gate", "./cmd/covercheck")
 	cmd.Dir = "../.."
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build test tools: %v\n%s", err, output)
@@ -61,7 +61,7 @@ func TestTicketCheckDirect(t *testing.T) {
 	writeTestFile(t, filepath.Join(product, "go.mod"), module, 0o644)
 	writeTestFile(t, filepath.Join(product, "go.sum"), string(readTestFile(t, "../../go.sum")), 0o644)
 	writeFixtureFile(t, filepath.Join(product, "cmd/google-cloud-emulator/main.go"), fixtureEmulator, 0o644)
-	const handler = "services/fixture.go"
+	const handler = "services/fixture/fixture.go"
 	writeFixtureFile(t, filepath.Join(product, handler), "package services\n\nconst Fixed = false\n", 0o644)
 	const scenario = "name: " + testScenario + "\nrpc_under_test: GetSecret\ncost: free\nsteps:\n  - id: fetch\n    rpc: " + testRPC + "\n    request: {}\ncleanup: []\n"
 	writeFixtureFile(t, filepath.Join(product, "corpus/scenarios", testScenario+".yaml"), scenario, 0o644)
@@ -120,6 +120,8 @@ func TestTicketCheckDirect(t *testing.T) {
 		{"still-open", "false // comment", "exit 0", "exit 0", "ticket-still-open", 1, 0},
 		{"pass", "true", "exit 0", "exit 0", "", 0, 1},
 		{"generation-changed", "true", "if test -d \"$1/issues/closed\"; then touch \"$1/changed\"; fi", "exit 0", "", 2, 1},
+		{"unrecorded", "true; func Cold() int { return 7 }", "exit 0", "exit 0", "unrecorded-branch", 1, 1},
+		{"covercheck-error", "true", "exit 0", "exit 0", "", 2, 1},
 		{"regression", "true", "exit 0", "exit 15", "regression", 1, 0},
 		{"after-start-failure", "true; func init() { panic(\"fixture\") }", "exit 0", "exit 0", "after-replay-failed", 1, 0},
 	} {
@@ -133,9 +135,14 @@ func TestTicketCheckDirect(t *testing.T) {
 			writeTestFile(t, gen, tc.generation+"\n", 0o644)
 			writeTestFile(t, reg, tc.regression+"\n", 0o644)
 			work := filepath.Join(scratch, "work")
+			covercheck := filepath.Join(bins, "covercheck")
+			if tc.name == "covercheck-error" {
+				covercheck = filepath.Join(scratch, "broken-covercheck")
+				writeTestFile(t, covercheck, "#!/bin/bash\necho 'private coverage detail' >&2\nexit 2\n", 0o755)
+			}
 			out, code := run(t.Context(), []string{
 				"-runner", "direct", "-product-archive", archive, "-manifest", manifestPath, "-task", manifest.Task,
-				"-work", work, "-patch", patch, "-replay", replay, "-gate", filepath.Join(bins, "gate"),
+				"-work", work, "-patch", patch, "-replay", replay, "-gate", filepath.Join(bins, "gate"), "-covercheck", covercheck,
 				"-policy", policy, "-work-id", "p0-20000101T000000Z-0123abcd", "-now", "2000-01-01T00:00:00Z",
 				"-gen-script", gen, "-regress-script", reg, "-build-script", buildScript,
 			}, io.Discard)
@@ -147,6 +154,12 @@ func TestTicketCheckDirect(t *testing.T) {
 			}
 			if tc.name == "still-open" && (len(out.Failures) != 2 || out.Failures[1].Name != "ticket-step-outcome") {
 				t.Fatalf("failures = %+v", out.Failures)
+			}
+			if tc.name == "covercheck-error" {
+				if out.Error != "ticket covercheck failed to run" || len(out.GateVerdict) != 0 || len(out.Failures) != 0 {
+					t.Fatalf("covercheck infrastructure failure reached gate: %+v", out)
+				}
+				return
 			}
 			if tc.name == "after-start-failure" {
 				if len(out.GateVerdict) != 0 || len(out.Failures) != 1 {
@@ -222,9 +235,11 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/signal"
+	"syscall"
 
 	sm "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
-	"example.invalid/fixture/services"
+	services "example.invalid/fixture/services/fixture"
 	"google.golang.org/grpc"
 )
 
@@ -253,6 +268,12 @@ func main() {
 	sm.RegisterSecretManagerServiceServer(rpc, server{})
 	fmt.Fprintf(os.Stderr, "fixture private stderr\n")
 	fmt.Println("fixture private stdout")
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		rpc.GracefulStop()
+	}()
 	fmt.Printf("google-cloud-emulator listening on %s\n", lis.Addr())
 	rpc.Serve(lis)
 }
@@ -263,6 +284,7 @@ set -eu
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		-emulator) emulator=$2 ;;
+		-emulator-cover-dir) export GOCOVERDIR=$2 ;;
 		-mode) [[ $2 == training ]] ;;
 		-corpus-commit) [[ $2 =~ ^[0-9a-f]{40}$ ]] ;;
 		-scenarios) [[ $2 == */base-tree/corpus/scenarios ]] ;;
@@ -277,10 +299,10 @@ done
 status=$("$emulator" "${emu_args[@]}" -fixture-status)
 if [[ $status == true ]]; then
 	result=match
-	report='{"mode":"training","tickets":{"open":0,"stale":["` + testTicketKey + `"]},"tool_errors":[]}'
+	report='{"mode":"training","scenarios":1,"tickets":{"open":0,"stale":["` + testTicketKey + `"]},"tool_errors":[]}'
 else
 	result=mismatch
-	report='{"mode":"training","tickets":{"open":1,"stale":[]},"tool_errors":[]}'
+	report='{"mode":"training","scenarios":1,"tickets":{"open":1,"stale":[]},"tool_errors":[]}'
 	mkdir -p "$issues/open"
 	printf -- '---\nkey: "%s"\norigin: recording-diff\nscenarios:\n  - {name: %s, step: fetch}\n---\nfixture issue\n' \
 		'` + testTicketKey + `' '` + testScenario + `' > "$issues/open/` + testTicketName + `"
@@ -353,11 +375,31 @@ func TestRunTicketGateDiagnostics(t *testing.T) {
 }
 
 func TestTicketWorkIDFormat(t *testing.T) {
-	o := ticketOptions{manifest: "m", replay: "r", gate: "g", policy: "p", now: "2000-01-01T00:00:00Z"}
+	o := ticketOptions{manifest: "m", replay: "r", gate: "g", covercheck: "c", policy: "p", now: "2000-01-01T00:00:00Z"}
 	for id, want := range map[string]bool{"p0-20000101T000000Z-0123abcd": true, "test-run": false, "p0-20000101T000000Z-0123ABCD": false} {
 		o.workID = id
 		if got := o.valid("direct"); got != want {
 			t.Errorf("valid(%q) = %t", id, got)
 		}
+	}
+}
+
+func TestRunTicketReplayDockerCoverageArgs(t *testing.T) {
+	work := t.TempDir()
+	opt := options{work: work, runner: "docker", image: "fixture-image"}
+	opt.replay, opt.emubox = filepath.Join(work, "replay"), "/tools/emubox"
+	opt.socketRoot, opt.emulatorLabel = "/tmp/socket-root", "test-label"
+	writeTestFile(t, opt.replay, "#!/bin/bash\nprintf '%s\\n' \"$@\" > args\n", 0o755)
+	after := filepath.Join(work, "after")
+	failed, err := runTicketReplay(t.Context(), opt, ticketInput{baseTree: work}, after)
+	if failed || err != nil {
+		t.Fatalf("failed %t, error %v", failed, err)
+	}
+	args := strings.Split(strings.TrimSpace(string(readTestFile(t, filepath.Join(work, "args")))), "\n")
+	i := slices.Index(args, "-socket-root")
+	want := []string{"-socket-root", "-emulator-arg", opt.socketRoot, "-emulator-arg", "-cover-dir",
+		"-emulator-arg", after + "-cover", "-emulator-arg", "--", "-emulator", opt.emubox}
+	if i < 0 || len(args)-i < len(want) || !slices.Equal(args[i:i+len(want)], want) || slices.Contains(args, "-emulator-cover-dir") {
+		t.Fatalf("replay args = %q", args)
 	}
 }

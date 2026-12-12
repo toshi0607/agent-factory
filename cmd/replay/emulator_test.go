@@ -49,7 +49,7 @@ func TestStartProcess(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			conn, stop, err := startProcess(script(t, tc.script), tc.timeout, 100*time.Millisecond, "")
+			conn, stop, err := startProcess(script(t, tc.script), tc.timeout, 100*time.Millisecond, "", "")
 			if conn != nil || stop != nil || err == nil || err.Error() != tc.wantError {
 				t.Fatalf("connection = %v, stop set = %v, error = %v", conn, stop != nil, err)
 			}
@@ -64,7 +64,7 @@ trap 'printf "terminated" > "$0.term"; exit 0' TERM
 printf 'startup log\ngoogle-cloud-emulator listening on 127.0.0.1:1234\n'
 while :; do /bin/sleep 0.02; done
 `)
-	conn, stop, err := startProcess(binary, 2*time.Second, time.Second, "", "-fixture", "one value")
+	conn, stop, err := startProcess(binary, 2*time.Second, time.Second, "", "", "-fixture", "one value")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestReplayEmulatorStartupFailure(t *testing.T) {
 		result("fetch", "GetSecret", "{}"))
 	binary := script(t, "printf 'private child stdout\\n'\nprintf 'private child stderr\\n' >&2\nexec /bin/sleep 30\n")
 	start := func(string, ...string) (*grpc.ClientConn, func() error, error) {
-		return startProcess(binary, 100*time.Millisecond, 100*time.Millisecond, "")
+		return startProcess(binary, 100*time.Millisecond, 100*time.Millisecond, "", "")
 	}
 	var stdout, stderr bytes.Buffer
 	if code := runWithStarter(f.args("holdout"), &stdout, &stderr, start); code != 2 {
@@ -103,7 +103,7 @@ printf 'google-cloud-emulator listening on 127.0.0.1:1234\n'
 while :; do /bin/sleep 0.02; done
 `)
 	const grace = 100 * time.Millisecond
-	_, stop, err := startProcess(binary, 2*time.Second, grace, "")
+	_, stop, err := startProcess(binary, 2*time.Second, grace, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,11 +118,12 @@ while :; do /bin/sleep 0.02; done
 
 func TestStartProcessUsesMinimalEnvironment(t *testing.T) {
 	t.Setenv("REPLAY_TEST_PRIVATE", "private-value")
+	t.Setenv("GOCOVERDIR", "/inherited-coverage")
 	binary := script(t, `env > "$0.env"
 printf 'google-cloud-emulator listening on 127.0.0.1:1234\n'
 while :; do /bin/sleep 0.02; done
 `)
-	_, stop, err := startProcess(binary, 2*time.Second, time.Second, "")
+	_, stop, err := startProcess(binary, 2*time.Second, time.Second, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +157,7 @@ trap 'exit 0' TERM
 printf 'google-cloud-emulator listening on 127.0.0.1:1234\n'
 while :; do /bin/sleep 0.02; done
 `)
-	_, stop, err := startProcess(binary, 2*time.Second, time.Second, "")
+	_, stop, err := startProcess(binary, 2*time.Second, time.Second, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +207,7 @@ func TestStartProcessRelativeBinary(t *testing.T) {
 while :; do /bin/sleep 0.02; done
 `)
 	t.Chdir(filepath.Dir(filepath.Dir(binary)))
-	_, stop, err := startProcess("./"+filepath.Join(filepath.Base(filepath.Dir(binary)), "emulator"), 2*time.Second, time.Second, "")
+	_, stop, err := startProcess("./"+filepath.Join(filepath.Base(filepath.Dir(binary)), "emulator"), 2*time.Second, time.Second, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +236,7 @@ func TestStartProcessDialsUnixSocket(t *testing.T) {
 	go server.Serve(lis)
 	t.Cleanup(server.Stop)
 	binary := script(t, "printf '%s%s\\n' 'google-cloud-emulator listening on unix:' \"$3\"\nexec /bin/sleep 30\n")
-	conn, stop, err := startProcess(binary, 2*time.Second, time.Second, "", socket)
+	conn, stop, err := startProcess(binary, 2*time.Second, time.Second, "", "", socket)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,5 +333,24 @@ func TestStartupLimitFor(t *testing.T) {
 	}
 	if got := startupLimitFor("/sockets"); got != 30*time.Second {
 		t.Errorf("emubox start limit = %v, want 30s", got)
+	}
+}
+
+func TestEmulatorCoverageEnvironment(t *testing.T) {
+	t.Setenv("GOCOVERDIR", "/inherited-coverage")
+	dir := t.TempDir()
+	binary := script(t, `printf '%s\n' "$GOCOVERDIR" > "$0.cover"
+printf 'google-cloud-emulator listening on 127.0.0.1:1234\n'
+while :; do /bin/sleep 0.02; done
+`)
+	_, stop, err := emulatorStarterFor("", dir)(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, binary+".cover"); got != dir+"\n" {
+		t.Fatalf("child GOCOVERDIR = %q", got)
 	}
 }

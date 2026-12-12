@@ -22,7 +22,7 @@ import (
 )
 
 type ticketOptions struct {
-	manifest, replay, gate, policy, emubox, workID, now string
+	manifest, replay, gate, covercheck, policy, emubox, workID, now string
 	// Set by the judge for the Docker runner.
 	emulatorLabel, socketRoot string
 }
@@ -32,7 +32,7 @@ var workID = regexp.MustCompile(`^p0-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$`)
 
 func (o ticketOptions) valid(runner string) bool {
 	_, err := time.Parse(time.RFC3339, o.now)
-	return err == nil && o.manifest != "" && o.replay != "" && o.gate != "" &&
+	return err == nil && o.manifest != "" && o.replay != "" && o.gate != "" && o.covercheck != "" &&
 		o.policy != "" && workID.MatchString(o.workID) && (runner != "docker" || o.emubox != "")
 }
 
@@ -150,6 +150,11 @@ func replayAndGate(ctx context.Context, opt options, tree string, env []string, 
 	if err != nil {
 		return 2, err
 	}
+	for _, dir := range []string{before, after} {
+		if err := os.Mkdir(dir+"-cover", 0o755); err != nil {
+			return 2, err
+		}
+	}
 	if failed, err := runTicketReplay(ctx, opt, input, before); failed || err != nil {
 		return 2, cmp.Or(err, errors.New("before replay failed; see "+before+"-metrics.json"))
 	}
@@ -163,6 +168,9 @@ func replayAndGate(ctx context.Context, opt options, tree string, env []string, 
 	if afterFailed {
 		out.Failures = append(out.Failures, record.Failure{Name: "after-replay-failed", Message: "patched emulator replay failed or timed out"})
 		return 1, errors.New("after replay failed; see " + after + "-metrics.json")
+	}
+	if err := runTicketCovercheck(ctx, opt, tree, input, before, after); err != nil {
+		return 2, err
 	}
 	code, err := runTicketGate(ctx, opt, tree, input, before, after, metrics, out)
 	if code != 0 || err != nil {

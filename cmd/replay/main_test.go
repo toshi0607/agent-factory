@@ -609,3 +609,16 @@ func TestReplayOpaqueTicket(t *testing.T) {
 		t.Fatalf("unexpected opaque ticket: %s", content)
 	}
 }
+
+func TestReplayRejectsCoverageDirectory(t *testing.T) {
+	f := newFixture(t)
+	for _, tc := range []struct{ mode, dir string }{
+		{"holdout", t.TempDir()}, {"holdout", ""}, {"training", "relative"}, {"training", ""},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(f.args(tc.mode, "-emulator-cover-dir", tc.dir), &stdout, &stderr); code != 1 ||
+			stdout.Len() != 0 || !strings.HasPrefix(stderr.String(), "usage: replay") {
+			t.Errorf("%s with %q: exit %d, stdout %q, stderr %q", tc.mode, tc.dir, code, &stdout, &stderr)
+		}
+	}
+}

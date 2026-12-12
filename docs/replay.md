@@ -5,7 +5,7 @@ replay -scenarios <dir> -recordings <dir> -policy <file> \
   -emulator <binary> -mode training|holdout \
   [-emulator-arg <arg>]... [-issues <dir>] [-corpus-commit <sha>] \
   [-out <metrics.json>] [-steps-out <steps.json>] \
-  [-emulator-socket-dir <dir>]
+  [-emulator-socket-dir <dir>] [-emulator-cover-dir <absolute-dir>]
 ```
 
 See [Corpus](corpus.md) for the YAML and JSONL layouts. Replay pairs each
@@ -16,7 +16,12 @@ key is `compare`, as delivered by [ticket prepare](ticket-work.md).
 
 Each scenario starts a fresh emulator with `-addr 127.0.0.1:0`. Its
 environment contains only `PATH` and a new temporary directory as `HOME` and
-`TMPDIR`. The emulator runs in its own process group.
+`TMPDIR`. In training, `-emulator-cover-dir <absolute-dir>` also sets
+`GOCOVERDIR` for the child. Create that directory before replay and build
+the emulator with `-cover -coverpkg=./...` to collect Go coverage on exit.
+For a Docker-wrapped emulator, pass `-emulator-arg -cover-dir
+-emulator-arg <absolute-host-dir>` before the wrapper’s `--` instead. The
+emulator runs in its own process group.
 In either mode, each `-emulator-arg` appends one argument after the address
 arguments, in the order supplied. For example, use
 `-emulator-arg=-project-number -emulator-arg=example-project=123456789012`
@@ -60,6 +65,7 @@ Replay writes one JSON object to stdout or to `-out`. Both modes include
 `mode`, `scenarios`, `steps`, `matching_steps`, and `match_rate`. Counts cover
 validated scenario/recording pairs. The match rate divides matching steps
 by all non-cleanup steps, including pending steps. An empty run has rate 0.
+In a successful replay, `scenarios` is also the number of emulator starts.
 
 Replay executes every step and then cleanup. It scores the matching prefix
 and the first non-cleanup difference. Subsequent non-cleanup steps are
@@ -70,7 +76,7 @@ pending. Cleanup contributes no scores or tickets.
   `tool_errors` (diagnostic strings).
 - Holdout emits only the five shared fields. On tool errors, stderr contains
   only the error count. Otherwise stderr is empty. `-issues` is invalid in
-  holdout mode, as is `-steps-out`.
+  holdout mode, as are `-steps-out` and `-emulator-cover-dir`.
 
 ### Step results
 

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/toshi0607/agent-factory/internal/coverreport"
 	"github.com/toshi0607/agent-factory/internal/gatemsg"
 	"github.com/toshi0607/agent-factory/internal/ticket"
 )
@@ -21,8 +22,8 @@ import (
 const recordingDiff = "recording-diff"
 
 type options struct {
-	key, before, after, afterMetrics, issues, beforeIssues, baseIssues string
-	scenarios, handlers, baseHandlers, metrics, workID, base, now, out string
+	key, before, after, afterMetrics, issues, beforeIssues, baseIssues             string
+	scenarios, handlers, baseHandlers, unrecorded, metrics, workID, base, now, out string
 }
 
 // fixedError is a tool error whose message gate prints verbatim.
@@ -36,16 +37,17 @@ const (
 )
 
 type verdict struct {
-	Pass           bool         `json:"pass"`
-	Reasons        []string     `json:"reasons"`
-	Regressed      []stepID     `json:"regressed"`
-	CorpusText     []sourceLine `json:"corpus_text"`
-	MatchingBefore int          `json:"matching_before"`
-	MatchingAfter  int          `json:"matching_after"`
-	Steps          int          `json:"steps"`
-	Closed         []string     `json:"closed"`
-	Reclosed       []string     `json:"reclosed"`
-	Opened         []string     `json:"opened"`
+	Pass           bool                    `json:"pass"`
+	Reasons        []string                `json:"reasons"`
+	Regressed      []stepID                `json:"regressed"`
+	Unrecorded     []coverreport.Violation `json:"unrecorded"`
+	CorpusText     []sourceLine            `json:"corpus_text"`
+	MatchingBefore int                     `json:"matching_before"`
+	MatchingAfter  int                     `json:"matching_after"`
+	Steps          int                     `json:"steps"`
+	Closed         []string                `json:"closed"`
+	Reclosed       []string                `json:"reclosed"`
+	Opened         []string                `json:"opened"`
 }
 
 type metricsLine struct {
@@ -102,6 +104,7 @@ func parseOptions(args []string) (options, bool) {
 	flags.StringVar(&opts.scenarios, "scenarios", "", "training scenario directory")
 	flags.StringVar(&opts.handlers, "handlers", "", "handler source directory")
 	flags.StringVar(&opts.baseHandlers, "base-handlers", "", "handler source directory of the base tree")
+	flags.StringVar(&opts.unrecorded, "unrecorded", "", "coverage check result")
 	flags.StringVar(&opts.metrics, "metrics-file", "", "metrics JSONL file")
 	flags.StringVar(&opts.workID, "work-id", "", "work identifier")
 	flags.StringVar(&opts.base, "base-commit", "", "base commit SHA")
@@ -123,7 +126,15 @@ func distinctOutputs(opts options) bool {
 	if err != nil {
 		return false
 	}
-	for _, file := range []string{opts.before, opts.after, opts.afterMetrics, opts.metrics} {
+	metrics, err := filepath.Abs(opts.metrics)
+	if err != nil || metrics == out {
+		return false
+	}
+	unrecorded, err := filepath.Abs(opts.unrecorded)
+	if err != nil || unrecorded == out || unrecorded == metrics {
+		return false
+	}
+	for _, file := range []string{opts.before, opts.after, opts.afterMetrics} {
 		abs, err := filepath.Abs(file)
 		if err != nil || abs == out {
 			return false
@@ -177,11 +188,22 @@ func evaluate(opts options) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	coverage, err := readUnrecorded(opts.unrecorded)
+	if err != nil {
+		return 2, err
+	}
 	v, pending := compareRuns(before, after, report, opts.key, hits)
 	if !ticketStepsSame(targetSteps, after, outcomes) {
 		v.Reasons = insertReason(v.Reasons, "ticket-step-outcome")
-		v.Pass = false
 	}
+	v.Unrecorded = coverage.Violations[:min(len(coverage.Violations), 50)]
+	if !*coverage.Complete {
+		v.Reasons = insertReason(v.Reasons, "coverage-missing")
+	}
+	if len(v.Unrecorded) != 0 {
+		v.Reasons = insertReason(v.Reasons, "unrecorded-branch")
+	}
+	v.Pass = len(v.Reasons) == 0
 	if v.Pass {
 		v.Closed, v.Reclosed, err = closable(opts.issues, afterInfo, report.Tickets.Stale)
 		if err != nil {
@@ -312,7 +334,7 @@ func ticketStepsSame(steps []stepID, after stepResults, outcomes map[stepID]stri
 
 // insertReason keeps reason codes in the documented order.
 func insertReason(reasons []string, reason string) []string {
-	order := []string{"tool-errors", "step-set-changed", "ticket-still-open", "ticket-step-outcome", "regression", "corpus-text"}
+	order := []string{"tool-errors", "step-set-changed", "ticket-still-open", "ticket-step-outcome", "regression", "coverage-missing", "unrecorded-branch", "corpus-text"}
 	reasons = append(reasons, reason)
 	slices.SortStableFunc(reasons, func(a, b string) int {
 		return slices.Index(order, a) - slices.Index(order, b)

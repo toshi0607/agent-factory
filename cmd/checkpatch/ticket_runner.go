@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -64,14 +65,14 @@ func buildTicketEmulator(ctx context.Context, opt options, tree, stage string) (
 	name := "ticket-build-" + strings.ToLower(rand.Text())
 	ctx, cancel := context.WithTimeout(ctx, dockerBuildTimeout)
 	defer cancel()
-	bin, args := "bash", []string{opt.buildScript, tree, output}
+	bin, args := "bash", []string{opt.buildScript, tree, output, "--cover"}
 	if opt.runner == "docker" {
 		// Keep both build caches outside the regression container's mounts.
 		opt.work = dir
 		if err := os.Mkdir(filepath.Join(dir, "gocache"), 0o755); err != nil {
 			return 0, err
 		}
-		bin, args = "docker", buildDockerArgs(opt, tree, output, name, os.Getuid(), os.Getgid())
+		bin, args = "docker", buildDockerArgs(opt, tree, output, name, os.Getuid(), os.Getgid(), "--cover")
 	}
 	log := filepath.Join(dir, "script.log")
 	code, err := runToLogs(ctx, log, log, maxProductLogSize, bin, args...)
@@ -112,9 +113,11 @@ func runTicketReplay(ctx context.Context, opt options, input ticketInput, dir st
 		emulator = opt.emubox
 		args = append(args, "-emulator-socket-dir", opt.socketRoot)
 		for _, arg := range []string{"-image", opt.image, "-binary-dir", build,
-			"-label", opt.emulatorLabel, "-socket-root", opt.socketRoot, "--"} {
+			"-label", opt.emulatorLabel, "-socket-root", opt.socketRoot, "-cover-dir", dir + "-cover", "--"} {
 			args = append(args, "-emulator-arg", arg)
 		}
+	} else {
+		args = append(args, "-emulator-cover-dir", dir+"-cover")
 	}
 	args = append(args, "-emulator", emulator,
 		"-emulator-arg", "-project-number", "-emulator-arg", "example-project=123456789012")
@@ -165,6 +168,28 @@ func sweepEmulators(label string, stderr io.Writer) {
 	}
 }
 
+func runTicketCovercheck(ctx context.Context, opt options, tree string, input ticketInput, before, after string) error {
+	// Replay starts one emulator per validated scenario. The successful base
+	// replay supplies the expected count for both runs of the same corpus.
+	data, err := os.ReadFile(before + "-metrics.json")
+	var report struct {
+		Mode      string `json:"mode"`
+		Scenarios *int   `json:"scenarios"`
+	}
+	if err != nil || json.Unmarshal(data, &report) != nil || report.Mode != "training" ||
+		report.Scenarios == nil || *report.Scenarios < 0 {
+		return errors.New("invalid before replay metrics")
+	}
+	code, err := runCommand(ctx, io.Discard, io.Discard, opt.covercheck,
+		"-base", input.baseTree, "-after", tree, "-before-coverdir", before+"-cover",
+		"-after-coverdir", after+"-cover", "-starts", strconv.Itoa(*report.Scenarios),
+		"-out", filepath.Join(opt.work, "unrecorded.json"))
+	if err != nil || (code != 0 && code != 3) {
+		return errors.New("ticket covercheck failed to run")
+	}
+	return nil
+}
+
 // maxGateStderr bounds the gate stderr kept for matching its fixed messages.
 const maxGateStderr = 4 << 10
 
@@ -192,7 +217,7 @@ func runTicketGate(ctx context.Context, opt options, tree string, input ticketIn
 		"-after-metrics", after+"-metrics.json", "-issues", filepath.Join(after, "issues"),
 		"-before-issues", filepath.Join(before, "issues"), "-base-issues", filepath.Join(input.baseTree, "issues"),
 		"-scenarios", filepath.Join(input.baseTree, "corpus", "scenarios"), "-handlers", filepath.Join(tree, "services"),
-		"-base-handlers", filepath.Join(input.baseTree, "services"),
+		"-base-handlers", filepath.Join(input.baseTree, "services"), "-unrecorded", filepath.Join(opt.work, "unrecorded.json"),
 		"-metrics-file", metrics, "-work-id", opt.workID, "-base-commit", input.manifest.BaseCommit,
 		"-now", opt.now, "-out", path)
 	if err != nil || (code != 0 && code != 3) {

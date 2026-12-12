@@ -1118,7 +1118,7 @@ def check_ticket_steps(temp):
         ("sm-versions", "p0-20261201T000000Z-0123abcd", []),
         ("ticket:fixture-issue.md", "p0-20261201T000000Z-0123abcd", [
             "-manifest", f"{runner}/artifacts/p0-product/manifest.json", "-replay", f"{runner}/bin/replay",
-            "-gate", f"{runner}/bin/gate", "-policy", "policy/google-cloud-emulator.yaml",
+            "-gate", f"{runner}/bin/gate", "-covercheck", f"{runner}/bin/covercheck", "-policy", "policy/google-cloud-emulator.yaml",
             "-emubox", f"{runner}/bin/emubox", "-work-id", "p0-20261201T000000Z-0123abcd"]),
         ("ticket:fixture-issue.md", "p0-20261201T000000Z-0123abcd\n", None),
         ("ticket:fixture-issue.md", None, None),

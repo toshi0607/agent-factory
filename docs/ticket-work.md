@@ -15,9 +15,9 @@ job checks the file-name shape and the role, then passes
 `p0-reflect.yml`. The `task` choice is ignored while `ticket` is set. Leave
 `ticket` empty to run the selected P0 or diagnostic task as before.
 
-`p0-run.yml` builds the static replay binary for the delivery, passes
-`-role` and `-replay` to prepare, and in the check job builds `replay`,
-`gate`, and `emubox` from `factory_ref`. It runs checkpatch with the Docker
+`p0-run.yml` builds static `replay` and `covercheck` binaries for the
+delivery, passes `-role`, `-replay`, and `-covercheck` to prepare, and in the
+check job builds `replay`, `gate`, `covercheck`, and `emubox` from `factory_ref`. It runs checkpatch with the Docker
 runner, the prepare manifest from the `p0-product` artifact, the factory
 policy as the comparison policy, and the `work_id` from the collected
 record. The `p0-check` artifact gains `gate-patch.diff` and
@@ -31,22 +31,24 @@ task.
 
 ## Agent delivery
 
-Use the `fixer` role. Build the static Linux amd64 replay binary from the
-factory checkout and supply it to prepare from that checkout.
+Use the `fixer` role. Build the static Linux amd64 replay and covercheck
+binaries from the factory checkout and pass both to prepare.
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$scratch/replay-linux-amd64" ./cmd/replay
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$scratch/covercheck-linux-amd64" ./cmd/covercheck
 prepare -policy policy/google-cloud-emulator.yaml -product "$product" \
   -task ticket:fixture-issue.md -role fixer -replay "$scratch/replay-linux-amd64" \
-  -out "$delivery"
+  -covercheck "$scratch/covercheck-linux-amd64" -out "$delivery"
 ```
 
 The delivery includes the base archive, setup files, a task prompt with the
-committed ticket fenced as data, `replay`, and `compare-policy.yaml`. The
+committed ticket fenced as data, `replay`, `covercheck`, and `compare-policy.yaml`. The
 comparison file contains only `compare`. The manifest records every delivery
 file's size and SHA-256, the product base commit, and the latest commit at
 that base that touched `corpus/`. The prompt shows how to run training replay
-against a local build and write tickets into a scratch copy of `issues/`.
+against instrumented base and patched builds, write tickets and coverage
+into scratch directories, and run covercheck on the resulting data.
 
 ## Judge
 
@@ -61,14 +63,19 @@ that the product revision must support in Docker.
 checkpatch -runner direct -product-archive "$delivery/product.tar.gz" \
   -manifest "$delivery/manifest.json" -task ticket:fixture-issue.md \
   -patch "$candidate_patch" -work "$scratch/judge" -work-id p0-20260101T000000Z-0123abcd \
-  -replay "$tools/replay" -gate "$tools/gate" -policy "$delivery/compare-policy.yaml"
+  -replay "$tools/replay" -gate "$tools/gate" -covercheck "$tools/covercheck" \
+  -policy "$delivery/compare-policy.yaml"
 ```
 
 A ticket patch cannot touch the root `AGENTS.md`, `corpus/`, `issues/`, or
 `metrics/`. The judge applies the patch, runs generation, records the judged
 tree, and runs regression. The default regression script is
-`scripts/p0-regress-tree.sh` for both runners. The judge then builds and
-replays the base and patched emulators and invokes gate. `-now` supplies an
+`scripts/p0-regress-tree.sh` for both runners. The judge then builds the base and patched emulators using
+`p0-build-tree.sh <tree> <out-dir> --cover`, replays both, and collects coverage in
+`before-cover` and `after-cover` under the work directory. Checkpatch runs
+covercheck with the expected starts from the before replay, and passes the
+JSON to gate with `-unrecorded`. The gate rejects missing patched coverage
+with `coverage-missing` and unsupported branches with `unrecorded-branch`. `-now` supplies an
 RFC3339 time for gate's metrics entry and defaults to current UTC truncated
 to seconds.
 
@@ -76,7 +83,7 @@ to seconds.
 | --- | --- |
 | 0 | Regression and gate passed, and generation left the tree unchanged after applying the gate delta. |
 | 1 | Candidate patch or generation rejected, regression failed, the patched emulator failed to build, its replay failed or timed out (`after-replay-failed`), or gate rejected the change. |
-| 2 | Infrastructure error, including a base build failure, a base replay failure or timeout, a base replay that does not reproduce the committed tickets, a gate tool failure, or generation changing files after applying the gate delta. |
+| 2 | Infrastructure error, including a base build failure, a base replay failure or timeout, a base replay that does not reproduce the committed tickets, a covercheck or gate tool failure, or generation changing files after applying the gate delta. |
 
 When gate exits 1 or 2, checkpatch keeps at most 4 KiB of gate's stderr. If
 that output is exactly one of gate's fixed messages, such as `gate: base

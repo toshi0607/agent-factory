@@ -18,9 +18,9 @@ import (
 )
 
 type options struct {
-	scenarios, recordings, policy, emulator, mode, issues, corpusCommit, out, stepsOut, socketDir string
-	emulatorArgs                                                                                  []string
-	regenerate                                                                                    bool
+	scenarios, recordings, policy, emulator, mode, issues, corpusCommit, out, stepsOut, socketDir, coverDir string
+	emulatorArgs                                                                                            []string
+	regenerate                                                                                              bool
 }
 
 type summary struct {
@@ -98,12 +98,16 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, st
 	flags.StringVar(&opts.corpusCommit, "corpus-commit", "unknown", "corpus commit SHA")
 	flags.StringVar(&opts.out, "out", "", "metrics JSON file")
 	flags.StringVar(&opts.stepsOut, "steps-out", "", "training step results JSON file")
+	flags.StringVar(&opts.coverDir, "emulator-cover-dir", "", "absolute Go coverage directory for the emulator")
 	flags.StringVar(&opts.socketDir, "emulator-socket-dir", "", "directory that must contain the announced Unix socket")
 
 	parseErr := flags.Parse(args)
 	invalidFlag := false
 	flags.Visit(func(f *flag.Flag) {
 		if (f.Name == "issues" || f.Name == "steps-out") && (opts.mode == "holdout" || f.Value.String() == "") {
+			invalidFlag = true
+		}
+		if f.Name == "emulator-cover-dir" && (opts.mode == "holdout" || !filepath.IsAbs(f.Value.String())) {
 			invalidFlag = true
 		}
 		if f.Name == "emulator-socket-dir" && !filepath.IsAbs(f.Value.String()) {
@@ -113,12 +117,12 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, st
 	if parseErr != nil || flags.NArg() != 0 || opts.scenarios == "" || opts.recordings == "" ||
 		opts.policy == "" || opts.emulator == "" || (opts.mode != "training" && opts.mode != "holdout") ||
 		(opts.regenerate && (opts.mode != "training" || opts.issues == "")) || invalidFlag {
-		fmt.Fprintln(stderr, "usage: replay -scenarios <dir> -recordings <dir> -policy <file> -emulator <binary> -mode training|holdout [-emulator-arg <arg>]... [-issues <dir>] [-regenerate-tickets] [-corpus-commit <sha>] [-out <metrics.json>] [-steps-out <steps.json>] [-emulator-socket-dir <dir>]")
+		fmt.Fprintln(stderr, "usage: replay -scenarios <dir> -recordings <dir> -policy <file> -emulator <binary> -mode training|holdout [-emulator-arg <arg>]... [-issues <dir>] [-regenerate-tickets] [-corpus-commit <sha>] [-out <metrics.json>] [-steps-out <steps.json>] [-emulator-socket-dir <dir>] [-emulator-cover-dir <dir>]")
 		return 1
 	}
 
 	if start == nil {
-		start = emulatorStarterFor(opts.socketDir)
+		start = emulatorStarterFor(opts.socketDir, opts.coverDir)
 	}
 	report := replay(ctx, opts, start)
 	var output any = report

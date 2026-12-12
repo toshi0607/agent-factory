@@ -1773,7 +1773,7 @@ if [[ "$TASK" == ticket:* ]]; then
   fi
   # Replay and gate run here as trusted tools; emubox runs each emulator in a container.
   ticket=(-manifest "$RUNNER_TEMP/artifacts/p0-product/manifest.json" -replay "$RUNNER_TEMP/bin/replay" \
-    -gate "$RUNNER_TEMP/bin/gate" -policy policy/google-cloud-emulator.yaml \
+    -gate "$RUNNER_TEMP/bin/gate" -covercheck "$RUNNER_TEMP/bin/covercheck" -policy policy/google-cloud-emulator.yaml \
     -emubox "$RUNNER_TEMP/bin/emubox" -work-id "${work_id//\"/}")
 fi
 status=0

@@ -250,10 +250,11 @@ func generationDockerArgs(opt options, tree, output string, uid, gid int) []stri
 		opt.image, "bash", "/p0-gen-tree.sh", "/tree", "/out")
 }
 
-func buildDockerArgs(opt options, tree, output, name string, uid, gid int) []string {
-	return append(dockerGoArgs(opt, output, "gocache", uid, gid, "--rm", "--network", "none", "--name", name),
+func buildDockerArgs(opt options, tree, output, name string, uid, gid int, buildFlags ...string) []string {
+	args := append(dockerGoArgs(opt, output, "gocache", uid, gid, "--rm", "--network", "none", "--name", name),
 		"-v", tree+":/tree:ro", "-v", opt.modcache+":/modcache:ro", "-v", opt.buildScript+":/p0-build-tree.sh:ro",
 		opt.image, "bash", "/p0-build-tree.sh", "/tree", "/out")
+	return append(args, buildFlags...)
 }
 
 func regressionDockerArgs(opt options, tree, output, name string, uid, gid int) []string {

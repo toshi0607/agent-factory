@@ -24,7 +24,7 @@ const publicProxy = "https://proxy.golang.org"
 var plainTaskID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 
 type options struct {
-	policy, product, task, out, replay, role string
+	policy, product, task, out, replay, covercheck, role string
 }
 
 type preparer struct {
@@ -50,6 +50,7 @@ func (p preparer) run(ctx context.Context, args []string) error {
 	flags.StringVar(&opts.product, "product", "", "product checkout")
 	flags.StringVar(&opts.task, "task", "", "task ID")
 	flags.StringVar(&opts.replay, "replay", "", "caller-built static linux/amd64 replay binary for ticket work")
+	flags.StringVar(&opts.covercheck, "covercheck", "", "caller-built static linux/amd64 covercheck binary for ticket work")
 	flags.StringVar(&opts.role, "role", work.TicketRole, "agent role")
 	flags.StringVar(&opts.out, "out", "", "delivery directory")
 	if err := flags.Parse(args); err != nil {
@@ -63,8 +64,8 @@ func (p preparer) run(ctx context.Context, args []string) error {
 	if !ok && (strings.HasPrefix(opts.task, "ticket:") || !plainTaskID.MatchString(opts.task)) {
 		return errors.New("invalid task ID")
 	}
-	if task.Ticket != "" && (opts.role != work.TicketRole || opts.replay == "") {
-		return errors.New("ticket work requires the fixer role and -replay")
+	if task.Ticket != "" && (opts.role != work.TicketRole || opts.replay == "" || opts.covercheck == "") {
+		return errors.New("ticket work requires the fixer role, -replay, and -covercheck")
 	}
 	return p.prepare(ctx, opts, task)
 }
@@ -108,7 +109,7 @@ func (p preparer) prepare(ctx context.Context, opts options, task work.Task) err
 		if err != nil {
 			return err
 		}
-		taskFiles = append(taskFiles, work.ReplayFile, work.CompareFile)
+		taskFiles = append(taskFiles, work.ReplayFile, work.CovercheckFile, work.CompareFile)
 	}
 
 	if err := p.prepareToolchain(ctx, out, cfg.Toolchain.Go); err != nil {

@@ -1337,7 +1337,7 @@ func TestParseTicketDeliveryManifest(t *testing.T) {
 	manifest := delivery.Manifest{
 		Task: "ticket:fixture-issue.md", BaseCommit: strings.Repeat("a", 40), CorpusCommit: strings.Repeat("b", 40),
 	}
-	for _, name := range []string{"setup.sh", "finish.sh", "task.md", "product.tar.gz", tool.Filename, "replay", "compare-policy.yaml"} {
+	for _, name := range []string{"setup.sh", "finish.sh", "task.md", "product.tar.gz", tool.Filename, "replay", "covercheck", "compare-policy.yaml"} {
 		manifest.Files = append(manifest.Files, delivery.File{Name: name, SHA256: tool.SHA256, Bytes: 1})
 	}
 	parse := func(manifest delivery.Manifest) error {

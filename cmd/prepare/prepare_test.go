@@ -351,7 +351,7 @@ func TestPrepareTicket(t *testing.T) {
 	policyText = strings.Replace(policyText, cfg.Toolchain.Go.SHA256, fmt.Sprintf("%x", sha256.Sum256([]byte(cachedToolchain))), 1)
 	mustWrite(t, policyPath, policyText)
 	mustWrite(t, filepath.Join(out, cfg.Toolchain.Go.Filename), cachedToolchain)
-	args := []string{"-policy", policyPath, "-product", product, "-task", "ticket:" + name, "-out", out, "-replay", replay}
+	args := []string{"-policy", policyPath, "-product", product, "-task", "ticket:" + name, "-out", out, "-replay", replay, "-covercheck", replay}
 	if err := p.run(t.Context(), append(slices.Clone(args), "-role", "probe")); err == nil {
 		t.Fatal("prepare accepted a non-fixer role")
 	}
@@ -365,7 +365,7 @@ func TestPrepareTicket(t *testing.T) {
 	if manifest.Task != "ticket:"+name || manifest.BaseCommit != base || manifest.CorpusCommit != corpus {
 		t.Fatalf("unexpected manifest metadata: %+v", manifest)
 	}
-	for _, name := range []string{"task.md", "replay", "compare-policy.yaml"} {
+	for _, name := range []string{"task.md", "replay", "covercheck", "compare-policy.yaml"} {
 		file, err := delivery.Inspect(filepath.Join(out, name))
 		if err != nil || !slices.Contains(manifest.Files, file) || file.Bytes == 0 {
 			t.Fatalf("delivery entry for %s: %+v (%v)", name, file, err)
@@ -373,7 +373,7 @@ func TestPrepareTicket(t *testing.T) {
 	}
 	task := mustRead(t, filepath.Join(out, "task.md"))
 	for _, want := range []string{"DATA", "AGENTS.md", "-emulator-arg -project-number -emulator-arg example-project=123456789012",
-		"-mode training -scenarios corpus/scenarios -recordings corpus/recordings", "compare-policy.yaml",
+		"-mode training -scenarios corpus/scenarios -recordings corpus/recordings", "compare-policy.yaml", "-emulator-cover-dir", "-before-coverdir", "-after-coverdir",
 		"Never point it at the repository's issues/", "````\n" + body + "\n````\n"} {
 		if !strings.Contains(task, want) {
 			t.Errorf("task prompt missing %q", want)

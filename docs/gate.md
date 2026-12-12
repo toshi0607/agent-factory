@@ -1,8 +1,8 @@
 # Gate
 
 Gate decides whether a fix resolves one open training ticket without
-regressing previously matching replay steps or embedding training-specific
-text in handler code. Gate reads local files and starts no processes or
+regressing previously matching replay steps, adding unsupported branches,
+or embedding training-specific text in handler code. Gate reads local files and starts no processes or
 network connections.
 
 ```sh
@@ -11,7 +11,7 @@ gate -ticket-key <key> \
   -after-metrics <after-metrics.json> -issues <dir> \
   -before-issues <dir> -base-issues <dir> \
   -scenarios <training-dir> -handlers <handler-dir> -base-handlers <dir> \
-  -metrics-file <metrics.jsonl> \
+  -unrecorded <coverage.json> -metrics-file <metrics.jsonl> \
   -work-id <id> -base-commit <sha> -now <RFC3339> -out <verdict.json>
 ```
 
@@ -34,6 +34,7 @@ gate -ticket-key <key> \
   sources for the after emulator as `-handlers`, and the base tree's handler
   sources as `-base-handlers`. A missing base directory makes every handler
   file new. Supply the target's front matter key as `-ticket-key`.
+- Supply the JSON result of [Covercheck](#covercheck) as `-unrecorded`.
 - Set `-work-id` and `-base-commit` for the metrics record. Gate checks that
   `-now` is RFC3339 and records the supplied string. Choose a
   `-metrics-file` for the JSON Lines log and a separate `-out` path outside
@@ -47,13 +48,14 @@ write access to its outputs and the issue directory while it runs.
 
 ## Judge integration
 
-For [ticket work](ticket-work.md), checkpatch builds the base emulator and the
-patched emulator after generation and regression checks. Both replays use the
+For [ticket work](ticket-work.md), checkpatch builds instrumented base and
+patched emulators after generation and regression checks. Both replays use the
 base scenarios, recordings, and corpus commit. The before replay starts from an
 empty issue directory and the after replay from a copy of the base issues.
 Checkpatch passes both step reports and issue directories, the after metrics,
 the committed base issues, and the patched and base handler directories to
-gate. A before replay that exits non-zero or exceeds its time limit is an
+gate. After both replays succeed, checkpatch runs covercheck and passes its
+result to gate. A covercheck tool error is an infrastructure error. A before replay that exits non-zero or exceeds its time limit is an
 infrastructure error. An after replay that exits non-zero, for example because
 the patched emulator does not start, crashes on startup, or announces a
 malformed address, or that exceeds its limit is a failed verdict named
@@ -62,7 +64,7 @@ checkpatch sends SIGTERM to replay and kills replay's process group 6 seconds
 later. Gate appends its metrics line to a scratch
 copy of `metrics/loop.jsonl`, or creates the scratch file if the tree has none.
 
-With the Docker runner, trusted replay and gate run on the host. Builds and
+With the Docker runner, trusted replay, covercheck, and gate run on the host. Builds and
 regression use the existing network-disabled build environment. The base and
 candidate builds each have a separate writable build cache. For each
 scenario, replay launches the trusted `emubox` wrapper, which creates a container
@@ -80,7 +82,11 @@ directory. Before announcing the socket's host path, the wrapper requires it
 to be a Unix socket rather than a symlink. Checkpatch passes the root to
 replay as `-emulator-socket-dir`, so replay dials no other path. On
 termination the wrapper forwards SIGTERM with `docker stop --time 1`, then
-removes the container and socket directory. Stop and removal share a 4-second
+removes the container, collects coverage from `/sock/cover`, and removes the
+socket directory. Checkpatch supplies `emubox -cover-dir <absolute-host-dir>`
+through replay’s emulator arguments. The wrapper copies only regular files
+with Go coverage names within its count and size limits. With the direct
+runner, checkpatch uses replay’s `-emulator-cover-dir`. Stop and removal share a 4-second
 budget, which stays below replay's 5-second SIGTERM-to-SIGKILL window for the
 wrapper's process group. Create and inspect calls each have a 10-second limit
 and end early on termination. Because checkpatch passes
@@ -107,6 +113,8 @@ appear in the verdict in the order shown.
 | `ticket-still-open` | The target key appears in the after metrics' `tickets.stale` list. A key absent from the preceding open ticket set is a usage error. |
 | `ticket-step-outcome` | At every scenario step listed in the target ticket written by the before replay, the after result is `match`, or `mismatch` with `outcome` `same`. The patched emulator must return the recorded result code there, although field differences may remain. |
 | `regression` | Every step marked `match` before is still present and marked `match` after. |
+| `coverage-missing` | The patched replay produced complete coverage data. |
+| `unrecorded-branch` | Every checked block meets rule U or R. |
 | `corpus-text` | No unquoted Go string literal contains a training scenario slug of at least eight characters, `example-project`, or `123456789012`. |
 
 The rule against regressions also keeps the after matching count at or above
@@ -128,7 +136,8 @@ it joins each run of adjacent string literals, including parenthesized ones,
 and matches the joined text. It does not evaluate other expressions, such as
 `fmt.Sprintf` calls or concatenation through named constants. The verdict lists only the relative file path
 and physical line number of each finding. It includes at most 50 source
-locations and 50 regressed steps, along with both matching counts and the
+locations, 50 unrecorded blocks in `unrecorded`, and 50 regressed steps,
+along with both matching counts and the
 number of steps in the after file.
 
 New tickets are allowed and their sorted keys appear in `opened`. On
@@ -141,6 +150,46 @@ and its parent directories as needed. The record contains the supplied
 time, work ID, base commit and ticket key, the before and after step and
 ticket counts, the after pending count, and the sorted closed and opened
 keys. On a rejected verdict, gate writes only the verdict.
+
+## Covercheck
+
+Build both emulators using `scripts/p0-build-tree.sh <tree> <out-dir> --cover`,
+which adds `-cover -coverpkg=./...`. Run training replay against both with
+separate coverage directories. Replay starts one emulator per scenario, so
+use `scenarios` from the successful before replay metrics for `-starts`.
+
+```sh
+covercheck -base <base-tree> -after <patched-tree> \
+  -before-coverdir <dir> -after-coverdir <dir> -starts <n> -out <coverage.json>
+```
+
+Each coverage directory needs at least one `covmeta.*` file and `n`
+`covcounters.*` files. Incomplete base coverage, conversion errors, and
+unreadable inputs exit 2 without writing a result. Incomplete patched
+coverage writes `complete: false` and exits 3. With complete data, the report
+includes `checked_blocks` and up to 200 sorted locations in `violations`,
+with `truncated: true` when more exist. A complete report exits 0 if there
+are no violations and 3 otherwise.
+
+Covercheck examines zero-count coverage blocks in `services/*/*.go` that
+contain an added line of code within the block’s columns. It skips
+`*_test.go`, `*.gen.go`, and additions consisting only of comments or
+whitespace. Gate’s corpus-text check also skips test and generated files
+and walks the handler directory recursively.
+
+- **U** allows a block containing `codes.Unimplemented` or a call named
+  `Unimplemented`.
+- **R** allows return statements and calls to release locks with `Unlock`
+  or `RUnlock`. Return values and helper arguments may use identifiers,
+  field selectors, address-of, the literals `""` and `0`, empty composite
+  literals, and calls to same-package functions or unambiguous methods.
+  An eligible helper has at least one coverage block in its body, and every
+  block there ran. A call must resolve to the local declaration. A block
+  with no statement starts still violates the rule if it contains an added
+  expression outside rule U.
+
+Coverage is measured by block, so a guess inside an executed block can
+escape the check. The patched emulator itself writes the coverage files.
 
 ## Exit codes
 

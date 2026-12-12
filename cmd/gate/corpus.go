@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/toshi0607/agent-factory/internal/handlers"
 	"github.com/toshi0607/agent-factory/internal/recording"
 	"github.com/toshi0607/agent-factory/internal/scenario"
 )
@@ -58,8 +59,7 @@ func scanHandlers(scenariosDir, handlersDir, baseDir string) ([]sourceLine, erro
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() || !strings.HasSuffix(file, ".go") ||
-			strings.HasSuffix(file, ".gen.go") || strings.HasSuffix(file, "_test.go") {
+		if entry.IsDir() || !handlers.IsSource(file) {
 			return nil
 		}
 		if !entry.Type().IsRegular() {

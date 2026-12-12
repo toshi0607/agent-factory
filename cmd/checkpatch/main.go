@@ -47,7 +47,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (record.CheckResu
 	flags := flag.NewFlagSet("checkpatch", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {
-		fmt.Fprintln(stderr, "usage: checkpatch (-product <dir> | -product-archive <tar.gz>) -task <id> -p0check <bin> -work <dir> (-patch <file> | -no-patch) [-gen-script <file>] (-runner direct [-script <file>] | -runner docker -image <ref> -modcache <dir> [-build-script <file>] [-regress-script <file>])\n       ticket work uses -manifest <file> -replay <bin> -gate <bin> -policy <file> -work-id <id> [-now <RFC3339>] [-emubox <bin> for Docker] in place of -p0check")
+		fmt.Fprintln(stderr, "usage: checkpatch (-product <dir> | -product-archive <tar.gz>) -task <id> -p0check <bin> -work <dir> (-patch <file> | -no-patch) [-gen-script <file>] (-runner direct [-script <file>] | -runner docker -image <ref> -modcache <dir> [-build-script <file>] [-regress-script <file>])\n       ticket work uses -manifest <file> -replay <bin> -gate <bin> -covercheck <bin> -policy <file> -work-id <id> [-now <RFC3339>] [-emubox <bin> for Docker] in place of -p0check")
 	}
 	flags.StringVar(&opt.product, "product", "", "product repository")
 	flags.StringVar(&opt.archive, "product-archive", "", "product Git archive (.tar.gz)")
@@ -67,6 +67,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (record.CheckResu
 	flags.StringVar(&opt.manifest, "manifest", "", "prepare manifest for ticket work")
 	flags.StringVar(&opt.replay, "replay", "", "trusted replay binary")
 	flags.StringVar(&opt.gate, "gate", "", "trusted gate binary")
+	flags.StringVar(&opt.covercheck, "covercheck", "", "trusted coverage check binary")
 	flags.StringVar(&opt.policy, "policy", "", "trusted replay comparison policy")
 	flags.StringVar(&opt.emubox, "emubox", "", "trusted Docker emulator wrapper")
 	flags.StringVar(&opt.workID, "work-id", "", "ticket work identifier")
@@ -97,7 +98,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (record.CheckResu
 	if opt.runner == "docker" && opt.regressScript == "" {
 		out.Regression.Status = "skipped"
 	}
-	for _, name := range []*string{&opt.product, &opt.work, &opt.p0check, &opt.script, &opt.genScript, &opt.modcache, &opt.buildScript, &opt.regressScript, &opt.replay, &opt.gate, &opt.policy, &opt.emubox} {
+	for _, name := range []*string{&opt.product, &opt.work, &opt.p0check, &opt.script, &opt.genScript, &opt.modcache, &opt.buildScript, &opt.regressScript, &opt.replay, &opt.gate, &opt.covercheck, &opt.policy, &opt.emubox} {
 		if *name == "" {
 			continue
 		}

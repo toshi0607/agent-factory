@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	TicketRole  = "fixer"
-	ReplayFile  = "replay"
-	CompareFile = "compare-policy.yaml"
+	TicketRole     = "fixer"
+	ReplayFile     = "replay"
+	CovercheckFile = "covercheck"
+	CompareFile    = "compare-policy.yaml"
 )
 
 var ticketFile = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*\.md$`)

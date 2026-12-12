@@ -55,6 +55,14 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 	binaryDir := flags.String("binary-dir", "", "directory containing emulator")
 	label := flags.String("label", "", "value of the container label "+labelKey)
 	socketRoot := flags.String("socket-root", "", "parent of the per-run socket directory")
+	var coverDir string
+	flags.Func("cover-dir", "absolute host directory for Go coverage", func(value string) error {
+		if !filepath.IsAbs(value) {
+			return errors.New("expected an absolute coverage directory")
+		}
+		coverDir = value
+		return nil
+	})
 	if flags.Parse(args) != nil || *addr != "127.0.0.1:0" || *image == "" || strings.HasPrefix(*image, "-") ||
 		!filepath.IsAbs(*binaryDir) || strings.ContainsAny(*binaryDir, ":,") || !labelValue.MatchString(*label) ||
 		(*socketRoot != "" && !filepath.IsAbs(*socketRoot)) {
@@ -76,6 +84,15 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 	if (uid != os.Getuid() || gid != os.Getgid()) && os.Chown(sockets, uid, gid) != nil {
 		return errors.New("cannot set emulator socket directory owner")
 	}
+	if coverDir != "" {
+		dir := filepath.Join(sockets, "cover")
+		if os.Mkdir(dir, 0o700) != nil {
+			return errors.New("cannot create emulator coverage directory")
+		}
+		if (uid != os.Getuid() || gid != os.Getgid()) && os.Chown(dir, uid, gid) != nil {
+			return errors.New("cannot set emulator coverage directory owner")
+		}
+	}
 	name := "ticket-emu-" + strings.ToLower(rand.Text())
 	// Arm removal before asking Docker to create the container.
 	var stopDeadline time.Time
@@ -85,11 +102,15 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 		}
 		removeCtx, cancel := context.WithDeadline(context.Background(), stopDeadline)
 		defer cancel()
-		if !removeContainer(removeCtx, name) && err == nil {
-			err = errors.New("cannot remove emulator container")
+		if !removeContainer(removeCtx, name) {
+			if err == nil {
+				err = errors.New("cannot remove emulator container")
+			}
+		} else if coverDir != "" {
+			collectCoverage(sockets, coverDir)
 		}
 	}()
-	if !dockerControl(ctx, createArgs(name, *label, *image, *binaryDir, sockets, uid, gid, flags.Args())...) {
+	if !dockerControl(ctx, createArgs(name, *label, *image, *binaryDir, sockets, uid, gid, coverDir != "", flags.Args())...) {
 		return errors.New("cannot create emulator container")
 	}
 	if ctx.Err() != nil {
@@ -168,15 +189,19 @@ func checkSocket(path string) error {
 	return nil
 }
 
-func createArgs(name, label, image, binaries, sockets string, uid, gid int, args []string) []string {
-	return append([]string{
+func createArgs(name, label, image, binaries, sockets string, uid, gid int, coverage bool, args []string) []string {
+	create := []string{
 		"create", "--rm", "--name", name, "--label", labelKey + "=" + label,
 		"--pull", "never", "--network", "none", "--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "1024", "--memory", "4g",
 		"--log-driver", "none", "--user", strconv.Itoa(uid) + ":" + strconv.Itoa(gid),
 		"-v", binaries + ":/product:ro", "-v", sockets + ":/sock:rw",
-		"--entrypoint", "/product/emulator", image, "-addr", "unix:" + containerSocket,
-	}, args...)
+	}
+	if coverage {
+		create = append(create, "-e", "GOCOVERDIR=/sock/cover")
+	}
+	create = append(create, "--entrypoint", "/product/emulator", image, "-addr", "unix:"+containerSocket)
+	return append(create, args...)
 }
 
 // forwardListening announces hostSocket once the container reports its

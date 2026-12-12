@@ -40,6 +40,9 @@ func TestDockerArgs(t *testing.T) {
 	if got := buildDockerArgs(opt, "/work/tree", "/work/build-out", "build", 123, 456); !slices.Equal(got, wantBuild) {
 		t.Fatalf("build Docker arguments\ngot  %q\nwant %q", got, wantBuild)
 	}
+	if got := buildDockerArgs(opt, "/work/tree", "/work/build-out", "build", 123, 456, "--cover"); !slices.Equal(got, append(slices.Clone(wantBuild), "--cover")) {
+		t.Fatalf("coverage build args = %q", got)
+	}
 	wantRegress := slices.Concat([]string{"run", "--rm", "--network", "none", "--name", "regress"}, hardening, goEnv, []string{
 		"-v", "/work/regress-out:/out", "-v", "/work/gocache:/gocache", "-w", "/tree",
 		"-v", "/work/tree:/tree:ro", "-v", "/module cache:/modcache:ro",
