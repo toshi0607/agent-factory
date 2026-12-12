@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/toshi0607/agent-factory/internal/coverreport"
@@ -29,6 +30,11 @@ type block struct {
 
 func comparePosition(a, b position) int {
 	return cmp.Or(cmp.Compare(a.line, b.line), cmp.Compare(a.column, b.column))
+}
+
+func (b blockRange) valid() bool {
+	return b.start.line > 0 && b.start.column > 0 && b.end.line > 0 && b.end.column > 0 &&
+		comparePosition(b.start, b.end) <= 0
 }
 
 func stageCoverage(source, dest string, starts int) (bool, error) {
@@ -50,6 +56,18 @@ func stageCoverage(source, dest string, starts int) (bool, error) {
 		if !coverreport.IsCoverageFile(name) {
 			continue
 		}
+		if counter, ok := strings.CutPrefix(name, "covcounters."); ok {
+			hash, rest, _ := strings.Cut(counter, ".")
+			pid, _, _ := strings.Cut(rest, ".")
+			// covdata skips an out-of-range PID or a counter with no metadata.
+			_, hasMeta := slices.BinarySearch(names, "covmeta."+hash)
+			if _, err := strconv.Atoi(pid); err != nil || !hasMeta {
+				return false, errInput
+			}
+			counters++
+		} else {
+			meta++
+		}
 		info, err := root.Lstat(name)
 		if err != nil {
 			return false, err
@@ -61,12 +79,6 @@ func stageCoverage(source, dest string, starts int) (bool, error) {
 			return false, err
 		}
 		remaining -= info.Size()
-		switch {
-		case strings.HasPrefix(name, "covmeta.") && strings.Count(name, ".") == 1:
-			meta++
-		case strings.HasPrefix(name, "covcounters.") && strings.Count(name, ".") == 3:
-			counters++
-		}
 	}
 	return meta > 0 && counters >= starts, nil
 }
@@ -102,20 +114,50 @@ func dirNames(root *os.Root, name string) ([]string, error) {
 	return names, nil
 }
 
-const maxProfileSize = 64 << 20
+const (
+	maxProfileSize    = 64 << 20
+	conversionTimeout = 5 * time.Minute // A cold Go cache may need to build covdata.
+)
+
+var errProfileText = errors.New("invalid coverage profile text")
+
+// Some malformed data makes covdata emit a warning and produce partial output.
+// Record only the presence of diagnostics, without retaining untrusted text.
+type conversionDiagnostics struct{ seen bool }
+
+func (d *conversionDiagnostics) Write(data []byte) (int, error) {
+	d.seen = d.seen || len(data) != 0
+	return len(data), nil
+}
 
 func readProfile(scratch, dir, module string) (map[string][]block, error) {
 	profile := filepath.Join(scratch, "profile")
 	if err := os.Remove(profile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), conversionTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", "tool", "covdata", "textfmt", "-i="+dir, "-o="+profile)
 	cmd.Dir = scratch
-	cmd.Env = append(cmd.Environ(), "GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GOFLAGS=", "GOPROXY=off")
+	// A timeout must also stop covdata and any compiler children of go.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	// GOCACHE comes from the host. Do not read Go configuration or workspaces
+	// from either tree, even when the caller runs covercheck from one of them.
+	cmd.Env = append(cmd.Environ(), "GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GOFLAGS=", "GOPROXY=off", "TMPDIR="+scratch)
+	var diagnostics conversionDiagnostics
+	cmd.Stderr = &diagnostics
 	if err := cmd.Run(); err != nil {
 		return nil, err
+	}
+	if diagnostics.seen {
+		return nil, errInput
 	}
 	f, err := os.Open(profile)
 	if err != nil {
@@ -126,7 +168,11 @@ func readProfile(scratch, dir, module string) (map[string][]block, error) {
 	if err != nil || info.Size() > maxProfileSize {
 		return nil, errInput
 	}
-	return parseProfile(f, module)
+	blocks, err := parseProfile(f, module)
+	if err != nil {
+		return nil, errors.Join(errProfileText, err)
+	}
+	return blocks, nil
 }
 
 var profileRow = regexp.MustCompile(`^(.+):([0-9]+)\.([0-9]+),([0-9]+)\.([0-9]+) [0-9]+ ([0-9]+)$`)
@@ -149,14 +195,14 @@ func parseProfile(r io.Reader, module string) (map[string][]block, error) {
 		var coords [4]int
 		for i := range coords {
 			value, err := strconv.Atoi(match[i+2])
-			if err != nil || value < 1 {
+			if err != nil {
 				return nil, errInput
 			}
 			coords[i] = value
 		}
 		b := blockRange{position{coords[0], coords[1]}, position{coords[2], coords[3]}}
 		count, err := strconv.ParseUint(match[6], 10, 64)
-		if err != nil || comparePosition(b.start, b.end) > 0 {
+		if err != nil {
 			return nil, errInput
 		}
 		if rows[file] == nil {

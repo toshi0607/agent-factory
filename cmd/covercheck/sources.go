@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"go/ast"
 	"io"
 	"io/fs"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/toshi0607/agent-factory/internal/coverreport"
 	"github.com/toshi0607/agent-factory/internal/handlers"
@@ -43,6 +45,26 @@ func readSource(root *os.Root, name string) ([]byte, error) {
 		return nil, errInput
 	}
 	return data, err
+}
+
+func missingBasePath(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+func readBaseSource(base *os.Root, name string) ([]byte, error) {
+	info, err := base.Lstat(name)
+	if missingBasePath(err) || (err == nil && !info.Mode().IsRegular()) {
+		// A patch can turn a path with no base Go source into a source file.
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.Join(errBase, err)
+	}
+	data, err := readSource(base, name)
+	if err != nil {
+		return nil, errors.Join(errBase, err)
+	}
+	return data, nil
 }
 
 func readModule(root *os.Root) (string, error) {
@@ -80,15 +102,13 @@ func readModule(root *os.Root) (string, error) {
 
 func checkSources(scratch string, base, after *os.Root, module string, profile map[string][]block, result *coverreport.Result) error {
 	services, err := dirNames(after, "services")
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	// The slash participates in file name ordering for prefix directories.
 	slices.SortFunc(services, func(a, b string) int { return cmp.Compare(a+"/", b+"/") })
 	remaining, entries := maxSourcesSize, coverreport.MaxEntries
+	mapped := make(map[string]bool, len(profile))
 	for _, service := range services {
 		dir := path.Join("services", service)
 		info, err := after.Lstat(dir)
@@ -132,8 +152,23 @@ func checkSources(scratch string, base, after *os.Root, module string, profile m
 			}
 			pkg.sources = append(pkg.sources, sourceFile{name: file, data: data})
 		}
-		if err := pkg.check(scratch, base, module+"/"+dir, profile, result); err != nil {
+		if err := pkg.check(scratch, base, dir, module+"/"+dir, profile, mapped, result); err != nil {
 			return err
+		}
+	}
+	if profile == nil {
+		// A newline in a filename from a directive breaks the line-based
+		// profile format. Report the directive that caused it.
+		for file := range mapped {
+			if strings.ContainsRune(file, '\n') {
+				return nil
+			}
+		}
+		return errInput
+	}
+	for file := range profile {
+		if !mapped[file] {
+			return errInput
 		}
 	}
 	return nil
@@ -188,39 +223,89 @@ func addedLines(scratch string, previous, data []byte) ([]lineRange, error) {
 	return added, nil
 }
 
-func (p *sourcePackage) check(scratch string, base *os.Root, importPath string, profile map[string][]block, result *coverreport.Result) error {
+func (p *sourcePackage) check(scratch string, base *os.Root, dir, importPath string, profile map[string][]block, mapped map[string]bool, result *coverreport.Result) error {
+	if err := p.parse(); err != nil {
+		return err
+	}
+	changed := make(map[string][]byte)
+	directives := make(map[string][]int)
+	remapped := make(map[string]bool)
 	for _, file := range p.sources {
 		if !handlers.IsSource(file.name) {
 			continue
 		}
-		previous, err := readSource(base, file.name)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		previous, err := readBaseSource(base, file.name)
+		if err != nil {
 			return err
 		}
+		if bytes.Equal(previous, file.data) {
+			continue
+		}
+		changed[file.name] = previous
+		source := p.parsed[file.name]
+		lines := source.lineDirectives()
+		if len(lines) == 0 {
+			continue
+		}
+		directives[file.name] = lines
+		// cmd/cover names rows by the function's adjusted filename, using
+		// its basename in the same package. These rows have no physical
+		// coordinates we can validate. Report the directive instead.
+		remapped[file.name] = true
+		for node := range ast.Preorder(source.tree) {
+			switch node.(type) {
+			case *ast.FuncDecl, *ast.FuncLit:
+				alias := path.Join(dir, path.Base(source.pos.Position(node.Pos()).Filename))
+				remapped[alias] = true
+				mapped[alias] = true
+			}
+		}
+	}
+	if profile != nil && len(changed) != 0 {
+		if err := p.findUnchangedUnimplemented(base, dir); err != nil {
+			return err
+		}
+	}
+	for _, file := range p.sources {
+		source := p.parsed[file.name]
 		blocks := profile[file.name]
-		if bytes.Equal(previous, file.data) || len(blocks) == 0 {
+		if len(blocks) != 0 {
+			mapped[file.name] = true
+		}
+		for _, line := range directives[file.name] {
+			addViolation(result, file.name, line, line)
+		}
+		if profile == nil || remapped[file.name] {
+			continue
+		}
+		for _, b := range blocks {
+			if _, _, ok := source.bounds(b.blockRange); !ok {
+				return errInput
+			}
+		}
+		previous, ok := changed[file.name]
+		if !ok {
+			continue
+		}
+		if len(blocks) == 0 {
+			for _, decl := range source.tree.Decls {
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+					addViolation(result, file.name, 1, 1)
+					break
+				}
+			}
 			continue
 		}
 		added, err := addedLines(scratch, previous, file.data)
 		if err != nil {
 			return err
 		}
-		if len(added) == 0 {
-			continue
-		}
-		if err := p.parse(); err != nil {
-			return err
-		}
-		source := p.parsed[file.name]
 		changed := source.addedCode(added)
 		for _, b := range blocks {
 			if b.count != 0 {
 				continue
 			}
-			start, end, ok := source.bounds(b.blockRange)
-			if !ok {
-				return errInput
-			}
+			start, end, _ := source.bounds(b.blockRange)
 			if !source.overlapsCode(changed, start, end) {
 				continue
 			}
@@ -228,14 +313,39 @@ func (p *sourcePackage) check(scratch string, base *os.Root, importPath string, 
 			if source.allowed(p, importPath, profile, changed, start, end) {
 				continue
 			}
-			if len(result.Violations) == coverreport.MaxViolations {
-				result.Truncated = true
-				continue
-			}
-			result.Violations = append(result.Violations, coverreport.Violation{
-				File: file.name, StartLine: b.start.line, EndLine: b.end.line,
-			})
+			addViolation(result, file.name, b.start.line, b.end.line)
 		}
 	}
 	return nil
+}
+
+func (s parsedSource) lineDirectives() []int {
+	var lines []int
+	for _, group := range s.tree.Comments {
+		for _, comment := range group.List {
+			pos := s.pos.PositionFor(comment.Slash, false)
+			data := s.data[pos.Offset:]
+			var directive []byte
+			switch {
+			case pos.Column == 1 && bytes.HasPrefix(data, []byte("//line ")):
+				directive, _, _ = bytes.Cut(data, []byte("\n"))
+			case bytes.HasPrefix(data, []byte("/*line ")):
+				directive, _, _ = bytes.Cut(data, []byte("*/"))
+			}
+			// With no colon the scanner treats the comment as ordinary text.
+			// Parsing has already checked the numbers in directive comments.
+			if bytes.ContainsRune(directive, ':') {
+				lines = append(lines, pos.Line)
+			}
+		}
+	}
+	return lines
+}
+
+func addViolation(result *coverreport.Result, file string, start, end int) {
+	if len(result.Violations) == coverreport.MaxViolations {
+		result.Truncated = true
+		return
+	}
+	result.Violations = append(result.Violations, coverreport.Violation{File: file, StartLine: start, EndLine: end})
 }

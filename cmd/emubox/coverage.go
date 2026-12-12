@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,7 +12,7 @@ import (
 
 // collectCoverage runs after container removal and before socket cleanup.
 // Copies can cross filesystems. A failed copy leaves no partial file.
-func collectCoverage(sockets, dest string) {
+func collectCoverage(ctx context.Context, sockets, dest string) {
 	root, err := os.OpenRoot(sockets)
 	if err != nil {
 		return
@@ -26,18 +27,32 @@ func collectCoverage(sockets, dest string) {
 		return
 	}
 	defer dir.Close()
-	const maxEntriesPerStart = 64
-	names, _ := dir.Readdirnames(maxEntriesPerStart)
+	const maxFilesPerStart = 64
+	files := 0
 	remaining := int64(coverreport.MaxFileBytes)
-	for _, name := range names {
-		if !coverreport.IsCoverageFile(name) {
-			continue
+	for entries := 0; entries < coverreport.MaxEntries && ctx.Err() == nil; {
+		names, err := dir.Readdirnames(min(128, coverreport.MaxEntries-entries))
+		entries += len(names)
+		for _, name := range names {
+			if !coverreport.IsCoverageFile(name) {
+				continue
+			}
+			remaining -= copyCoverage(ctx, root, name, dest, remaining)
+			files++
+			if files == maxFilesPerStart || remaining == 0 || ctx.Err() != nil {
+				return
+			}
 		}
-		remaining -= copyCoverage(root, name, dest, remaining)
+		if err != nil {
+			return
+		}
 	}
 }
 
-func copyCoverage(root *os.Root, name, dest string, remaining int64) int64 {
+func copyCoverage(ctx context.Context, root *os.Root, name, dest string, remaining int64) int64 {
+	if ctx.Err() != nil {
+		return 0
+	}
 	source := filepath.Join("cover", name)
 	info, err := root.Lstat(source)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > remaining {
@@ -49,8 +64,17 @@ func copyCoverage(root *os.Root, name, dest string, remaining int64) int64 {
 	}
 	defer f.Close()
 	_ = delivery.WriteAtomic(filepath.Join(dest, name), func(w io.Writer) error {
-		_, err := io.CopyN(w, f, info.Size())
-		return err
+		for left := info.Size(); left > 0; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n, err := io.CopyN(w, f, min(left, 1<<20))
+			if err != nil {
+				return err
+			}
+			left -= n
+		}
+		return ctx.Err()
 	})
 	return info.Size()
 }

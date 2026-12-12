@@ -17,15 +17,17 @@ type sourceFile struct {
 
 type parsedSource struct {
 	sourceFile
-	tree *ast.File
-	pos  *token.File
+	tree    *ast.File
+	pos     *token.File
+	imports map[string]string
 }
 
 type sourcePackage struct {
-	sources []sourceFile
-	fset    *token.FileSet
-	parsed  map[string]parsedSource
-	rules   map[string]reuseRules
+	sources                []sourceFile
+	fset                   *token.FileSet
+	parsed                 map[string]parsedSource
+	rules                  map[string]reuseRules
+	unchangedUnimplemented map[string]bool
 }
 
 func newSourcePackage() *sourcePackage {
@@ -38,11 +40,12 @@ func (p *sourcePackage) parse() error {
 	}
 	p.parsed = make(map[string]parsedSource, len(p.sources))
 	for _, file := range p.sources {
-		tree, err := parser.ParseFile(p.fset, file.name, file.data, parser.ParseComments|parser.SkipObjectResolution)
+		// The parser resolves same-file lexical declarations without loading imports.
+		tree, err := parser.ParseFile(p.fset, file.name, file.data, parser.ParseComments)
 		if err != nil {
 			return err
 		}
-		p.parsed[file.name] = parsedSource{file, tree, p.fset.File(tree.Pos())}
+		p.parsed[file.name] = parsedSource{file, tree, p.fset.File(tree.Pos()), importNames(tree)}
 	}
 	return nil
 }
@@ -63,6 +66,9 @@ func (s parsedSource) offset(p position) (int, bool) {
 }
 
 func (s parsedSource) bounds(b blockRange) (token.Pos, token.Pos, bool) {
+	if !b.valid() {
+		return token.NoPos, token.NoPos, false
+	}
 	start, a := s.offset(b.start)
 	end, z := s.offset(b.end)
 	return s.pos.Pos(start), s.pos.Pos(end), a && z
@@ -144,7 +150,7 @@ func (s parsedSource) addedCode(lines []lineRange) spans {
 }
 
 func (s parsedSource) allowed(p *sourcePackage, importPath string, profile map[string][]block, added spans, start, end token.Pos) bool {
-	var unimplemented, addedExpr bool
+	var addedExpr bool
 	var statements []ast.Stmt
 	ast.Inspect(s.tree, func(n ast.Node) bool {
 		if n == nil || n.End() <= start || n.Pos() >= end {
@@ -152,10 +158,6 @@ func (s parsedSource) allowed(p *sourcePackage, importPath string, profile map[s
 		}
 		if expr, ok := n.(ast.Expr); ok {
 			addedExpr = addedExpr || s.overlapsCode(added, max(start, expr.Pos()), min(end, expr.End()))
-			if expr.Pos() >= start && expr.End() <= end && isUnimplemented(expr) {
-				unimplemented = true
-				return false
-			}
 		}
 		if stmt, ok := n.(ast.Stmt); ok && stmt.Pos() >= start {
 			// The braces and case labels delimit coverage blocks. Their
@@ -168,22 +170,29 @@ func (s parsedSource) allowed(p *sourcePackage, importPath string, profile map[s
 		}
 		return true
 	})
-	if unimplemented {
-		return true
-	}
 	if len(statements) == 0 {
 		return !addedExpr
 	}
+	rules := p.reuse(s.tree.Name.Name, importPath, profile)
+	reuse, unimplemented, hasReturn := true, true, false
 	for _, stmt := range statements {
 		switch stmt := stmt.(type) {
 		case *ast.ReturnStmt:
-			for _, value := range stmt.Results {
-				if !p.reuse(s.tree.Name.Name, importPath, profile).value(value) {
+			hasReturn = true
+			last := len(stmt.Results) - 1
+			for _, value := range stmt.Results[:max(0, last)] {
+				if !rules.value(value) {
 					return false
 				}
 			}
+			if last < 0 {
+				unimplemented = false
+				continue
+			}
+			value := stmt.Results[last]
+			reuse = reuse && rules.value(value)
+			unimplemented = unimplemented && s.unimplemented(p, value)
 		case *ast.ExprStmt:
-			rules := p.reuse(s.tree.Name.Name, importPath, profile)
 			if !rules.unlock(stmt.X) {
 				return false
 			}
@@ -191,23 +200,7 @@ func (s parsedSource) allowed(p *sourcePackage, importPath string, profile map[s
 			return false
 		}
 	}
-	return true
-}
-
-func isUnimplemented(expr ast.Expr) bool {
-	switch e := expr.(type) {
-	case *ast.SelectorExpr:
-		pkg, ok := e.X.(*ast.Ident)
-		return ok && pkg.Name == "codes" && e.Sel.Name == "Unimplemented"
-	case *ast.CallExpr:
-		switch fun := callable(e.Fun).(type) {
-		case *ast.Ident:
-			return fun.Name == "Unimplemented"
-		case *ast.SelectorExpr:
-			return fun.Sel.Name == "Unimplemented"
-		}
-	}
-	return false
+	return reuse || (unimplemented && hasReturn)
 }
 
 // Use local type information to distinguish same-package methods from

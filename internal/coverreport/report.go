@@ -23,7 +23,7 @@ type Result struct {
 	Truncated     bool        `json:"truncated,omitempty"`
 }
 
-var fileName = regexp.MustCompile(`^cov(meta|counters)\.[0-9a-f]{32}(\.[0-9]+\.[0-9]+)?$`)
+var fileName = regexp.MustCompile(`^(covmeta\.[0-9a-f]{32}|covcounters\.[0-9a-f]{32}\.[0-9]+\.[0-9]+)$`)
 
 func IsCoverageFile(name string) bool {
 	return fileName.MatchString(name)

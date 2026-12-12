@@ -15,21 +15,33 @@ import (
 	"github.com/toshi0607/agent-factory/internal/coverreport"
 )
 
-const fixtureModule = "example.test/emulator"
+const fixtureModule = "google.golang.org/grpc"
 
 func TestCovercheckReplay(t *testing.T) {
 	cases := []struct {
 		name, code string
 		violation  bool
 	}{
-		{"allowed_call", "return Unimplemented()", false},
-		{"allowed_code", "return codes.Unimplemented", false},
+		{"allowed_call", "return emu.Unimplemented()", false},
+		{"allowed_base_call", "return Unimplemented()", false},
+		{"allowed_status_error", "return status.Error(grpcCodes.Unimplemented, \"not implemented\")", false},
+		{"allowed_status_errorf", "return status.Errorf(grpcCodes.Unimplemented, \"not implemented\")", false},
+		{"allowed_status_new", "return status.New(grpcCodes.Unimplemented, \"not implemented\").Err()", false},
+		{"allowed_status_unlock", "p.mu.Unlock()\n return status.Error(grpcCodes.Unimplemented, \"not implemented\")", false},
 		{"allowed_helper", "return helper(\n p,\n )", false},
 		{"allowed_method", "return p.answer(p.value)", false},
 		{"allowed_unlock", "p.mu.Unlock()\n p.mu.RUnlock()\n return nil", false},
 		{"allowed_values", "return &result{}", false},
 		{"allowed_comment", "// only a comment\n /* still just a comment */\n  return fmt.Errorf(\"unchanged\")", false},
 		{"guess", "return fmt.Errorf(\"guess\")", true},
+		{"invalid_argument", "return status.Errorf(grpcCodes.InvalidArgument, \"guess\")", true},
+		{"local_codes", "return status.Error(codes.Unimplemented, \"guess\")", true},
+		{"local_function", "return Unimplemented()", true},
+		{"local_method", "return p.Unimplemented()", true},
+		{"shadowed_codes", "return status.Error(grpcCodes.Unimplemented, \"guess\")", true},
+		{"shadowed_import", "return emu.Unimplemented()", true},
+		{"discarded_status", "status.Error(grpcCodes.Unimplemented, \"unused\")\n return fmt.Errorf(\"guess\")", true},
+		{"side_effect", "p.value = 1\n return emu.Unimplemented()", true},
 		{"nonempty_literal", "return &result{value: 1}", true},
 		{"partial_helper", "return partial(false)", true},
 		{"unused_helper", "return unused()", true},
@@ -45,19 +57,20 @@ func TestCovercheckReplay(t *testing.T) {
 		calls.WriteString(" _ = " + tc.name + "(b, p, nil, helper)\n")
 	}
 	for _, tree := range []string{base, after} {
-		writeFile(t, tree, "go.mod", "module "+fixtureModule+"\n\ngo 1.26.0\n")
+		writeFixtureModule(t, tree)
 		writeFile(t, tree, "main.go", `package main
-import "example.test/emulator/services/fixture"
+import "google.golang.org/grpc/services/fixture"
 func main() { fixture.Replay(false) }
 `)
 		writeFile(t, tree, "services/fixture/helper.go", `package fixture
-import "sync"
+import ("sync"; "google.golang.org/grpc/emu")
 type handler struct { value int; mu sync.RWMutex }
 type other struct{}
 type result struct {value int}
 type external interface {answer(int) int}
 var codes = struct{ Unimplemented int }{}
-func Unimplemented() int { return 0 }
+func Unimplemented() error { return emu.Unimplemented("base") }
+func (p *handler) Unimplemented() error { return nil }
 func helper(p *handler) int { return p.value }
 func (p *handler) answer(v int) int { return v }
 func (p *handler) duplicate() int { return p.value }
@@ -79,11 +92,29 @@ func Replay(b bool) {
 			if tree == base {
 				code = "return fmt.Errorf(\"unchanged\")"
 			}
+			condition := "b"
+			switch tc.name {
+			case "local_function":
+				condition = "Unimplemented := p.Unimplemented; b"
+				if tree == base {
+					code = "_ = Unimplemented; " + code
+				}
+			case "shadowed_codes":
+				condition = "grpcCodes := codes; b"
+				if tree == base {
+					code = "_ = grpcCodes; " + code
+				}
+			case "shadowed_import":
+				condition = "emu := p; b"
+				if tree == base {
+					code = "_ = emu; " + code
+				}
+			}
 			writeFile(t, tree, "services/fixture/"+tc.name+".go", `package fixture
-import "fmt"
-var _ = fmt.Errorf
+import ("fmt"; "google.golang.org/grpc/emu"; "google.golang.org/grpc/status"; grpcCodes "google.golang.org/grpc/codes")
+var _, _, _, _ = fmt.Errorf, emu.Unimplemented, status.Error, grpcCodes.Unimplemented
 func `+tc.name+`(b bool, p *handler, e external, helper func(*handler) int) any {
- if b {
+ if `+condition+` {
   `+code+`
  }
  return nil
@@ -101,25 +132,7 @@ func `+tc.name+`(b bool, p *handler, e external, helper func(*handler) int) any 
 	beforeCover, afterCover := buildCoverage(t, base, 2), buildCoverage(t, after, 2)
 	runCheck := func(t *testing.T, before, afterData string, starts string, want int) coverreport.Result {
 		t.Helper()
-		out := filepath.Join(t.TempDir(), "result.json")
-		var stderr bytes.Buffer
-		code := run([]string{"-base", base, "-after", after, "-before-coverdir", before,
-			"-after-coverdir", afterData, "-starts", starts, "-out", out}, &stderr)
-		if code != want {
-			t.Fatalf("status %d, want %d, stderr %q", code, want, &stderr)
-		}
-		raw, err := os.ReadFile(out)
-		if want == 2 {
-			if !os.IsNotExist(err) || stderr.String() != "covercheck: tool error\n" {
-				t.Fatalf("tool failure wrote result or leaked output: %v, %q", err, &stderr)
-			}
-			return coverreport.Result{}
-		}
-		var got coverreport.Result
-		if err != nil || json.Unmarshal(raw, &got) != nil || stderr.Len() != 0 {
-			t.Fatalf("result %q, error %v, stderr %q", raw, err, &stderr)
-		}
-		return got
+		return runFixtureCheck(t, base, after, before, afterData, starts, want)
 	}
 	t.Run("rules", func(t *testing.T) {
 		got := runCheck(t, beforeCover, afterCover, "2", 3)
@@ -144,9 +157,7 @@ func `+tc.name+`(b bool, p *handler, e external, helper func(*handler) int) any 
 	})
 	t.Run("incomplete after", func(t *testing.T) {
 		got := runCheck(t, beforeCover, t.TempDir(), "2", 3)
-		if got.Complete || got.CheckedBlocks != nil || got.Violations == nil || len(got.Violations) != 0 {
-			t.Fatalf("incomplete result %+v", got)
-		}
+		requireIncomplete(t, got)
 	})
 	t.Run("incomplete before", func(t *testing.T) {
 		runCheck(t, beforeCover, afterCover, "3", 2)
@@ -156,14 +167,37 @@ func `+tc.name+`(b bool, p *handler, e external, helper func(*handler) int) any 
 		if err := os.Symlink(afterCover, filepath.Join(dir, "covmeta."+strings.Repeat("0", 32))); err != nil {
 			t.Fatal(err)
 		}
-		runCheck(t, beforeCover, dir, "2", 2)
+		requireIncomplete(t, runCheck(t, beforeCover, dir, "2", 3))
 	})
 	t.Run("malformed coverage", func(t *testing.T) {
 		dir := t.TempDir()
 		hash := strings.Repeat("0", 32)
 		writeFile(t, dir, "covmeta."+hash, "private coverage metadata")
 		writeFile(t, dir, "covcounters."+hash+".1.2", "private coverage counters")
-		runCheck(t, beforeCover, dir, "1", 2)
+		t.Run("after", func(t *testing.T) {
+			requireIncomplete(t, runCheck(t, beforeCover, dir, "1", 3))
+		})
+		t.Run("before", func(t *testing.T) {
+			runCheck(t, dir, afterCover, "1", 2)
+		})
+	})
+	t.Run("orphaned counters", func(t *testing.T) {
+		dir := t.TempDir()
+		names, err := os.ReadDir(afterCover)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range names {
+			if strings.HasPrefix(entry.Name(), "covmeta.") {
+				data, err := os.ReadFile(filepath.Join(afterCover, entry.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, dir, entry.Name(), string(data))
+			}
+		}
+		writeFile(t, dir, "covcounters."+strings.Repeat("0", 32)+".1.2", "orphaned counter")
+		requireIncomplete(t, runCheck(t, beforeCover, dir, "1", 3))
 	})
 	t.Run("unchanged tree", func(t *testing.T) {
 		entries, err := os.ReadDir(filepath.Join(after, "services/fixture"))
@@ -183,6 +217,290 @@ func `+tc.name+`(b bool, p *handler, e external, helper func(*handler) int) any 
 			t.Fatalf("unexpected result %+v", got)
 		}
 	})
+}
+
+func runFixtureCheck(t *testing.T, base, after, beforeCover, afterCover, starts string, want int) coverreport.Result {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "result.json")
+	var stderr bytes.Buffer
+	code := run([]string{"-base", base, "-after", after, "-before-coverdir", beforeCover,
+		"-after-coverdir", afterCover, "-starts", starts, "-out", out}, &stderr)
+	if code != want {
+		t.Fatalf("status %d, want %d, stderr %q", code, want, &stderr)
+	}
+	raw, err := os.ReadFile(out)
+	if want == 2 {
+		if !os.IsNotExist(err) || stderr.String() != "covercheck: tool error\n" {
+			t.Fatalf("tool failure wrote result or leaked output: %v, %q", err, &stderr)
+		}
+		return coverreport.Result{}
+	}
+	var got coverreport.Result
+	if err != nil || json.Unmarshal(raw, &got) != nil || stderr.Len() != 0 {
+		t.Fatalf("result %q, error %v, stderr %q", raw, err, &stderr)
+	}
+	if !got.Complete && string(raw) != "{\"complete\":false,\"violations\":[]}\n" {
+		t.Fatalf("wrong incomplete result: %s", raw)
+	}
+	return got
+}
+
+func requireIncomplete(t *testing.T, got coverreport.Result) {
+	t.Helper()
+	if got.Complete || got.Violations == nil {
+		t.Fatalf("wanted incomplete report, got %+v", got)
+	}
+}
+
+func writeFixtureModule(t *testing.T, tree string) {
+	t.Helper()
+	writeFile(t, tree, "go.mod", "module "+fixtureModule+"\n\ngo 1.26.0\n")
+	writeFile(t, tree, "codes/codes.go", "package codes\nconst (Unimplemented = 12; InvalidArgument = 3)\n")
+	writeFile(t, tree, "status/status.go", `package status
+import "errors"
+type Status struct { message string }
+func New(code int, message string) *Status { return &Status{message} }
+func (s *Status) Err() error { return errors.New(s.message) }
+func Error(code int, message string) error { return New(code, message).Err() }
+func Errorf(code int, message string) error { return Error(code, message) }
+`)
+	writeFile(t, tree, "emu/emu.go", `package emu
+import (
+ "google.golang.org/grpc/codes"
+ "google.golang.org/grpc/status"
+)
+func Unimplemented(...string) error { return status.Error(codes.Unimplemented, "unimplemented") }
+`)
+}
+
+func TestLineDirectivesAndMissingBlocks(t *testing.T) {
+	base, after := t.TempDir(), t.TempDir()
+	const sourceDir = "services/fixture/"
+	for _, tree := range []string{base, after} {
+		writeFixtureModule(t, tree)
+		writeFile(t, tree, "main.go", `package main
+import "google.golang.org/grpc/services/fixture"
+func main() { fixture.Replay() }
+`)
+		writeFile(t, tree, sourceDir+"replay.go", "package fixture\nfunc Replay() {}\n")
+	}
+	writeFile(t, after, sourceDir+"rename.go", "package fixture\n//line other.go:3\nfunc rename() {}\n")
+	writeFile(t, after, sourceDir+"reset.go", "package fixture\n/* ordinary */ /*line reset.go:1:1*/ func reset() {}\n")
+	writeFile(t, after, sourceDir+"huge.go", "package fixture\n//line huge.go:1000000000\nfunc huge() {}\n")
+	writeFile(t, after, sourceDir+"missing.go", "//go:build ignored\n\npackage fixture\nfunc missing() {}\n")
+	writeFile(t, base, "services/newservice", "text replaced by a service directory")
+	writeFile(t, after, "services/newservice/handler.go", "package newservice\nfunc Unimplemented() {}\n")
+	writeFile(t, after, sourceDir+"data.go", "package fixture\nvar data = `//line other.go:4`\n")
+	writeFile(t, after, sourceDir+"ordinary.go", "package fixture\n //line other.go:4\n//line no colon\nfunc ordinary() {}\n")
+	beforeCover, afterCover := buildCoverage(t, base, 1), buildCoverage(t, after, 1)
+	got := runFixtureCheck(t, base, after, beforeCover, afterCover, "1", 3)
+	want := []coverreport.Violation{
+		{File: sourceDir + "huge.go", StartLine: 2, EndLine: 2},
+		{File: sourceDir + "missing.go", StartLine: 1, EndLine: 1},
+		{File: sourceDir + "rename.go", StartLine: 2, EndLine: 2},
+		{File: sourceDir + "reset.go", StartLine: 2, EndLine: 2},
+		{File: "services/newservice/handler.go", StartLine: 1, EndLine: 1},
+	}
+	if !got.Complete || !slices.Equal(got.Violations, want) {
+		t.Fatalf("report %+v, want %v", got, want)
+	}
+	t.Run("multiline filename", func(t *testing.T) {
+		file := sourceDir + "multiline.go"
+		writeFile(t, after, file, "package fixture\n/*line first\nsecond.go:3*/\nfunc named() {}\n")
+		afterCover := buildCoverage(t, after, 1)
+		got := runFixtureCheck(t, base, after, beforeCover, afterCover, "1", 3)
+		violation := coverreport.Violation{File: file, StartLine: 2, EndLine: 2}
+		if !got.Complete || !slices.Contains(got.Violations, violation) {
+			t.Fatalf("report %+v, want violation %v", got, violation)
+		}
+	})
+}
+
+func TestUnrecordedHandlerReturns(t *testing.T) {
+	base, after := t.TempDir(), t.TempDir()
+	const service = "services/fixture/"
+	cases := []struct {
+		name, answer string
+		violation    bool
+	}{
+		{"existing_helper", "nil, secretNotFound(parent)", false},
+		{"added_helper", "nil, addedSecretNotFound(parent)", false},
+		{"unimplemented", "nil, emu.Unimplemented(\"X\")", false},
+		{"invalid_argument", "nil, status.Errorf(codes.InvalidArgument, \"bad parent\")", true},
+		{"guessed_value", "7, emu.Unimplemented(\"X\")", true},
+		{"changed_function", "nil, Unimplemented()", true},
+	}
+	for _, tree := range []string{base, after} {
+		writeFixtureModule(t, tree)
+		writeFile(t, tree, "main.go", `package main
+import "google.golang.org/grpc/services/fixture"
+func main() { fixture.Replay(false) }
+`)
+		helpers := `package fixture
+import "errors"
+func secretNotFound(parent string) error { return errors.New(parent) }
+`
+		if tree == after {
+			helpers += "func Unimplemented() error { return nil }\n"
+			helpers += "func addedSecretNotFound(parent string) error { return errors.New(parent) }\n"
+		} else {
+			helpers += "func Unimplemented() error { return errors.New(\"unimplemented\") }\n"
+		}
+		writeFile(t, tree, service+"helpers.go", helpers)
+		replay := "package fixture\nfunc Replay(recorded bool) {\n _ = secretNotFound(\"recorded\")\n"
+		if tree == after {
+			replay += " _ = addedSecretNotFound(\"recorded\")\n"
+		}
+		for _, tc := range cases {
+			replay += " _, _ = " + tc.name + "(recorded, \"recorded\")\n"
+			answer := "nil, nil"
+			if tree == after {
+				answer = tc.answer
+			}
+			writeFile(t, tree, service+tc.name+".go", `package fixture
+import ("google.golang.org/grpc/emu"; "google.golang.org/grpc/status"; "google.golang.org/grpc/codes")
+var _, _, _ = emu.Unimplemented, status.Errorf, codes.InvalidArgument
+func `+tc.name+`(recorded bool, parent string) (any, error) {
+ if recorded {
+  return `+answer+`
+ }
+ return nil, nil
+}
+`)
+		}
+		writeFile(t, tree, service+"replay.go", replay+"}\n")
+	}
+	beforeCover, afterCover := buildCoverage(t, base, 1), buildCoverage(t, after, 1)
+	got := runFixtureCheck(t, base, after, beforeCover, afterCover, "1", 3)
+	var want []coverreport.Violation
+	for _, tc := range cases {
+		if tc.violation {
+			want = append(want, coverreport.Violation{File: service + tc.name + ".go", StartLine: 5, EndLine: 7})
+		}
+	}
+	slices.SortFunc(want, func(a, b coverreport.Violation) int { return strings.Compare(a.File, b.File) })
+	if !got.Complete || !slices.Equal(got.Violations, want) {
+		t.Fatalf("report %+v, want %v", got, want)
+	}
+}
+
+func TestAfterInputFailures(t *testing.T) {
+	const source = "services/fixture/handler.go"
+	const good = "package fixture\nfunc Handler() {}\n"
+	const mode = "mode: set\n"
+	validRow := fixtureModule + "/" + source + ":2.16,2.18 1 1\n"
+	for _, tc := range []struct {
+		name, data, rows string
+		unreadable       bool
+	}{
+		{name: "unreadable source", data: good, rows: validRow, unreadable: true},
+		{name: "oversized source", data: strings.Repeat(" ", maxSourceSize+1), rows: validRow},
+		{name: "unparsable source", data: good + "func {\n", rows: validRow},
+		{name: "unmapped row", data: good, rows: validRow + fixtureModule + "/services/fixture/absent.go:2.1,2.2 1 1\n"},
+		{name: "line out of range", data: good, rows: fixtureModule + "/" + source + ":400.1,400.2 1 1\n"},
+		{name: "column out of range", data: good, rows: fixtureModule + "/" + source + ":2.16,2.400 1 1\n"},
+		{name: "zero coordinate", data: good, rows: fixtureModule + "/" + source + ":0.1,2.17 1 1\n"},
+		{name: "malformed row", data: good, rows: "private invalid profile row\n"},
+		{name: "unchanged source with bad row", data: good, rows: fixtureModule + "/" + source + ":2.1,1.1 1 1\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, after := t.TempDir(), t.TempDir()
+			for _, tree := range []string{base, after} {
+				writeFile(t, tree, "go.mod", "module "+fixtureModule+"\n")
+			}
+			baseSource := strings.Replace(good, "{}", "{ /* base */ }", 1)
+			if tc.name == "unchanged source with bad row" {
+				baseSource = good
+			}
+			writeFile(t, base, source, baseSource)
+			writeFile(t, after, source, tc.data)
+			if tc.unreadable {
+				if err := os.Chmod(filepath.Join(after, source), 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			coverage := stubCoverage(t)
+			stubGo(t, `case "$4" in
+    */before) printf 'mode: set\n' > "${5#-o=}" ;;
+    */after) printf '%s' "$COVERCHECK_TEST_PROFILE" > "${5#-o=}" ;;
+    *) exit 1 ;;
+esac
+`)
+			t.Setenv("COVERCHECK_TEST_PROFILE", mode+tc.rows)
+			requireIncomplete(t, runFixtureCheck(t, base, after, coverage, coverage, "1", 3))
+		})
+	}
+}
+
+func TestOversizedAfterCoverage(t *testing.T) {
+	base, after := t.TempDir(), t.TempDir()
+	writeFile(t, base, "go.mod", "module "+fixtureModule+"\n")
+	writeFile(t, after, "go.mod", "module "+fixtureModule+"\n")
+	beforeCover, afterCover := stubCoverage(t), stubCoverage(t)
+	meta := filepath.Join(afterCover, "covmeta."+strings.Repeat("0", 32))
+	if err := os.Truncate(meta, coverreport.MaxFileBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	stubGo(t, `printf 'mode: set\n' > "${5#-o=}"`+"\n")
+	requireIncomplete(t, runFixtureCheck(t, base, after, beforeCover, afterCover, "1", 3))
+}
+
+func TestBeforeToolFailureTakesPrecedence(t *testing.T) {
+	base := t.TempDir()
+	writeFile(t, base, "go.mod", "module "+fixtureModule+"\n")
+	coverage := stubCoverage(t)
+	t.Setenv("PATH", t.TempDir())
+	runFixtureCheck(t, base, filepath.Join(t.TempDir(), "missing"), coverage, coverage, "1", 2)
+}
+
+func TestCoverageToolEnvironment(t *testing.T) {
+	base, after := t.TempDir(), t.TempDir()
+	for _, tree := range []string{base, after} {
+		writeFile(t, tree, "go.mod", "module "+fixtureModule+"\n")
+	}
+	writeFile(t, after, "go.work", "untrusted workspace\n")
+	t.Chdir(after)
+	t.Setenv("TMPDIR", after)
+	t.Setenv("GOFLAGS", "-toolexec=untrusted")
+	t.Setenv("GOTOOLCHAIN", "untrusted")
+	t.Setenv("GOWORK", filepath.Join(after, "go.work"))
+	t.Setenv("COVERCHECK_TEST_BASE", base)
+	t.Setenv("COVERCHECK_TEST_AFTER", after)
+	cache := t.TempDir()
+	t.Setenv("GOCACHE", cache)
+	t.Setenv("COVERCHECK_TEST_CACHE", cache)
+	stubGo(t, `set -eu
+case "$PWD/" in
+    "$COVERCHECK_TEST_BASE/"*|"$COVERCHECK_TEST_AFTER/"*) exit 1 ;;
+esac
+test "$GOFLAGS" = ""
+test "$GOTOOLCHAIN" = local
+test "$GOWORK" = off
+test "$GOENV" = off
+test "$GOCACHE" = "$COVERCHECK_TEST_CACHE"
+printf 'mode: set\n' > "${5#-o=}"
+`)
+	coverage := stubCoverage(t)
+	runFixtureCheck(t, base, after, coverage, coverage, "1", 0)
+}
+
+func stubCoverage(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	hash := strings.Repeat("0", 32)
+	writeFile(t, dir, "covmeta."+hash, "")
+	writeFile(t, dir, "covcounters."+hash+".1.2", "")
+	return dir
+}
+
+func stubGo(t *testing.T, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	writeFile(t, dir, "go", "#!/bin/sh\n"+script)
+	if err := os.Chmod(filepath.Join(dir, "go"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 func writeFile(t *testing.T, root, name, data string) {
@@ -261,6 +579,9 @@ func TestNewHandlerFilesAndTruncation(t *testing.T) {
 	}
 	for _, name := range []string{"services/x/handler.go", "services/x/handler.gen.go", "services/x/handler_test.go"} {
 		writeFile(t, afterDir, name, source.String())
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
 		for i, line := range strings.Split(strings.TrimSuffix(source.String(), "\n"), "\n")[1:] {
 			start := strings.IndexByte(line, '{') + 1
 			profile[name] = append(profile[name], block{blockRange{position{i + 2, start}, position{i + 2, len(line) + 1}}, 0})

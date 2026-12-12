@@ -21,6 +21,7 @@ type options struct {
 
 var (
 	errInput    = errors.New("invalid input")
+	errBase     = errors.New("cannot read base tree")
 	errRejected = errors.New("coverage check rejected the patch")
 )
 
@@ -67,45 +68,64 @@ func check(args []string) error {
 }
 
 func evaluate(opts options) (coverreport.Result, error) {
-	result := coverreport.Result{Violations: []coverreport.Violation{}}
+	incomplete := coverreport.Result{Violations: []coverreport.Violation{}}
 	base, err := os.OpenRoot(opts.base)
 	if err != nil {
-		return result, err
+		return incomplete, err
 	}
 	defer base.Close()
-	after, err := os.OpenRoot(opts.after)
+	baseModule, err := readModule(base)
 	if err != nil {
-		return result, err
+		return incomplete, err
 	}
-	defer after.Close()
-	module, err := readModule(after)
+	// Use host scratch space independently of the invocation directory and TMPDIR.
+	scratch, err := os.MkdirTemp("/tmp", "covercheck-")
 	if err != nil {
-		return result, err
-	}
-	scratch, err := os.MkdirTemp("", "covercheck-")
-	if err != nil {
-		return result, err
+		return incomplete, err
 	}
 	defer os.RemoveAll(scratch)
 	beforeCover := filepath.Join(scratch, "before")
 	complete, err := stageCoverage(opts.beforeCover, beforeCover, opts.starts)
 	if err != nil || !complete {
-		return result, errInput
+		return incomplete, errInput
 	}
-	if _, err := readProfile(scratch, beforeCover, module); err != nil {
-		return result, err
+	before, err := readProfile(scratch, beforeCover, baseModule)
+	if err != nil {
+		return incomplete, err
+	}
+	for _, blocks := range before {
+		for _, b := range blocks {
+			if !b.valid() {
+				return incomplete, errInput
+			}
+		}
+	}
+	after, err := os.OpenRoot(opts.after)
+	if err != nil {
+		return incomplete, nil
+	}
+	defer after.Close()
+	module, err := readModule(after)
+	if err != nil {
+		return incomplete, nil
 	}
 	afterCover := filepath.Join(scratch, "after")
 	complete, err = stageCoverage(opts.afterCover, afterCover, opts.starts)
 	if err != nil || !complete {
-		return result, err
+		return incomplete, nil
 	}
 	profile, err := readProfile(scratch, afterCover, module)
-	if err != nil {
-		return result, err
+	if err != nil && !errors.Is(err, errProfileText) {
+		return incomplete, nil
 	}
-	result.Complete = true
-	result.CheckedBlocks = new(0)
-	err = checkSources(scratch, base, after, module, profile, &result)
-	return result, err
+	// A valid block line directive can insert a newline into a profile
+	// filename. Let the source check report that directive at its physical line.
+	result := coverreport.Result{Complete: true, CheckedBlocks: new(0), Violations: []coverreport.Violation{}}
+	if err := checkSources(scratch, base, after, module, profile, &result); err != nil {
+		if errors.Is(err, errBase) {
+			return incomplete, err
+		}
+		return incomplete, nil
+	}
+	return result, nil
 }

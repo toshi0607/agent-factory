@@ -31,9 +31,11 @@ const (
 	// Both together stay within replay's 30 s start limit for emubox, which
 	// also covers docker start and the emulator's boot.
 	controlTimeout = 10 * time.Second
-	// stopBudget bounds stop and removal together. Replay sends SIGTERM and
-	// sends SIGKILL after its 5 s shutdownLimit, so the budget stays below it.
-	stopBudget = 4 * time.Second
+	// Replay allows 5 s before SIGKILL. With coverage, stop and removal
+	// share 3 s, collection gets up to 1 s, and 1 s remains for socket
+	// cleanup. Without coverage, Docker gets the full 4 s.
+	stopBudget       = 4 * time.Second
+	collectionBudget = 1 * time.Second
 )
 
 var labelValue = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -95,10 +97,14 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 	}
 	name := "ticket-emu-" + strings.ToLower(rand.Text())
 	// Arm removal before asking Docker to create the container.
+	dockerBudget := stopBudget
+	if coverDir != "" {
+		dockerBudget -= collectionBudget
+	}
 	var stopDeadline time.Time
 	defer func() {
 		if stopDeadline.IsZero() {
-			stopDeadline = time.Now().Add(stopBudget)
+			stopDeadline = time.Now().Add(dockerBudget)
 		}
 		removeCtx, cancel := context.WithDeadline(context.Background(), stopDeadline)
 		defer cancel()
@@ -107,7 +113,10 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 				err = errors.New("cannot remove emulator container")
 			}
 		} else if coverDir != "" {
-			collectCoverage(sockets, coverDir)
+			collectCtx, cancel := context.WithTimeout(context.Background(),
+				min(collectionBudget, time.Until(stopDeadline.Add(collectionBudget))))
+			defer cancel()
+			collectCoverage(collectCtx, sockets, coverDir)
 		}
 	}()
 	if !dockerControl(ctx, createArgs(name, *label, *image, *binaryDir, sockets, uid, gid, coverDir != "", flags.Args())...) {
@@ -148,8 +157,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 	}()
 	err = cmd.Wait()
 	if ctx.Err() != nil {
-		// Forward SIGTERM to the container; stop and removal share stopBudget.
-		stopDeadline = time.Now().Add(stopBudget)
+		// Forward SIGTERM to the container; stop and removal share dockerBudget.
+		stopDeadline = time.Now().Add(dockerBudget)
 		stopCtx, cancel := context.WithDeadline(context.Background(), stopDeadline)
 		exec.CommandContext(stopCtx, "docker", "stop", "--signal", "SIGTERM", "--time", "1", name).Run()
 		cancel()

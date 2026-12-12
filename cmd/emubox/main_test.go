@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -111,12 +113,64 @@ func TestCollectCoverage(t *testing.T) {
 	if err := os.Symlink(counters, filepath.Join(cover, "covcounters."+hash+".2.2")); err != nil {
 		t.Fatal(err)
 	}
-	collectCoverage(sockets, dest)
+	// Exceed the file cap with non-coverage names.
+	for i := range 256 {
+		name := fmt.Sprintf("000-junk-%03d", i)
+		if err := os.WriteFile(filepath.Join(cover, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	collectCoverage(t.Context(), sockets, dest)
 	entries, err := os.ReadDir(dest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(entries) != 2 || entries[0].Name() != counters || entries[1].Name() != meta {
 		t.Fatalf("collected %v", entries)
+	}
+}
+
+func TestRunCleansSocketDirectory(t *testing.T) {
+	for _, name := range []string{"removed", "removal failed"} {
+		t.Run(name, func(t *testing.T) {
+			bin, sockets, dest := t.TempDir(), t.TempDir(), t.TempDir()
+			hash := strings.Repeat("0", 32)
+			script := `#!/bin/sh
+set -eu
+case "$1" in
+    create)
+        for arg do
+            case "$arg" in
+                *:/sock:rw) printf fixture > "${arg%:/sock:rw}/cover/covmeta.` + hash + `" ;;
+            esac
+        done
+        ;;
+    inspect) printf '2\n' ;;
+    start) ;;
+    rm) test "$REMOVE_FAILS" = false ;;
+    container) exit 1 ;;
+    *) exit 1 ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			fail := name == "removal failed"
+			t.Setenv("REMOVE_FAILS", fmt.Sprint(fail))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			err := run(t.Context(), []string{"-addr", "127.0.0.1:0", "-label", "fixture",
+				"-image", "fixture", "-binary-dir", bin, "-socket-root", sockets, "-cover-dir", dest}, io.Discard)
+			if (err != nil) != fail {
+				t.Fatalf("run error = %v, want failure %t", err, fail)
+			}
+			entries, err := os.ReadDir(sockets)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("socket directory contained %v, error %v", entries, err)
+			}
+			_, err = os.Stat(filepath.Join(dest, "covmeta."+hash))
+			if (err != nil) != fail {
+				t.Fatalf("coverage stat error = %v, want failure %t", err, fail)
+			}
+		})
 	}
 }

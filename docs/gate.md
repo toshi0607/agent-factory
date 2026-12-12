@@ -164,21 +164,37 @@ covercheck -base <base-tree> -after <patched-tree> \
 ```
 
 Each coverage directory needs at least one `covmeta.*` file and `n`
-`covcounters.*` files. Incomplete base coverage, conversion errors, and
-unreadable inputs exit 2 without writing a result. Incomplete patched
-coverage writes `complete: false` and exits 3. With complete data, the report
-includes `checked_blocks` and up to 200 sorted locations in `violations`,
-with `truncated: true` when more exist. A complete report exits 0 if there
-are no violations and 3 otherwise.
+`covcounters.*` files. Covercheck converts the before coverage first.
+
+| Exit | Cause | Result |
+| --- | --- | --- |
+| `0` | The check completed with no violations. | Complete report. |
+| `2` | Invalid flags, unreadable base tree, incomplete or unconvertible before coverage (including failure to run the Go tool), or failure to write the result. | No result written. |
+| `3` | After coverage is incomplete, oversized, malformed, or unconvertible, after source is unreadable, oversized, or unparsable, or an in-scope profile row has no matching source or has out-of-range coordinates. | `{"complete":false,"violations":[]}` |
+| `3` | The check completed with violations. | Complete report with violation locations. |
+
+A complete report includes `checked_blocks` and up to 200 sorted locations
+in `violations`, with `truncated: true` when more exist.
 
 Covercheck examines zero-count coverage blocks in `services/*/*.go` that
 contain an added line of code within the block’s columns. It skips
 `*_test.go`, `*.gen.go`, and additions consisting only of comments or
-whitespace. Gate’s corpus-text check also skips test and generated files
-and walks the handler directory recursively.
+whitespace. In any changed in-scope file, it reports a Go `//line` or
+`/*line` directive at its physical line, since Go can record a different
+filename or position for the affected blocks. A changed in-scope file
+that declares a function with a body and has no profile blocks is reported
+at line 1. Gate’s corpus-text check also skips test and generated files and
+walks the handler directory recursively.
 
-- **U** allows a block containing `codes.Unimplemented` or a call named
-  `Unimplemented`.
+- **U** allows a block made up of returns and optional `Unlock` or
+  `RUnlock` method calls. There must be at least one return, and every
+  return's last result must be a call to an imported package's
+  `Unimplemented` function, a same-package `Unimplemented` function with
+  a byte-identical declaration in the base tree, or gRPC's
+  `status.Error`, `status.Errorf`, or `status.New(...).Err()` with
+  `codes.Unimplemented` as the first argument to `Error`, `Errorf`, or
+  `New`. Imported names must be unshadowed in package and enclosing
+  function scopes. Earlier return results follow rule R's expression rules.
 - **R** allows return statements and calls to release locks with `Unlock`
   or `RUnlock`. Return values and helper arguments may use identifiers,
   field selectors, address-of, the literals `""` and `0`, empty composite
@@ -186,10 +202,13 @@ and walks the handler directory recursively.
   An eligible helper has at least one coverage block in its body, and every
   block there ran. A call must resolve to the local declaration. A block
   with no statement starts still violates the rule if it contains an added
-  expression outside rule U.
+  expression.
 
-Coverage is measured by block, so a guess inside an executed block can
-escape the check. The patched emulator itself writes the coverage files.
+The check targets unintended guesses. A patch intent on bypassing it
+controls the emulator binary that writes the coverage evidence and can also
+add a helper and call it once on an executed path. Added package-level data
+has no coverage block. The check skips conditionals inside executed blocks
+and pure deletions.
 
 ## Exit codes
 
