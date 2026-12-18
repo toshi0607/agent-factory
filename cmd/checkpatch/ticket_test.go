@@ -43,6 +43,27 @@ const (
 	testRPC        = "google.cloud.secretmanager.v1.SecretManagerService/GetSecret"
 )
 
+func TestTicketCovercheckStderr(t *testing.T) {
+	dir := t.TempDir()
+	before := filepath.Join(dir, "before")
+	writeTestFile(t, before+"-metrics.json", `{"mode":"training","scenarios":1}`, 0o644)
+	opt := options{work: dir}
+	opt.covercheck = filepath.Join(dir, "covercheck")
+	const diagnostic = "covercheck: after coverage incomplete (meta=0 counters=0 starts=1)\n"
+	output := "panic: private fixture text\n" + diagnostic + strings.Repeat("x", 2<<10)
+	writeTestFile(t, opt.covercheck, "#!/bin/sh\nprintf '%s' '"+output+"' >&2\nexit 3\n", 0o755)
+	var stderr bytes.Buffer
+	if err := runTicketCovercheck(t.Context(), opt, dir, ticketInput{}, before, dir, &stderr); err != nil || stderr.String() != diagnostic {
+		t.Fatalf("error = %v, stderr length = %d", err, stderr.Len())
+	}
+	reader, writer := io.Pipe()
+	reader.Close()
+	defer writer.Close()
+	if err := runTicketCovercheck(t.Context(), opt, dir, ticketInput{}, before, dir, writer); err != nil {
+		t.Fatalf("stderr write changed the result: %v", err)
+	}
+}
+
 func TestTicketCheckDirect(t *testing.T) {
 	root, product := t.TempDir(), t.TempDir()
 	bins := filepath.Join(root, "bin")
@@ -136,16 +157,18 @@ func TestTicketCheckDirect(t *testing.T) {
 			writeTestFile(t, reg, tc.regression+"\n", 0o644)
 			work := filepath.Join(scratch, "work")
 			covercheck := filepath.Join(bins, "covercheck")
+			const diagnostic = "covercheck: tool error: before profile unreadable"
 			if tc.name == "covercheck-error" {
 				covercheck = filepath.Join(scratch, "broken-covercheck")
-				writeTestFile(t, covercheck, "#!/bin/bash\necho 'private coverage detail' >&2\nexit 2\n", 0o755)
+				writeTestFile(t, covercheck, "#!/bin/bash\necho '"+diagnostic+"' >&2\nexit 2\n", 0o755)
 			}
+			var stderr bytes.Buffer
 			out, code := run(t.Context(), []string{
 				"-runner", "direct", "-product-archive", archive, "-manifest", manifestPath, "-task", manifest.Task,
 				"-work", work, "-patch", patch, "-replay", replay, "-gate", filepath.Join(bins, "gate"), "-covercheck", covercheck,
 				"-policy", policy, "-work-id", "p0-20000101T000000Z-0123abcd", "-now", "2000-01-01T00:00:00Z",
 				"-gen-script", gen, "-regress-script", reg, "-build-script", buildScript,
-			}, io.Discard)
+			}, &stderr)
 			if code != tc.exit || out.CheckPassed != (code == 0) {
 				t.Fatalf("exit %d, result %+v", code, out)
 			}
@@ -156,6 +179,9 @@ func TestTicketCheckDirect(t *testing.T) {
 				t.Fatalf("failures = %+v", out.Failures)
 			}
 			if tc.name == "covercheck-error" {
+				if stderr.String() != diagnostic+"\n" {
+					t.Fatalf("stderr = %q", &stderr)
+				}
 				if out.Error != "ticket covercheck failed to run" || len(out.GateVerdict) != 0 || len(out.Failures) != 0 {
 					t.Fatalf("covercheck infrastructure failure reached gate: %+v", out)
 				}

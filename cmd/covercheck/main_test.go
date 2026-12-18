@@ -158,9 +158,9 @@ func `+tc.name+`(b bool, p *handler, e external, helper func(*handler) int) any 
 		writeFile(t, tree, file, strings.Replace(string(data), "helper func", "callback func", 1))
 	}
 	beforeCover, afterCover := buildCoverage(t, base, 2), buildCoverage(t, after, 2)
-	runCheck := func(t *testing.T, before, afterData string, starts string, want int) coverreport.Result {
+	runCheck := func(t *testing.T, before, afterData string, starts string, want int, diagnostic ...string) coverreport.Result {
 		t.Helper()
-		return runFixtureCheck(t, base, after, before, afterData, starts, want)
+		return runFixtureCheck(t, base, after, before, afterData, starts, want, diagnostic...)
 	}
 	t.Run("rules", func(t *testing.T) {
 		got := runCheck(t, beforeCover, afterCover, "2", 3)
@@ -184,11 +184,13 @@ func `+tc.name+`(b bool, p *handler, e external, helper func(*handler) int) any 
 		}
 	})
 	t.Run("incomplete after", func(t *testing.T) {
-		got := runCheck(t, beforeCover, t.TempDir(), "2", 3)
+		got := runCheck(t, beforeCover, t.TempDir(), "2", 3,
+			"covercheck: after coverage incomplete (meta=0 counters=0 starts=2)\n")
 		requireIncomplete(t, got)
 	})
 	t.Run("incomplete before", func(t *testing.T) {
-		runCheck(t, beforeCover, afterCover, "3", 2)
+		runCheck(t, beforeCover, afterCover, "3", 2,
+			"covercheck: tool error: before coverage incomplete (meta=1 counters=2 starts=3)\n")
 	})
 	t.Run("unreadable coverage", func(t *testing.T) {
 		dir := t.TempDir()
@@ -206,7 +208,7 @@ func `+tc.name+`(b bool, p *handler, e external, helper func(*handler) int) any 
 			requireIncomplete(t, runCheck(t, beforeCover, dir, "1", 3))
 		})
 		t.Run("before", func(t *testing.T) {
-			runCheck(t, dir, afterCover, "1", 2)
+			runCheck(t, dir, afterCover, "1", 2, "covercheck: tool error: before profile unreadable\n")
 		})
 	})
 	t.Run("orphaned counters", func(t *testing.T) {
@@ -247,7 +249,50 @@ func `+tc.name+`(b bool, p *handler, e external, helper func(*handler) int) any 
 	})
 }
 
-func runFixtureCheck(t *testing.T, base, after, beforeCover, afterCover, starts string, want int) coverreport.Result {
+func TestUnlock(t *testing.T) {
+	const file = "services/fixture/handler.go"
+	for _, tc := range []struct {
+		name, receiver string
+		count          uint64
+		allowed        bool
+	}{
+		{"unexecuted method", "p.local", 0, false},
+		{"executed method", "p.local", 1, true},
+		{"interface method", "p.iface", 1, false},
+		{"mutex field", "p.mu", 0, true},
+		{"rwmutex field", "p.rw", 0, true},
+		{"embedded mutex", "p", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg := newSourcePackage()
+			pkg.sources = []sourceFile{{file, []byte(`package fixture
+import "sync"
+type localLock struct{}
+func (*localLock) Unlock() {
+ println("unlock")
+}
+type lock interface{ Unlock() }
+type handler struct { sync.Mutex; mu sync.Mutex; rw sync.RWMutex; local localLock; iface lock }
+func handle(p *handler) {
+ ` + tc.receiver + `.Unlock()
+ return
+}
+`)}}
+			if err := pkg.parse(); err != nil {
+				t.Fatal(err)
+			}
+			source := pkg.parsed[file]
+			profile := map[string][]block{file: {{blockRange{position{4, 28}, position{6, 2}}, tc.count}}}
+			start, end := source.pos.LineStart(10), source.pos.LineStart(12)
+			added := source.addedCode([]lineRange{{10, 11}})
+			if got := source.allowed(pkg, fixtureModule, profile, added, start, end); got != tc.allowed {
+				t.Fatalf("allowed = %t, want %t", got, tc.allowed)
+			}
+		})
+	}
+}
+
+func runFixtureCheck(t *testing.T, base, after, beforeCover, afterCover, starts string, want int, diagnostic ...string) coverreport.Result {
 	t.Helper()
 	out := filepath.Join(t.TempDir(), "result.json")
 	var stderr bytes.Buffer
@@ -256,16 +301,19 @@ func runFixtureCheck(t *testing.T, base, after, beforeCover, afterCover, starts 
 	if code != want {
 		t.Fatalf("status %d, want %d, stderr %q", code, want, &stderr)
 	}
+	if expected := strings.Join(diagnostic, ""); stderr.String() != expected {
+		t.Fatalf("stderr = %q, want %q", &stderr, expected)
+	}
 	raw, err := os.ReadFile(out)
 	if want == 2 {
-		if !os.IsNotExist(err) || stderr.String() != "covercheck: tool error\n" {
-			t.Fatalf("tool failure wrote result or leaked output: %v, %q", err, &stderr)
+		if !os.IsNotExist(err) {
+			t.Fatalf("tool failure wrote result: %v", err)
 		}
 		return coverreport.Result{}
 	}
 	var got coverreport.Result
-	if err != nil || json.Unmarshal(raw, &got) != nil || stderr.Len() != 0 {
-		t.Fatalf("result %q, error %v, stderr %q", raw, err, &stderr)
+	if err != nil || json.Unmarshal(raw, &got) != nil {
+		t.Fatalf("result %q, error %v", raw, err)
 	}
 	if !got.Complete && string(raw) != "{\"complete\":false,\"violations\":[]}\n" {
 		t.Fatalf("wrong incomplete result: %s", raw)
@@ -482,7 +530,40 @@ func TestBeforeToolFailureTakesPrecedence(t *testing.T) {
 	writeFile(t, base, "go.mod", "module "+fixtureModule+"\n")
 	coverage := stubCoverage(t)
 	t.Setenv("PATH", t.TempDir())
-	runFixtureCheck(t, base, filepath.Join(t.TempDir(), "missing"), coverage, coverage, "1", 2)
+	runFixtureCheck(t, base, filepath.Join(t.TempDir(), "missing"), coverage, coverage, "1", 2,
+		"covercheck: tool error: before profile unreadable\n")
+}
+
+func TestToolErrorReasons(t *testing.T) {
+	base, after := t.TempDir(), t.TempDir()
+	for _, tree := range []string{base, after} {
+		writeFile(t, tree, "go.mod", "module "+fixtureModule+"\n")
+	}
+	coverage := stubCoverage(t)
+	missing := filepath.Join(t.TempDir(), "missing")
+	afterCover := t.TempDir()
+	t.Setenv("COVERCHECK_TEST_ROW", "")
+	stubGo(t, `printf 'mode: set\n%s' "$COVERCHECK_TEST_ROW" > "${5#-o=}"`+"\n")
+	for _, tc := range []struct{ flag, value, reason string }{
+		{"-starts", "private", "invalid arguments"},
+		{"-base", missing, "base tree unreadable"},
+		{"-before-coverdir", missing, "before coverage invalid"},
+		{"-out", filepath.Join(missing, "result.json"), "result not written"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "result.json")
+			args := []string{"-base", base, "-after", after, "-before-coverdir", coverage,
+				"-after-coverdir", afterCover, "-starts", "1", "-out", out, tc.flag, tc.value}
+			var stderr bytes.Buffer
+			if code := run(args, &stderr); code != 2 || stderr.String() != "covercheck: tool error: "+tc.reason+"\n" {
+				t.Fatalf("status = %d, stderr = %q", code, &stderr)
+			}
+		})
+	}
+	t.Run("invalid before block", func(t *testing.T) {
+		t.Setenv("COVERCHECK_TEST_ROW", fixtureModule+"/services/fixture/handler.go:0.1,2.2 1 1\n")
+		runFixtureCheck(t, base, after, coverage, coverage, "1", 2, "covercheck: tool error: before coverage invalid\n")
+	})
 }
 
 func TestCoverageToolEnvironment(t *testing.T) {

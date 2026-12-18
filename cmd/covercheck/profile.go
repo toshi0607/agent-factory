@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -37,20 +38,28 @@ func (b blockRange) valid() bool {
 		comparePosition(b.start, b.end) <= 0
 }
 
-func stageCoverage(source, dest string, starts int) (bool, error) {
+type coverageCounts struct{ meta, counters, starts int }
+
+func (c coverageCounts) complete() bool { return c.meta > 0 && c.counters >= c.starts }
+
+func (c coverageCounts) String() string {
+	return fmt.Sprintf("(meta=%d counters=%d starts=%d)", c.meta, c.counters, c.starts)
+}
+
+func stageCoverage(source, dest string, starts int) (coverageCounts, error) {
+	counts := coverageCounts{starts: starts}
 	root, err := os.OpenRoot(source)
 	if err != nil {
-		return false, err
+		return counts, err
 	}
 	defer root.Close()
 	names, err := dirNames(root, ".")
 	if err != nil {
-		return false, err
+		return counts, err
 	}
 	if err := os.Mkdir(dest, 0o700); err != nil {
-		return false, err
+		return counts, err
 	}
-	var meta, counters int
 	remaining := int64(coverreport.MaxBytes)
 	for _, name := range names {
 		if !coverreport.IsCoverageFile(name) {
@@ -62,25 +71,25 @@ func stageCoverage(source, dest string, starts int) (bool, error) {
 			// covdata skips an out-of-range PID or a counter with no metadata.
 			_, hasMeta := slices.BinarySearch(names, "covmeta."+hash)
 			if _, err := strconv.Atoi(pid); err != nil || !hasMeta {
-				return false, errInput
+				return counts, errInput
 			}
-			counters++
+			counts.counters++
 		} else {
-			meta++
+			counts.meta++
 		}
 		info, err := root.Lstat(name)
 		if err != nil {
-			return false, err
+			return counts, err
 		}
 		if !info.Mode().IsRegular() || info.Size() > min(remaining, coverreport.MaxFileBytes) {
-			return false, errInput
+			return counts, errInput
 		}
 		if err := stageCoverageFile(root, name, dest, info.Size()); err != nil {
-			return false, err
+			return counts, err
 		}
 		remaining -= info.Size()
 	}
-	return meta > 0 && counters >= starts, nil
+	return counts, nil
 }
 
 func stageCoverageFile(root *os.Root, name, dest string, size int64) error {

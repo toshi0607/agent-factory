@@ -165,6 +165,11 @@ covercheck -base <base-tree> -after <patched-tree> \
 
 Each coverage directory needs at least one `covmeta.*` file and `n`
 `covcounters.*` files. Covercheck converts the before coverage first.
+On exit `2`, it prints `covercheck: tool error: <reason>` to stderr. An
+incomplete before set appends `(meta=<n> counters=<n> starts=<n>)`. An
+incomplete after set prints `covercheck: after coverage incomplete` with
+the same counts and exits `3`. Checkpatch forwards up to 1 KiB of covercheck's
+stderr to its own stderr.
 
 | Exit | Cause | Result |
 | --- | --- | --- |
@@ -199,7 +204,8 @@ walks the handler directory recursively.
   product module's `services` package or lies under it.
   Each argument of these calls after the code must be a string literal or
   follow rule R's expression rules, and `Unlock` and `RUnlock` take no
-  arguments.
+  arguments. Both rules require a resolved same-package lock method to
+  have at least one coverage block and to have executed every block in its body.
 - **R** allows return statements and calls to release locks with `Unlock`
   or `RUnlock`. Return values and helper arguments may use identifiers,
   field selectors, address-of, the literals `""` and `0`, empty composite

@@ -36,6 +36,7 @@ const (
 	// cleanup. Without coverage, Docker gets the full 4 s.
 	stopBudget       = 4 * time.Second
 	collectionBudget = 1 * time.Second
+	removalPoll      = 20 * time.Millisecond
 )
 
 var labelValue = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -179,14 +180,28 @@ func dockerControl(ctx context.Context, args ...string) bool {
 	return exec.CommandContext(ctx, "docker", args...).Run() == nil
 }
 
-// removeContainer force-removes the container. --rm may have removed it
-// already, so a failed removal succeeds when Docker no longer knows the name.
+// removeContainer force-removes the container and reports whether it is gone.
+// A failed removal can mean that --rm has already removed it or is still
+// removing it, so wait until Docker no longer knows the name or ctx ends.
 func removeContainer(ctx context.Context, name string) bool {
-	if exec.CommandContext(ctx, "docker", "rm", "-fv", name).Run() == nil {
-		return true
+	for {
+		if exec.CommandContext(ctx, "docker", "rm", "-fv", name).Run() == nil {
+			return true
+		}
+		out, err := exec.CommandContext(ctx, "docker", "container", "inspect", "--format", "{{.Id}}", name).CombinedOutput()
+		if ctx.Err() != nil {
+			return false
+		}
+		if err != nil {
+			// Unknown name: removed. Any other failure will not improve by waiting.
+			return bytes.Contains(out, []byte("No such"))
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(removalPoll):
+		}
 	}
-	out, err := exec.CommandContext(ctx, "docker", "container", "inspect", "--format", "{{.Id}}", name).CombinedOutput()
-	return err != nil && ctx.Err() == nil && bytes.Contains(out, []byte("No such"))
 }
 
 // checkSocket requires the announced path to be a Unix socket, not a symlink.

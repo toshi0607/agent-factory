@@ -114,23 +114,44 @@ func mapsEqual(a, b map[string]string) bool {
 
 func TestMutatePreviousAndBudget(t *testing.T) {
 	dir := t.TempDir()
+	bases := filepath.Join(dir, "bases")
+	for name, body := range readTree(t, mutateBases) {
+		// A handwritten m- slug still participates in mutation.
+		name = strings.ReplaceAll(name, "list-page", "m-list-page")
+		body = strings.ReplaceAll(body, "list-page", "m-list-page")
+		putFile(t, filepath.Join(bases, name), []byte(body))
+	}
 	first, firstKeys := filepath.Join(dir, "first"), filepath.Join(dir, "first.keys")
-	firstReport, _ := runMutate(t, 0, first, firstKeys, "-max", "3")
-	if firstReport.Chosen != 3 {
-		t.Fatalf("first round chose %d", firstReport.Chosen)
+	firstReport, _ := runMutate(t, 0, first, firstKeys, "-max", "3", "-scenarios", bases)
+	if firstReport.Chosen != 3 || firstReport.Bases != 5 || firstReport.GeneratedBasesSkipped != 0 {
+		t.Fatalf("first round: %+v", firstReport)
 	}
 	second, secondKeys := filepath.Join(dir, "second"), filepath.Join(dir, "second.keys")
-	report, _ := runMutate(t, 0, second, secondKeys, "-max", "3", "-previous", firstKeys)
+	report, _ := runMutate(t, 0, second, secondKeys, "-max", "3", "-previous", firstKeys, "-scenarios", bases)
 	before, _ := os.ReadFile(firstKeys)
 	after, _ := os.ReadFile(secondKeys)
 	if report.Dropped.PreviousRound != 3 || report.Chosen != 3 || !bytes.HasPrefix(after, before) ||
 		strings.Count(string(after), "\n") != 6 {
 		t.Fatalf("previous: %+v\n%s", report, after)
 	}
-	for name := range readTree(t, second) {
-		if _, ok := readTree(t, first)[name]; ok {
+	firstTree, secondTree := readTree(t, first), readTree(t, second)
+	for name, body := range firstTree {
+		if _, ok := secondTree[name]; ok {
 			t.Fatalf("%s chosen twice", name)
 		}
+		putFile(t, filepath.Join(bases, name), []byte(body))
+	}
+	merged, mergedKeys := filepath.Join(dir, "merged"), filepath.Join(dir, "merged.keys")
+	mergedReport, _ := runMutate(t, 0, merged, mergedKeys, "-max", "3", "-previous", firstKeys, "-scenarios", bases)
+	mergedKeyData, err := os.ReadFile(mergedKeys)
+	if err != nil || !bytes.Equal(mergedKeyData, after) || !mapsEqual(readTree(t, merged), secondTree) ||
+		mergedReport.Bases != firstReport.Bases || mergedReport.Candidates != report.Candidates ||
+		mergedReport.GeneratedBasesSkipped != firstReport.Chosen {
+		t.Fatalf("second round with generated inputs: %+v, keys %q, error %v", mergedReport, mergedKeyData, err)
+	}
+	if mergedReport.EstimatedCalls["sm-read"] != firstReport.EstimatedCalls["sm-read"]+report.EstimatedCalls["sm-read"]-18 ||
+		mergedReport.EstimatedCalls["sm-write"] != firstReport.EstimatedCalls["sm-write"]+report.EstimatedCalls["sm-write"]-15 {
+		t.Fatalf("second round did not account for first round costs: %+v", mergedReport)
 	}
 
 	// The five bases cost 18 reads and 15 writes. A budget of 40 leaves 22

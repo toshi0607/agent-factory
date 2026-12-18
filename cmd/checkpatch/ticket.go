@@ -124,10 +124,10 @@ func judgeTicket(ctx context.Context, opt options, tree string, env []string, in
 		}
 	}
 	out.BuildOK = true
-	return replayAndGate(ctx, opt, tree, env, input, out)
+	return replayAndGate(ctx, opt, tree, env, input, out, stderr)
 }
 
-func replayAndGate(ctx context.Context, opt options, tree string, env []string, input ticketInput, out *record.CheckResult) (int, error) {
+func replayAndGate(ctx context.Context, opt options, tree string, env []string, input ticketInput, out *record.CheckResult, stderr io.Writer) (int, error) {
 	before := filepath.Join(opt.work, "before")
 	after := filepath.Join(opt.work, "after")
 	// The before replay starts without tickets, so its open directory holds
@@ -169,7 +169,7 @@ func replayAndGate(ctx context.Context, opt options, tree string, env []string, 
 		out.Failures = append(out.Failures, record.Failure{Name: "after-replay-failed", Message: "patched emulator replay failed or timed out"})
 		return 1, errors.New("after replay failed; see " + after + "-metrics.json")
 	}
-	if err := runTicketCovercheck(ctx, opt, tree, input, before, after); err != nil {
+	if err := runTicketCovercheck(ctx, opt, tree, input, before, after, stderr); err != nil {
 		return 2, err
 	}
 	code, err := runTicketGate(ctx, opt, tree, input, before, after, metrics, out)

@@ -297,7 +297,8 @@ func (r reuseRules) unlock(expr ast.Expr) bool {
 		return false
 	}
 	if selection := r.info.Selections[sel]; selection != nil {
-		return selection.Kind() == types.MethodVal || selection.Kind() == types.MethodExpr
+		fn, ok := selection.Obj().(*types.Func)
+		return ok && r.executed[fn.Pos()]
 	}
 	// A method on an imported type (such as sync.Mutex) may be unresolved,
 	// but an imported package's function is not a method.

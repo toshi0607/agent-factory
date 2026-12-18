@@ -120,7 +120,7 @@ The budget counts one recording pass. Each scenario costs its step and
 cleanup calls in their policy categories plus the recorder's sweep reserve:
 3 reads per scenario and 1 write per create-shaped call. Categories ending
 in `-read` use `-job-read` and categories ending in `-write` use
-`-job-write`; each service needs exactly one of each. The base scenarios
+`-job-write`; each service needs exactly one of each. All input scenarios
 count as already recorded in the job. Their cost is subtracted first, and
 10% of the remainder (rounded up) is kept as a margin.
 
@@ -131,11 +131,12 @@ object without request contents: `bases`, `candidates` (operator variants
 enumerated), `dropped` (`unchanged_request`, `check_violation`, `oversize`,
 `previous_round`, `duplicate_request`, `collapsed_base`, `over_budget`),
 `chosen`, `chosen_per_rpc`, `chosen_per_operator`, and `estimated_calls`
-per category for one pass of the bases and the chosen scenarios. A
+per category for one pass of the input and chosen scenarios. A
 candidate counts under the first reason that applies, in the order
 previous round, oversize, check violation (including the generator's own
 cleanup and placeholder rules), and unchanged request. Tool errors, including
 a slug hash collision, exit 1 and write nothing.
+Slugs beginning with `m-` followed by 12 lowercase hex digits and `-` are counted in `generated_bases_skipped` instead of `bases` and still count toward the budget and slug collision checks.
 
 Generated scenarios are training data only. Add them to the training set
 after `split`, and never pass them through `split`, which assigns holdout by

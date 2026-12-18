@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"testing/fstest"
@@ -50,13 +51,14 @@ type Dropped struct {
 
 // Report is the aggregate result. It holds no request contents.
 type Report struct {
-	Bases             int            `json:"bases"`
-	Candidates        int            `json:"candidates"`
-	Dropped           Dropped        `json:"dropped"`
-	Chosen            int            `json:"chosen"`
-	ChosenPerRPC      map[string]int `json:"chosen_per_rpc"`
-	ChosenPerOperator map[string]int `json:"chosen_per_operator"`
-	EstimatedCalls    map[string]int `json:"estimated_calls"`
+	Bases                 int            `json:"bases"`
+	GeneratedBasesSkipped int            `json:"generated_bases_skipped"`
+	Candidates            int            `json:"candidates"`
+	Dropped               Dropped        `json:"dropped"`
+	Chosen                int            `json:"chosen"`
+	ChosenPerRPC          map[string]int `json:"chosen_per_rpc"`
+	ChosenPerOperator     map[string]int `json:"chosen_per_operator"`
+	EstimatedCalls        map[string]int `json:"estimated_calls"`
 }
 
 // Result is the output of Generate in selection order.
@@ -68,6 +70,8 @@ type Result struct {
 
 // ErrSlugCollision stops generation when a hash prefix repeats.
 var ErrSlugCollision = errors.New("generated slug hash prefix collides with an existing or chosen slug")
+
+var generatedSlug = regexp.MustCompile(`^m-[0-9a-f]{12}-`)
 
 const (
 	maxCandidates = 200_000
@@ -115,7 +119,7 @@ func Generate(cfg Config) (Result, error) {
 	for _, rt := range cfg.Runtimes {
 		g.vars = append(g.vars, scenario.Variables{Project: rt.Project, Run: rt.Run, TestMember: rt.TestMember})
 	}
-	g.report = Report{Bases: len(cfg.Bases), ChosenPerRPC: map[string]int{}, ChosenPerOperator: map[string]int{}, EstimatedCalls: map[string]int{}}
+	g.report = Report{ChosenPerRPC: map[string]int{}, ChosenPerOperator: map[string]int{}, EstimatedCalls: map[string]int{}}
 	if len(g.runtimes) == 0 {
 		return Result{}, errors.New("no policy runtime")
 	}
@@ -127,6 +131,11 @@ func Generate(cfg Config) (Result, error) {
 	slugs := make(map[string]bool)
 	for _, s := range cfg.Bases {
 		service, slug, _ := strings.Cut(s.Name, "/")
+		slugs[s.Name] = true
+		if generatedSlug.MatchString(slug) {
+			g.report.GeneratedBasesSkipped++
+			continue
+		}
 		b := &base{scenario: s, service: service, slug: slug, runPrefix: "${RUN}-" + slug + "-"}
 		for _, step := range s.Steps {
 			request, err := step.Example(g.vars[0])
@@ -136,8 +145,8 @@ func Generate(cfg Config) (Result, error) {
 			b.canonical = append(b.canonical, wire(request))
 		}
 		bases = append(bases, b)
-		slugs[s.Name] = true
 	}
+	g.report.Bases = len(bases)
 	slices.SortFunc(bases, func(a, b *base) int { return cmp.Compare(a.scenario.Name, b.scenario.Name) })
 
 	var pending []*candidate
@@ -167,7 +176,7 @@ func Generate(cfg Config) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	return g.selectCandidates(bases, gated, slugs)
+	return g.selectCandidates(gated, slugs)
 }
 
 func wire(m proto.Message) []byte {
@@ -452,7 +461,7 @@ func (t tuple) compare(u tuple) int {
 		cmp.Compare(t.pathRPC, u.pathRPC), cmp.Compare(t.variant, u.variant), cmp.Compare(t.hash, u.hash))
 }
 
-func (g *generator) selectCandidates(bases []*base, gated []*candidate, existing map[string]bool) (Result, error) {
+func (g *generator) selectCandidates(gated []*candidate, existing map[string]bool) (Result, error) {
 	// Deduplicate identical requests per base and site.
 	type requestKey struct {
 		base      string
@@ -487,11 +496,11 @@ func (g *generator) selectCandidates(bases []*base, gated []*candidate, existing
 	}
 	rpcs := slices.Sorted(maps.Keys(queues))
 
-	// The scenarios already recorded in the job are the bases.
+	// All input scenarios count as already recorded, including generated ones.
 	spent := map[string]int{}
 	used := map[string]int{}
-	for _, b := range bases {
-		for category, n := range g.cost(b.scenario) {
+	for _, s := range g.Bases {
+		for category, n := range g.cost(s) {
 			class, ok := g.budgetClass(category)
 			if !ok {
 				return Result{}, errors.New("a base step has no read or write budget category")
@@ -500,7 +509,7 @@ func (g *generator) selectCandidates(bases []*base, gated []*candidate, existing
 			g.report.EstimatedCalls[category] += n
 		}
 	}
-	// The margin is 10% (rounded up) of what the bases leave of each budget.
+	// The margin is 10% (rounded up) of the remaining budget.
 	available := func(job, used int) int {
 		left := job - used
 		return max(0, left-(left+9)/10)

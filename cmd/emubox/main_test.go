@@ -131,7 +131,7 @@ func TestCollectCoverage(t *testing.T) {
 }
 
 func TestRunCleansSocketDirectory(t *testing.T) {
-	for _, name := range []string{"removed", "removal failed"} {
+	for _, name := range []string{"removed", "removal in progress", "removal failed"} {
 		t.Run(name, func(t *testing.T) {
 			bin, sockets, dest := t.TempDir(), t.TempDir(), t.TempDir()
 			hash := strings.Repeat("0", 32)
@@ -147,8 +147,17 @@ case "$1" in
         ;;
     inspect) printf '2\n' ;;
     start) ;;
-    rm) test "$REMOVE_FAILS" = false ;;
-    container) exit 1 ;;
+    rm) test "$REMOVAL" = removed ;;
+    container)
+        # Docker still lists a container for a while when --rm is removing it.
+        if test "$REMOVAL" = "removal in progress" && test -e "$0.listed"; then
+            echo "Error: No such container" >&2
+            exit 1
+        fi
+        test "$REMOVAL" = "removal in progress" || exit 1
+        touch "$0.listed"
+        echo id
+        ;;
     *) exit 1 ;;
 esac
 `
@@ -156,7 +165,7 @@ esac
 				t.Fatal(err)
 			}
 			fail := name == "removal failed"
-			t.Setenv("REMOVE_FAILS", fmt.Sprint(fail))
+			t.Setenv("REMOVAL", name)
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 			err := run(t.Context(), []string{"-addr", "127.0.0.1:0", "-label", "fixture",
 				"-image", "fixture", "-binary-dir", bin, "-socket-root", sockets, "-cover-dir", dest}, io.Discard)

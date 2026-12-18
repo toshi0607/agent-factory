@@ -232,4 +232,5 @@ short, except under `create-id-length`, which sets the total on purpose.
 - `create-id-length` stays disabled: recordings redact the run ID to `r0` (`internal/recording/redact.go:23`); the gateway accepts 6 to 21 characters (`internal/extpolicy/decide.go:47`), which is not a documented length.
 - FieldMask: scenarios write one comma-separated lowerCamelCase string, because requests pass through protojson (`internal/scenario/resolve.go:188`); the policy names the decoded field `update_mask.paths`.
 - Split: generated scenarios go to training only and never through `corpus split` (docs/corpus.md, Mutation).
+- Mutation bases with generated slugs are skipped in later rounds and still count toward the budget and slug collision checks.
 - Denials: a refused step drops the scenario's recording (`cmd/recorder/record.go:218`, `:108`) and counts once against `stop_after_denials` (`internal/gateway/server.go:286`).

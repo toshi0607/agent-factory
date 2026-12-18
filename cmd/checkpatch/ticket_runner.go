@@ -168,7 +168,7 @@ func sweepEmulators(label string, stderr io.Writer) {
 	}
 }
 
-func runTicketCovercheck(ctx context.Context, opt options, tree string, input ticketInput, before, after string) error {
+func runTicketCovercheck(ctx context.Context, opt options, tree string, input ticketInput, before, after string, stderr io.Writer) error {
 	// Replay starts one emulator per validated scenario. The successful base
 	// replay supplies the expected count for both runs of the same corpus.
 	data, err := os.ReadFile(before + "-metrics.json")
@@ -180,10 +180,17 @@ func runTicketCovercheck(ctx context.Context, opt options, tree string, input ti
 		report.Scenarios == nil || *report.Scenarios < 0 {
 		return errors.New("invalid before replay metrics")
 	}
-	code, err := runCommand(ctx, io.Discard, io.Discard, opt.covercheck,
+	diagnostics := &boundedBuffer{limit: 1 << 10}
+	code, err := runCommand(ctx, io.Discard, diagnostics, opt.covercheck,
 		"-base", input.baseTree, "-after", tree, "-before-coverdir", before+"-cover",
 		"-after-coverdir", after+"-cover", "-starts", strconv.Itoa(*report.Scenarios),
 		"-out", filepath.Join(opt.work, "unrecorded.json"))
+	// Forward only covercheck's own fixed lines, never a runtime trace.
+	for line := range strings.Lines(diagnostics.buf.String()) {
+		if strings.HasPrefix(line, "covercheck: ") && strings.HasSuffix(line, "\n") {
+			_, _ = io.WriteString(stderr, line)
+		}
+	}
 	if err != nil || (code != 0 && code != 3) {
 		return errors.New("ticket covercheck failed to run")
 	}
@@ -196,13 +203,13 @@ const maxGateStderr = 4 << 10
 // boundedBuffer keeps the first limit bytes and discards the rest without
 // failing the write, so the child process never sees a closed pipe.
 type boundedBuffer struct {
-	bytes.Buffer
+	buf   bytes.Buffer
 	limit int
 }
 
 func (b *boundedBuffer) Write(data []byte) (int, error) {
-	if room := b.limit - b.Len(); room > 0 {
-		b.Buffer.Write(data[:min(len(data), room)])
+	if room := b.limit - b.buf.Len(); room > 0 {
+		b.buf.Write(data[:min(len(data), room)])
 	}
 	return len(data), nil
 }
@@ -221,7 +228,7 @@ func runTicketGate(ctx context.Context, opt options, tree string, input ticketIn
 		"-metrics-file", metrics, "-work-id", opt.workID, "-base-commit", input.manifest.BaseCommit,
 		"-now", opt.now, "-out", path)
 	if err != nil || (code != 0 && code != 3) {
-		if line := strings.TrimSuffix(stderr.String(), "\n"); err == nil && gatemsg.Known(line) {
+		if line := strings.TrimSuffix(stderr.buf.String(), "\n"); err == nil && gatemsg.Known(line) {
 			return 2, fmt.Errorf("ticket gate failed: %s", line)
 		}
 		return 2, fmt.Errorf("ticket gate failed to run")

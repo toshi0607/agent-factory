@@ -20,24 +20,23 @@ type options struct {
 }
 
 var (
-	errInput    = errors.New("invalid input")
-	errBase     = errors.New("cannot read base tree")
-	errRejected = errors.New("coverage check rejected the patch")
+	errInput         = errors.New("invalid input")
+	errBase          = errors.New("base tree unreadable")
+	errBeforeInvalid = errors.New("before coverage invalid")
+	errBeforeProfile = errors.New("before profile unreadable")
 )
 
 func main() { os.Exit(run(os.Args[1:], os.Stderr)) }
 
 func run(args []string, stderr io.Writer) int {
-	if err := check(args); errors.Is(err, errRejected) {
-		return 3
-	} else if err != nil {
-		fmt.Fprintln(stderr, "covercheck: tool error")
-		return 2
+	code, diagnostic := check(args)
+	if diagnostic != "" {
+		fmt.Fprintln(stderr, "covercheck:", diagnostic)
 	}
-	return 0
+	return code
 }
 
-func check(args []string) error {
+func check(args []string) (int, string) {
 	var opts options
 	flags := flag.NewFlagSet("covercheck", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -50,53 +49,69 @@ func check(args []string) error {
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 ||
 		opts.base == "" || opts.after == "" || opts.beforeCover == "" || opts.afterCover == "" ||
 		opts.out == "" || opts.starts < 0 {
-		return errInput
+		return 2, "tool error: invalid arguments"
 	}
 	result, err := evaluate(opts)
-	if err != nil {
-		return err
+	afterIncomplete, ok := errors.AsType[incompleteAfterCoverage](err)
+	if err != nil && !ok {
+		return 2, "tool error: " + err.Error()
 	}
 	if err := delivery.WriteAtomic(opts.out, func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(result)
 	}); err != nil {
-		return err
+		return 2, "tool error: result not written"
+	}
+	if ok {
+		return 3, afterIncomplete.Error()
 	}
 	if !result.Complete || len(result.Violations) != 0 {
-		return errRejected
+		return 3, ""
 	}
-	return nil
+	return 0, ""
+}
+
+type incompleteAfterCoverage coverageCounts
+
+func (e incompleteAfterCoverage) Error() string {
+	return "after coverage incomplete " + coverageCounts(e).String()
 }
 
 func evaluate(opts options) (coverreport.Result, error) {
 	incomplete := coverreport.Result{Violations: []coverreport.Violation{}}
 	base, err := os.OpenRoot(opts.base)
 	if err != nil {
-		return incomplete, err
+		return incomplete, errBase
 	}
 	defer base.Close()
 	baseModule, err := readModule(base)
 	if err != nil {
-		return incomplete, err
+		return incomplete, errBase
 	}
 	// Use host scratch space independently of the invocation directory and TMPDIR.
 	scratch, err := os.MkdirTemp("/tmp", "covercheck-")
 	if err != nil {
-		return incomplete, err
+		return incomplete, errBeforeProfile
 	}
 	defer os.RemoveAll(scratch)
 	beforeCover := filepath.Join(scratch, "before")
-	complete, err := stageCoverage(opts.beforeCover, beforeCover, opts.starts)
-	if err != nil || !complete {
-		return incomplete, errInput
+	counts, err := stageCoverage(opts.beforeCover, beforeCover, opts.starts)
+	if err != nil {
+		return incomplete, errBeforeInvalid
+	}
+	if !counts.complete() {
+		return incomplete, fmt.Errorf("before coverage incomplete %s", counts)
 	}
 	before, err := readProfile(scratch, beforeCover, baseModule)
+	if errors.Is(err, errProfileText) {
+		return incomplete, errBeforeInvalid
+	}
 	if err != nil {
-		return incomplete, err
+		return incomplete, errBeforeProfile
 	}
 	for _, blocks := range before {
 		for _, b := range blocks {
 			if !b.valid() {
-				return incomplete, errInput
+				return incomplete, errBeforeInvalid
 			}
 		}
 	}
@@ -110,9 +125,12 @@ func evaluate(opts options) (coverreport.Result, error) {
 		return incomplete, nil
 	}
 	afterCover := filepath.Join(scratch, "after")
-	complete, err = stageCoverage(opts.afterCover, afterCover, opts.starts)
-	if err != nil || !complete {
+	counts, err = stageCoverage(opts.afterCover, afterCover, opts.starts)
+	if err != nil {
 		return incomplete, nil
+	}
+	if !counts.complete() {
+		return incomplete, incompleteAfterCoverage(counts)
 	}
 	profile, err := readProfile(scratch, afterCover, module)
 	if err != nil && !errors.Is(err, errProfileText) {
@@ -123,7 +141,7 @@ func evaluate(opts options) (coverreport.Result, error) {
 	result := coverreport.Result{Complete: true, CheckedBlocks: new(0), Violations: []coverreport.Violation{}}
 	if err := checkSources(scratch, base, after, module, profile, &result); err != nil {
 		if errors.Is(err, errBase) {
-			return incomplete, err
+			return incomplete, errBase
 		}
 		return incomplete, nil
 	}
