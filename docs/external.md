@@ -72,7 +72,7 @@ set with `corpus check -min-per-rpc 0` before starting the gateway. It reports t
 violation count.
 
 `gateway reserve -job-budget record_job_calls` reserves 1,000 reads and 1,000
-writes against the monthly limits of 6,000 reads and 6,000 writes. If the
+writes against the monthly limits of 12,000 reads and 12,000 writes. If the
 monthly budget is exhausted, record mode skips recording and fails the workflow
 after the audit job finishes. The audit still records `external=success`, so
 the budget skip does not set the stop flag.
