@@ -170,7 +170,7 @@ roles:
 			decode(t, request, &got)
 			var want map[string]any
 			decode(t, []byte(fmt.Sprintf(`{
- "role":"fixer","model":"claude-opus-5-5","system_prompt":%s,
+ "role":"fixer","model":"claude-opus-5-6","system_prompt":%s,
  "user_message":"Set up with: bash /factory/delivery/setup.sh\nThe task is in: /factory/delivery/task.md\nWhen you are done, run: bash /factory/delivery/finish.sh\nThen reply DONE.",
  "budget_cents":299,"minutes":25,
  "prices":{"input":400,"output":2000,"cache_write_5m":500,"cache_write_1h":800,"cache_read":20},
