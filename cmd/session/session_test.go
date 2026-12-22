@@ -568,11 +568,11 @@ func TestStart(t *testing.T) {
 		overrides    []string
 		cents, mins  int
 	}{
-		{"policy defaults", "", "fixer", "claude-opus-5-5", nil, 300, 30},
+		{"policy defaults", "", "fixer", "claude-opus-5-6", nil, 300, 30},
 		{"probe with overrides", "", "probe", "claude-haiku-5-5", []string{"-budget-cents", "25", "-minutes", "3"}, 25, 3},
-		{"unconfirmed agent tools", "agent", "fixer", "claude-opus-5-5", nil, 300, 30},
-		{"upload failure", "upload", "fixer", "claude-opus-5-5", nil, 300, 30},
-		{"message failure", "message", "fixer", "claude-opus-5-5", nil, 300, 30},
+		{"unconfirmed agent tools", "agent", "fixer", "claude-opus-5-6", nil, 300, 30},
+		{"upload failure", "upload", "fixer", "claude-opus-5-6", nil, 300, 30},
+		{"message failure", "message", "fixer", "claude-opus-5-6", nil, 300, 30},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			statePath := filepath.Join(t.TempDir(), "state.json")

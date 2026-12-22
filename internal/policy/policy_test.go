@@ -64,7 +64,7 @@ roles:
 		t.Fatal(err)
 	}
 	want := Prices{Input: 400, Output: 2000, CacheWrite5m: 500, CacheWrite1h: 800, CacheRead: 20}
-	if prices := p.Pricing["claude-opus-5-5"]; prices != want || len(p.Pricing) != 2 {
+	if prices := p.Pricing["claude-opus-5-6"]; prices != want || len(p.Pricing) != 2 {
 		t.Fatalf("unexpected pricing: %+v", p.Pricing)
 	}
 	if entries := p.Egress["content"].PathRules; len(entries) != 1 || entries[0].Host != "proxy.example.invalid" ||
