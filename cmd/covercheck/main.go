@@ -90,7 +90,7 @@ func evaluate(opts options) (coverreport.Result, error) {
 	// Use host scratch space independently of the invocation directory and TMPDIR.
 	scratch, err := os.MkdirTemp("/tmp", "covercheck-")
 	if err != nil {
-		return incomplete, errBeforeProfile
+		return incomplete, errors.New("scratch directory unavailable")
 	}
 	defer os.RemoveAll(scratch)
 	beforeCover := filepath.Join(scratch, "before")

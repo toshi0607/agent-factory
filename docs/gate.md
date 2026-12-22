@@ -174,7 +174,7 @@ stderr to its own stderr.
 | Exit | Cause | Result |
 | --- | --- | --- |
 | `0` | The check completed with no violations. | Complete report. |
-| `2` | Invalid flags, unreadable base tree, incomplete or unconvertible before coverage (including failure to run the Go tool), or failure to write the result. | No result written. |
+| `2` | Invalid flags, unreadable base tree, scratch directory unavailable, incomplete or unconvertible before coverage (including failure to run the Go tool), or failure to write the result. | No result written. |
 | `3` | After coverage is incomplete, oversized, malformed, or unconvertible, after source is unreadable, oversized, or unparsable, or an in-scope profile row has no matching source or has out-of-range coordinates. | `{"complete":false,"violations":[]}` |
 | `3` | The check completed with violations. | Complete report with violation locations. |
 
@@ -206,6 +206,12 @@ walks the handler directory recursively.
   follow rule R's expression rules, and `Unlock` and `RUnlock` take no
   arguments. Both rules require a resolved same-package lock method to
   have at least one coverage block and to have executed every block in its body.
+  Exactly one type in the package must declare that method name.
+  With imports unloaded, an unresolved lock call requires an explicit
+  `pkg.Type` or `*pkg.Type` on the receiver's variable, field, or embedded
+  field that promotes the method. This also admits explicitly typed imported
+  interfaces such as `sync.Locker`, since the check cannot distinguish them
+  from concrete imported types.
 - **R** allows return statements and calls to release locks with `Unlock`
   or `RUnlock`. Return values and helper arguments may use identifiers,
   field selectors, address-of, the literals `""` and `0`, empty composite

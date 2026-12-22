@@ -252,28 +252,35 @@ func `+tc.name+`(b bool, p *handler, e external, helper func(*handler) int) any 
 func TestUnlock(t *testing.T) {
 	const file = "services/fixture/handler.go"
 	for _, tc := range []struct {
-		name, receiver string
-		count          uint64
-		allowed        bool
+		name, setup, receiver string
+		count                 uint64
+		allowed               bool
 	}{
-		{"unexecuted method", "p.local", 0, false},
-		{"executed method", "p.local", 1, true},
-		{"interface method", "p.iface", 1, false},
-		{"mutex field", "p.mu", 0, true},
-		{"rwmutex field", "p.rw", 0, true},
-		{"embedded mutex", "p", 0, true},
+		{"unexecuted method", "", "p.local", 0, false},
+		{"executed method", "", "p.local", 1, true},
+		{"interface method", "", "p.iface", 1, false},
+		{"inferred local", "l := slices.Clone(locks)[0]", "l", 0, false},
+		{"mutex field", "", "p.mu", 0, true},
+		{"rwmutex field", "", "p.rw", 0, true},
+		{"pointer field", "", "p.nested.ptr", 0, true},
+		{"embedded mutex", "", "p", 0, true},
+		{"embedded pointer", "", "p.nested", 0, true},
+		{"explicit local", "var l sync.Mutex", "l", 0, true},
+		{"explicit parameter", "", "param", 0, true},
+		{"imported interface", "", "p.locker", 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pkg := newSourcePackage()
 			pkg.sources = []sourceFile{{file, []byte(`package fixture
-import "sync"
+import ("sync"; "slices")
 type localLock struct{}
 func (*localLock) Unlock() {
  println("unlock")
 }
 type lock interface{ Unlock() }
-type handler struct { sync.Mutex; mu sync.Mutex; rw sync.RWMutex; local localLock; iface lock }
-func handle(p *handler) {
+type handler struct { sync.Mutex; mu sync.Mutex; rw sync.RWMutex; local localLock; iface lock; locker sync.Locker; nested struct { *sync.Mutex; ptr *sync.RWMutex } }
+func handle(p *handler, param *sync.Mutex, locks []localLock) {
+ ` + tc.setup + `
  ` + tc.receiver + `.Unlock()
  return
 }
@@ -283,8 +290,8 @@ func handle(p *handler) {
 			}
 			source := pkg.parsed[file]
 			profile := map[string][]block{file: {{blockRange{position{4, 28}, position{6, 2}}, tc.count}}}
-			start, end := source.pos.LineStart(10), source.pos.LineStart(12)
-			added := source.addedCode([]lineRange{{10, 11}})
+			start, end := source.pos.LineStart(11), source.pos.LineStart(13)
+			added := source.addedCode([]lineRange{{11, 12}})
 			if got := source.allowed(pkg, fixtureModule, profile, added, start, end); got != tc.allowed {
 				t.Fatalf("allowed = %t, want %t", got, tc.allowed)
 			}

@@ -518,7 +518,7 @@ func (g *generator) selectCandidates(gated []*candidate, existing map[string]boo
 
 	prefixes := make(map[string]string)
 	for name := range existing {
-		if _, slug, _ := strings.Cut(name, "/"); strings.HasPrefix(slug, "m-") && len(slug) >= 14 {
+		if _, slug, _ := strings.Cut(name, "/"); generatedSlug.MatchString(slug) {
 			prefixes[slug[2:14]] = name
 		}
 	}

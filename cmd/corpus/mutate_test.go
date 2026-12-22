@@ -208,3 +208,15 @@ cleanup: []
 		t.Fatalf("collision left output: %v", err)
 	}
 }
+
+func TestMutateUnwritableKeyList(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	keys := filepath.Join(dir, "missing", "keys")
+	if _, stderr := runMutate(t, 1, out, keys); stderr != "corpus mutate: could not write the key list\n" {
+		t.Fatalf("stderr = %q", stderr)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("key list failure left output: %v", err)
+	}
+}

@@ -93,6 +93,9 @@ func mutateCommand(flags *flag.FlagSet, args []string) (mutate.Report, error) {
 		return nil
 	})
 	if err != nil {
+		if err := os.RemoveAll(*out); err != nil {
+			return mutate.Report{}, errors.New("could not write the key list or remove generated scenarios")
+		}
 		return mutate.Report{}, errors.New("could not write the key list")
 	}
 	return result.Report, nil

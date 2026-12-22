@@ -208,8 +208,9 @@ func (s parsedSource) allowed(p *sourcePackage, importPath string, profile map[s
 // imported methods, interface dispatch, and function-valued fields. Imports
 // are deliberately left unresolved: the check never loads dependencies.
 type reuseRules struct {
-	info     types.Info
-	executed map[token.Pos]bool
+	info         types.Info
+	executed     map[token.Pos]bool
+	importedType map[token.Pos]bool
 }
 
 func (p *sourcePackage) reuse(pkg, importPath string, profile map[string][]block) reuseRules {
@@ -217,8 +218,9 @@ func (p *sourcePackage) reuse(pkg, importPath string, profile map[string][]block
 		return rules
 	}
 	rules := reuseRules{
-		info:     types.Info{Uses: make(map[*ast.Ident]types.Object), Selections: make(map[*ast.SelectorExpr]*types.Selection)},
-		executed: make(map[token.Pos]bool),
+		info:         types.Info{Uses: make(map[*ast.Ident]types.Object), Selections: make(map[*ast.SelectorExpr]*types.Selection)},
+		executed:     make(map[token.Pos]bool),
+		importedType: make(map[token.Pos]bool),
 	}
 	var files []*ast.File
 	methods := make(map[string]int)
@@ -237,6 +239,7 @@ func (p *sourcePackage) reuse(pkg, importPath string, profile map[string][]block
 	cfg := types.Config{Error: func(error) {}}
 	_, _ = cfg.Check(importPath, p.fset, files, &rules.info)
 	for _, file := range files {
+		rules.recordImportedTypes(file)
 		for _, d := range file.Decls {
 			fn, ok := d.(*ast.FuncDecl)
 			if !ok || fn.Body == nil || (fn.Recv != nil && methods[fn.Name.Name] != 1) {
@@ -250,6 +253,41 @@ func (p *sourcePackage) reuse(pkg, importPath string, profile map[string][]block
 	}
 	p.rules[pkg] = rules
 	return rules
+}
+
+// Record explicit imported types by the position of the variable or field name.
+func (r reuseRules) recordImportedTypes(file *ast.File) {
+	ast.Inspect(file, func(n ast.Node) bool {
+		var names []*ast.Ident
+		var expr ast.Expr
+		switch n := n.(type) {
+		case *ast.ValueSpec:
+			names, expr = n.Names, n.Type
+		case *ast.Field:
+			names, expr = n.Names, n.Type
+		default:
+			return true
+		}
+		expr = ast.Unparen(expr)
+		if ptr, ok := expr.(*ast.StarExpr); ok {
+			expr = ast.Unparen(ptr.X)
+		}
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		id, _ := sel.X.(*ast.Ident)
+		if _, ok := r.info.Uses[id].(*types.PkgName); !ok {
+			return true
+		}
+		if len(names) == 0 {
+			r.importedType[sel.Sel.Pos()] = true
+		}
+		for _, name := range names {
+			r.importedType[name.Pos()] = true
+		}
+		return true
+	})
 }
 
 func fullyExecuted(file *token.File, body *ast.BlockStmt, blocks []block) bool {
@@ -300,11 +338,45 @@ func (r reuseRules) unlock(expr ast.Expr) bool {
 		fn, ok := selection.Obj().(*types.Func)
 		return ok && r.executed[fn.Pos()]
 	}
-	// A method on an imported type (such as sync.Mutex) may be unresolved,
-	// but an imported package's function is not a method.
-	id, _ := ast.Unparen(sel.X).(*ast.Ident)
-	_, packageFunc := r.info.Uses[id].(*types.PkgName)
-	return !packageFunc
+	return r.importedLock(sel.X, sel.Sel.Name)
+}
+
+func (r reuseRules) importedLock(expr ast.Expr, method string) bool {
+	var receiver *types.Var
+	switch e := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		receiver, _ = r.info.Uses[e].(*types.Var)
+	case *ast.SelectorExpr:
+		if selection := r.info.Selections[e]; selection != nil {
+			receiver, _ = selection.Obj().(*types.Var)
+		}
+	}
+	if receiver == nil {
+		return false
+	}
+	if r.importedType[receiver.Pos()] {
+		return true
+	}
+
+	typ := types.Unalias(receiver.Type())
+	if ptr, ok := typ.(*types.Pointer); ok {
+		typ = ptr.Elem()
+	}
+	strct, ok := typ.Underlying().(*types.Struct)
+	if !ok {
+		return false
+	}
+	// A local member or an ambiguous local lookup cannot prove promotion.
+	if obj, index, _ := types.LookupFieldOrMethod(receiver.Type(), true, nil, method); obj != nil || index != nil {
+		return false
+	}
+	for i := 0; i < strct.NumFields(); i++ {
+		field := strct.Field(i)
+		if field.Embedded() && r.importedType[field.Pos()] {
+			return true
+		}
+	}
+	return false
 }
 
 // lockReceiver reports whether expr is built only from identifiers, field
