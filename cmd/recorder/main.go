@@ -42,8 +42,7 @@ type refusal struct {
 	Reason   string `json:"reason"`
 }
 
-// transient identifies a step whose result came from the transport or the
-// gateway rather than from the service.
+// transient identifies a step that got a transient code or no gRPC status.
 type transient struct {
 	Scenario string `json:"scenario"`
 	Step     string `json:"step"`
@@ -51,11 +50,13 @@ type transient struct {
 }
 
 type report struct {
-	Scenarios  int            `json:"scenarios"`
-	Recorded   int            `json:"recorded"`
-	Refused    []refusal      `json:"refused"`
-	Transient  []transient    `json:"transient"`
-	Invalid    []refusal      `json:"invalid"`
+	Scenarios int         `json:"scenarios"`
+	Recorded  int         `json:"recorded"`
+	Refused   []refusal   `json:"refused"`
+	Transient []transient `json:"transient"`
+	Invalid   []refusal   `json:"invalid"`
+	// Abandoned counts the scenarios whose first failure is listed in Transient.
+	Abandoned  int            `json:"abandoned"`
 	Residual   int            `json:"residual"`
 	Swept      int            `json:"swept"`
 	Incomplete bool           `json:"incomplete"`
@@ -175,6 +176,9 @@ func record(ctx context.Context, opts options, stderr io.Writer, policyFile stri
 		if r.stopped {
 			break
 		}
+	}
+	if r.result.Recorded == 0 {
+		r.result.Incomplete = true
 	}
 	if r.result.ReceiverLogsLeft > 0 {
 		fmt.Fprintln(stderr, "recorder: could not delete every receiver log")

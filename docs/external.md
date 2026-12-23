@@ -163,12 +163,30 @@ The recorder report has these lists. Each entry names the scenario and step.
 - `transient`: steps that got `UNAVAILABLE`, `DEADLINE_EXCEEDED`,
   `RESOURCE_EXHAUSTED`, `CANCELLED`, `UNAUTHENTICATED`, `INTERNAL`, or
   `UNKNOWN`, or no gRPC status from the server, with the code only. The
-  recorder sends no credentials, so the last three can only come from the
-  gateway or the transport. The scenario is not recorded and the run is
-  incomplete, but later scenarios still run.
+  scenario is abandoned: its cleanup and sweep still run, it is not recorded,
+  and later scenarios still run.
 - `invalid`: scenarios whose request or result could not be encoded, with a
   fixed reason. Only that scenario is skipped, and the run is not marked
   incomplete.
+
+`abandoned` is the number of scenarios whose first failure is in `transient`,
+which can list several steps of one scenario. A scenario that was refused or
+invalid first is not counted, even if its cleanup is in `transient`. The run tolerates 3 abandoned scenarios, or 2% of the
+loaded scenarios rounded down if that is more, but never all of them. One more
+makes it incomplete, and so does a run that records no scenario at all.
+
+A tolerated status is the result of the gateway's call to the service, but it
+does not prove that the service answered. The gateway's own gRPC client also
+creates `RESOURCE_EXHAUSTED` for a response over 4 MiB, `UNAVAILABLE` for a DNS
+or TLS failure, `DEADLINE_EXCEEDED` at its 30-second limit, and `INTERNAL` for a
+codec error. The recorder cannot tell these from the service's own statuses, so
+the tolerance is the only bound on them. A single scenario makes the run
+incomplete when:
+
+- no gRPC status was received, so the gateway or the connection to it failed
+- the code is `UNAUTHENTICATED`, which points to the gateway's credential,
+  because the recorder sends none
+- the receiver log could not be read
 
 Reconciliation and publication use the original gateway audit. The artifact
 holds `audit-digest.json` with the SHA-256 and line count of that original,
@@ -177,7 +195,7 @@ the artifact also holds the gateway audit and reconciliation result without
 resource names or their digests. For holdout, it holds no per-call audit or reconciliation
 detail: `reconcile.json` has only the outcome and numeric counts. The holdout
 recorder report contains counts only in the artifact, and the job summary
-contains counts for both scenario sets. Holdout scenarios and recordings stay
+contains counts for both scenario sets, including `abandoned`. Holdout scenarios and recordings stay
 out of workflow artifacts. Training recordings are staged for the artifact
 after reconciliation and the residual check.
 

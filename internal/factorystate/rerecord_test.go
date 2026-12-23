@@ -19,20 +19,26 @@ func TestDownloadRecordings(t *testing.T) {
 	const file = "secretmanager/private-case.jsonl"
 	const body = "recording bytes\n"
 	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+	const complete = `{"scenarios":3,"recorded":1,"abandoned":2,"incomplete":false}`
 	for _, tc := range []struct {
 		name, object, hash string
 		size               *int64
 		reads              int
+		report             string
 		wantError          error
 	}{
-		{"valid", prefix + file, hash, new(int64(len(body))), 2, nil},
-		{"legacy", prefix + file, hash, nil, 2, nil},
-		{"wrong hash", prefix + file, strings.Repeat("0", 64), new(int64(len(body))), 2, errFetchRecordings},
-		{"wrong size", prefix + file, hash, new(int64(len(body) + 1)), 2, errFetchRecordings},
-		{"traversal", prefix + "../" + file, hash, nil, 1, errManifest},
-		{"different prefix", "corpus/example/holdout/recordings/pass-1/43-2/" + file, hash, nil, 1, errManifest},
-		{"gateway audit", prefix + GatewayAuditObject, hash, nil, 1, errManifest},
-		{"evidence", prefix + EvidenceAuditObject, hash, nil, 1, errManifest},
+		{"valid", prefix + file, hash, new(int64(len(body))), 2, complete, nil},
+		{"legacy", prefix + file, hash, nil, 2, complete, nil},
+		{"wrong hash", prefix + file, strings.Repeat("0", 64), new(int64(len(body))), 2, complete, errFetchRecordings},
+		{"wrong size", prefix + file, hash, new(int64(len(body) + 1)), 2, complete, errFetchRecordings},
+		{"traversal", prefix + "../" + file, hash, nil, 1, complete, errManifest},
+		{"different prefix", "corpus/example/holdout/recordings/pass-1/43-2/" + file, hash, nil, 1, complete, errManifest},
+		{"gateway audit", prefix + GatewayAuditObject, hash, nil, 1, complete, errManifest},
+		{"evidence", prefix + EvidenceAuditObject, hash, nil, 1, complete, errManifest},
+		{"incomplete pass", prefix + file, hash, nil, 1, `{"scenarios":1,"recorded":1,"incomplete":true}`, errIncompletePass},
+		{"wrong recorded count", prefix + file, hash, nil, 1, `{"scenarios":3,"recorded":2,"incomplete":false}`, errManifest},
+		{"abandoned over the missing count", prefix + file, hash, nil, 1, `{"scenarios":2,"recorded":1,"abandoned":2,"incomplete":false}`, errManifest},
+		{"unknown completeness", prefix + file, hash, nil, 1, `{"scenarios":1,"recorded":1}`, errManifest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newFake(t)
@@ -40,7 +46,7 @@ func TestDownloadRecordings(t *testing.T) {
 			manifest, err := json.Marshal(recordingManifest{
 				Objects:      []corpusObject{{tc.object, tc.hash, tc.size}},
 				GatewayAudit: corpusObject{Name: prefix + GatewayAuditObject, SHA256: hash},
-				Report:       json.RawMessage(`{"recorded":1}`),
+				Report:       json.RawMessage(tc.report),
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -63,6 +69,9 @@ func TestDownloadRecordings(t *testing.T) {
 				got, err := os.ReadFile(filepath.Join(dir, file))
 				if err != nil || string(got) != body {
 					t.Fatalf("recording = %q, %v", got, err)
+				}
+				if counts, err := ReadPassCounts(dir); err != nil || counts != (PassCounts{3, 2}) {
+					t.Fatalf("counts = %+v, %v", counts, err)
 				}
 				if err := store.DownloadRecordings(t.Context(), "example", "holdout", "1", "42-3", dir); !errors.Is(err, errWriteRecordings) {
 					t.Fatalf("existing target accepted: %v", err)

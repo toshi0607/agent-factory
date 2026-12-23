@@ -233,7 +233,7 @@ func TestRecorderReceiverFailures(t *testing.T) {
 			func(r report) bool { return r.Recorded == 1 && r.ReceiverLogsLeft == 1 && !r.Incomplete }, "Delete"},
 		{"log unreadable after the task", true, func(f *fakeReceiver) { f.readErr = status.Error(codes.Unavailable, "down") }, 1,
 			func(r report) bool {
-				return r.Recorded == 0 && slices.Equal(r.Transient, []transient{{"cloudtasks/deliver", "deliveries", "UNAVAILABLE"}})
+				return r.Recorded == 0 && r.Incomplete && r.Abandoned == 1 && slices.Equal(r.Transient, []transient{{"cloudtasks/deliver", "deliveries", "UNAVAILABLE"}})
 			}, "Delete"},
 		{"unexpected address", true, func(f *fakeReceiver) { f.base = "https://receiver.example:8443" }, 1,
 			func(r report) bool {

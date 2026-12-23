@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -16,6 +18,7 @@ import (
 var (
 	recordingRun       = regexp.MustCompile(`^[0-9]+-[0-9]+$`)
 	errManifest        = errors.New("invalid recording manifest")
+	errIncompletePass  = errors.New("the recording pass is incomplete")
 	errFetchRecordings = errors.New("could not read and verify recordings")
 	errWriteRecordings = errors.New("could not write recordings to a new directory")
 	errPublishBaseline = errors.New("could not publish holdout baseline")
@@ -25,7 +28,47 @@ func recordingRunPrefix(name, set, pass, run string) string {
 	return "corpus/" + name + "/" + set + "/recordings/pass-" + pass + "/" + run + "/"
 }
 
-// DownloadRecordings reads the manifest and only its verified recording objects.
+// PassCountsFile holds the PassCounts of a downloaded pass, next to its recordings.
+const PassCountsFile = "pass.json"
+
+// PassCounts are the recorder's counts that tell which missing recordings it
+// accounted for. They contain no scenario names.
+type PassCounts struct {
+	Scenarios int `json:"scenarios"`
+	Abandoned int `json:"abandoned"`
+}
+
+// ReadPassCounts reads the counts that DownloadRecordings wrote to dir.
+func ReadPassCounts(dir string) (PassCounts, error) {
+	var counts PassCounts
+	data, ok := readHoldoutData(filepath.Join(dir, PassCountsFile), maxRerecordMetricSize)
+	if !ok || !decodeHoldoutFields(data, map[string]any{"scenarios": &counts.Scenarios, "abandoned": &counts.Abandoned}) {
+		return PassCounts{}, errors.New("could not read the recorder counts of a pass")
+	}
+	return counts, nil
+}
+
+// passCounts checks the report of a pass. Reports from before the abandoned
+// count existed cannot account for a missing recording.
+func passCounts(data []byte, recordings int) (PassCounts, error) {
+	var report struct {
+		Scenarios  *int  `json:"scenarios"`
+		Recorded   *int  `json:"recorded"`
+		Abandoned  int   `json:"abandoned"`
+		Incomplete *bool `json:"incomplete"`
+	}
+	if decodeObject(data, &report) != nil || report.Incomplete == nil || report.Scenarios == nil || report.Recorded == nil ||
+		*report.Recorded != recordings || report.Abandoned < 0 || report.Abandoned > *report.Scenarios-recordings {
+		return PassCounts{}, errManifest
+	}
+	if *report.Incomplete {
+		return PassCounts{}, errIncompletePass
+	}
+	return PassCounts{*report.Scenarios, report.Abandoned}, nil
+}
+
+// DownloadRecordings reads the manifest and only its verified recording
+// objects. It rejects an incomplete pass and writes the PassCounts of others.
 func (s *Store) DownloadRecordings(ctx context.Context, name, set, pass, run, dir string) error {
 	if !corpusName.MatchString(name) || (set != "training" && set != "holdout") ||
 		(pass != "1" && pass != "2") || !recordingRun.MatchString(run) {
@@ -42,6 +85,10 @@ func (s *Store) DownloadRecordings(ctx context.Context, name, set, pass, run, di
 	var manifest recordingManifest
 	if decodeObject(data, &manifest) != nil || manifest.Objects == nil || len(manifest.Objects) > maxHoldoutFiles {
 		return errManifest
+	}
+	counts, err := passCounts(manifest.Report, len(manifest.Objects))
+	if err != nil {
+		return err
 	}
 	files := make(map[string]bool, len(manifest.Objects))
 	for _, file := range manifest.Objects {
@@ -76,6 +123,9 @@ func (s *Store) DownloadRecordings(ctx context.Context, name, set, pass, run, di
 		if root.MkdirAll(path.Dir(relative), 0o700) != nil || root.WriteFile(relative, data, 0o600) != nil {
 			return errWriteRecordings
 		}
+	}
+	if data, err = json.Marshal(counts); err != nil || root.WriteFile(PassCountsFile, data, 0o600) != nil {
+		return errWriteRecordings
 	}
 	complete = true
 	return nil

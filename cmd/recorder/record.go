@@ -32,7 +32,7 @@ import (
 var (
 	errResidual  = errors.New("residual identifier")
 	errRefused   = errors.New("scenario refused")
-	errTransient = errors.New("transport or gateway failure")
+	errTransient = errors.New("transient failure")
 	errInvalid   = errors.New("scenario request or result could not be encoded")
 	errStopped   = errors.New("run stopped")
 
@@ -42,13 +42,37 @@ var (
 	cleanupLimit = 60 * time.Second
 )
 
-// These codes describe the transport, the gateway, or quota rather than the
-// behavior under test, so a scenario that receives one is not recorded. The
-// recorder sends no credentials, so UNAUTHENTICATED, INTERNAL, and UNKNOWN can
-// only come from the gateway or the transport.
+// A scenario that receives one of these codes is abandoned: it is not recorded,
+// because they describe quota, an outage, or the path to the service rather
+// than the behavior under test.
+//
+// The gateway marks its own refusals with "gateway refused:", and refused
+// handles those first. Without that prefix, a status that the recorder received
+// is the result of the gateway's call to the service, but it does not prove
+// that the service answered. The gateway's gRPC client also creates statuses:
+// RESOURCE_EXHAUSTED for a response over 4 MiB, UNAVAILABLE for a DNS or TLS
+// failure, DEADLINE_EXCEEDED at the gateway's 30-second limit, and INTERNAL for
+// a codec error. The recorder cannot tell these from the service's own, so it
+// tolerates both, and abandonedTolerance is the only bound on them.
+//
+// Two cases make the run incomplete at once. If no status was received, the
+// gateway or the connection to it failed. UNAUTHENTICATED points to the
+// gateway's credential, since the recorder sends none.
 var transientCodes = map[codes.Code]bool{
 	codes.Unavailable: true, codes.DeadlineExceeded: true, codes.ResourceExhausted: true, codes.Canceled: true,
 	codes.Unauthenticated: true, codes.Internal: true, codes.Unknown: true,
+}
+
+// A run tolerates abandonedMinimum abandoned scenarios, or abandonedPercent of
+// the loaded scenarios if that is more, but never all of them. One more makes
+// the run incomplete.
+const (
+	abandonedMinimum = 3
+	abandonedPercent = 2
+)
+
+func abandonedTolerance(scenarios int) int {
+	return min(max(abandonedMinimum, scenarios*abandonedPercent/100), max(scenarios-1, 0))
 }
 
 const (
@@ -93,6 +117,7 @@ func (r *recorder) recordScenario(ctx context.Context, s scenario.Scenario) {
 		restore, err := r.openReceiver(ctx, s.Name)
 		defer restore()
 		if err != nil {
+			r.countAbandoned(err)
 			return
 		}
 	}
@@ -110,6 +135,7 @@ func (r *recorder) recordScenario(ctx context.Context, s scenario.Scenario) {
 		}
 		return r.runScenario(ctx, s, writer)
 	})
+	r.countAbandoned(err)
 	switch {
 	case err == nil:
 		r.result.Recorded++
@@ -118,6 +144,19 @@ func (r *recorder) recordScenario(ctx context.Context, s scenario.Scenario) {
 	case errors.Is(err, errRefused), errors.Is(err, errTransient), errors.Is(err, errInvalid), errors.Is(err, errStopped):
 	default:
 		r.stop()
+	}
+}
+
+// countAbandoned takes the scenario's first failure. A scenario that was refused
+// or invalid before its cleanup got a transient code is not abandoned, because
+// re-recording must not accept its missing recording.
+func (r *recorder) countAbandoned(err error) {
+	if !errors.Is(err, errTransient) {
+		return
+	}
+	r.result.Abandoned++
+	if r.result.Abandoned > abandonedTolerance(r.result.Scenarios) {
+		r.result.Incomplete = true
 	}
 }
 
@@ -257,7 +296,9 @@ func (r *recorder) execute(ctx context.Context, name string, step scenario.Step,
 		return line, errRefused
 	}
 	if err != nil && (!received || transientCodes[status.Code(err)]) {
-		r.result.Incomplete = true
+		if !received || status.Code(err) == codes.Unauthenticated {
+			r.result.Incomplete = true
+		}
 		r.result.Transient = append(r.result.Transient, transient{
 			r.safe(name), r.safe(step.ID), rpccode.Code(status.Code(err)).String(),
 		})

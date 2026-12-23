@@ -1603,13 +1603,13 @@ printf '0\n' > "$dir/uploaded.json"
 if ! jq -es '
   def count: type == "number" and . >= 0 and floor == .;
   select(length == 1) | .[0] |
-  select((.scenarios | count) and (.recorded | count) and (.residual | count) and
+  select((.scenarios | count) and (.recorded | count) and (.abandoned | count) and (.residual | count) and
          (.swept | count) and (.incomplete | type == "boolean") and (.refused | type == "array") and
          (.transient | type == "array") and (.invalid | type == "array")) |
-  {scenarios, recorded, residual, swept, incomplete, refused: (.refused | length),
+  {scenarios, recorded, abandoned, residual, swept, incomplete, refused: (.refused | length),
    transient: (.transient | length), invalid: (.invalid | length)}
 ' "$private/report.json" > "$private/counts.json" 2>/dev/null; then
-  printf '%s\n' '{"recorded":0,"refused":0,"transient":0,"invalid":0,"residual":0,"swept":0,"incomplete":true}' > "$dir/client.json"
+  printf '%s\n' '{"recorded":0,"abandoned":0,"refused":0,"transient":0,"invalid":0,"residual":0,"swept":0,"incomplete":true}' > "$dir/client.json"
   printf 'Recorder report unavailable\n' >&2
   exit 1
 fi
@@ -1654,6 +1654,7 @@ if [[ "$MODE" == record ]]; then
   {
     printf '### P0 external recordings\n\n'
     count 'recorded' client.json '.recorded'
+    count 'abandoned' client.json '.abandoned'
     count 'refused' client.json '.refused | if type == "array" then length else . end'
     count 'transient' client.json '.transient | if type == "array" then length else . end'
     count 'invalid' client.json '.invalid | if type == "array" then length else . end'

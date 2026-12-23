@@ -50,21 +50,22 @@ func double(aDir, bDir, file string) (doubleReport, error) {
 	if err != nil {
 		return doubleReport{}, err
 	}
-	names := slices.Sorted(maps.Keys(a))
-	for _, name := range names {
-		if _, ok := b[name]; !ok {
-			return doubleReport{}, fmt.Errorf("pass 2 is missing %s", name)
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(b)) {
-		if _, ok := a[name]; !ok {
-			return doubleReport{}, fmt.Errorf("pass 1 is missing %s", name)
-		}
-	}
+	all := maps.Clone(a)
+	maps.Copy(all, b)
+	names := slices.Sorted(maps.Keys(all))
 	report := doubleReport{Scenarios: len(names), Unstable: []instability{}}
 	for _, name := range names {
-		x, y := a[name], b[name]
+		x, hasFirst := a[name]
+		y, hasSecond := b[name]
 		report.Steps += max(len(x.steps), len(y.steps))
+		if !hasFirst || !hasSecond {
+			reason := "recording missing in pass 1"
+			if hasFirst {
+				reason = "recording missing in pass 2"
+			}
+			report.Unstable = append(report.Unstable, instability{Scenario: name, Diffs: []compare.Diff{}, Reason: reason})
+			continue
+		}
 		matching, difference := compareScenario(x, y, p.Compare)
 		report.MatchingSteps += matching
 		if difference == nil {

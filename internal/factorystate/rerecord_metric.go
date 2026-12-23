@@ -18,20 +18,24 @@ var errRerecordMetric = errors.New("invalid re-recording metric")
 type RerecordCounts struct {
 	Scenarios     int `json:"scenarios"`
 	ExcludedCount int `json:"excluded_count"`
-	Steps         int `json:"steps"`
-	ChangedSteps  int `json:"changed_steps"`
-	NewSteps      int `json:"new_steps"`
+	// CarriedOverCount counts scenarios that a pass did not record and that
+	// keep their previous recording. They are not in ExcludedCount.
+	CarriedOverCount int `json:"carried_over_count"`
+	Steps            int `json:"steps"`
+	ChangedSteps     int `json:"changed_steps"`
+	NewSteps         int `json:"new_steps"`
 }
 
 func (c *RerecordCounts) fields() map[string]any {
 	return map[string]any{
-		"scenarios": &c.Scenarios, "excluded_count": &c.ExcludedCount, "steps": &c.Steps,
+		"scenarios": &c.Scenarios, "excluded_count": &c.ExcludedCount, "carried_over_count": &c.CarriedOverCount, "steps": &c.Steps,
 		"changed_steps": &c.ChangedSteps, "new_steps": &c.NewSteps,
 	}
 }
 
 func (c RerecordCounts) valid() bool {
 	return c.Scenarios >= 0 && c.ExcludedCount >= 0 && c.ExcludedCount <= c.Scenarios &&
+		c.CarriedOverCount >= 0 && c.CarriedOverCount <= c.Scenarios-c.ExcludedCount &&
 		c.Steps >= 0 && c.ChangedSteps >= 0 && c.ChangedSteps <= c.Steps &&
 		c.NewSteps >= 0 && c.NewSteps <= c.Steps-c.ChangedSteps &&
 		(c.Scenarios > c.ExcludedCount || c.Steps == 0)

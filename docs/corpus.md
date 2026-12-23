@@ -157,9 +157,11 @@ object keys. Readers reject unknown fields.
 
 A recording contains only results that the service returned. The recorder
 writes no file for a scenario when a step or cleanup step gets
-`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, or `CANCELLED`, or
-fails without a gRPC status from the server, such as at the recorder's own
-call timeout. See [External-call stage](external.md#record-mode) for the
+`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `CANCELLED`,
+`UNAUTHENTICATED`, `INTERNAL`, or `UNKNOWN`, or fails without a gRPC status
+from the server, such as at the recorder's own call timeout. A complete pass
+can therefore lack a few scenarios. See
+[External-call stage](external.md#record-mode) for the tolerance and the
 report fields.
 
 Redaction replaces configured originals in JSON strings. The default
@@ -200,7 +202,9 @@ corpus mutate -scenarios <training-dir> -policy <file> -out <new-dir> -max <n> \
   prints the file count as JSON.
 - `double` pairs scenarios and reports the first difference per unstable
   scenario, with at most five field diffs. It counts the matching prefix
-  of steps against the longer recording in each pair. The match rate is
+  of steps against the longer recording in each pair. A scenario with a
+  recording in only one pass is unstable and none of its steps match. The
+  match rate is
   zero when there are no steps. Only tool errors exit 1.
 
 `double` compares responses, gRPC status codes, messages, and details.
@@ -330,18 +334,36 @@ it object get on `training/recordings/`, `holdout/recordings/`,
 
 The workflow reads only recordings listed in the four manifests. It verifies
 each SHA-256 and checks the byte count when the manifest includes one.
-Each scenario must have a recording from both passes. The workflow
-excludes scenarios whose passes differ under the `corpus double`
-comparison rules and fails if either set has no retained scenarios. For
+It rejects a pass whose recorder report is incomplete.
+
+A pass can lack a recording only for scenarios that its recorder abandoned.
+The pass must have run as many scenarios as the current set has, and at most
+`abandoned` of them can lack a recording. Otherwise the workflow fails, for
+example after a refused or invalid scenario or when a scenario was added after
+the pass. `corpus fetch-recordings` writes the two counts to `pass.json` next
+to the recordings.
+
+A scenario that either pass lacks keeps its previous recording in the new
+training or holdout baseline and is counted in `carried_over_count`. The ticket
+replay therefore still covers it, and its open ticket closes only if the
+emulator now matches that recording. If there is no previous recording, or the
+scenario has changed since, the scenario is excluded.
+
+The workflow also excludes scenarios whose passes differ under the
+`corpus double` comparison rules, even if the previous baseline had them.
+`excluded_count` counts both kinds of exclusion. The workflow fails if either
+set has no scenario with a new recording. For
 the retained scenarios it compares pass 1 against the old recordings,
 using step IDs and a fresh comparison session for each scenario. Steps in
 a scenario with no old recording count as new. The counts cover all
 scenarios considered and all steps, including cleanup, of the retained
-recordings. The training report also lists excluded scenario names and
+recordings. Steps of carried over recordings count only in `steps`. The training
+report also lists excluded scenario names and
 changed step IDs and RPCs. The holdout report contains only the mode and
 counts.
 
-The workflow publishes the entire retained holdout pass 1 under
+The workflow publishes the retained holdout pass 1 and the carried over
+recordings under
 `corpus/<corpus_name>/holdout/baseline/<date>/`, with `INDEX.json` written
 last. `corpus publish-baseline` rejects directories with zero recordings.
 The workflow replays both the old and new training recordings against the
@@ -349,7 +371,7 @@ product emulator and regenerates open `recording-diff` tickets from the
 new replay. The old replay can report tool errors, provided it writes
 a valid summary with integer step counts. A single product commit replaces
 the training recordings with the retained
-pass 1, updates the tickets, appends `metrics/rerecord.jsonl`, sets
+pass 1 and the carried over recordings, updates the tickets, appends `metrics/rerecord.jsonl`, sets
 `corpus/HOLDOUT_BASELINE` to the new date, and saves the training report in
 `metrics/rerecord/<YYYY-MM-DD>.json`. The report must be a regular JSON file
 of at most 1 MiB with `mode` set to `training`.

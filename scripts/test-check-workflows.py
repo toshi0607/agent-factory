@@ -555,7 +555,7 @@ case "$1" in
     rerecord)
         phase=compare
         [[ "$2" == -mode && "$3" == holdout ]]
-        printf '{"mode":"holdout","scenarios":1,"excluded_count":0,"steps":1,"changed_steps":0,"new_steps":0}\n' > "${!#}"
+        printf '{"mode":"holdout","scenarios":1,"excluded_count":0,"carried_over_count":0,"steps":1,"changed_steps":0,"new_steps":0}\n' > "${!#}"
         ;;
     publish-baseline) phase=publish ;;
     pack-rerecord) touch "${!#}"; exit 0 ;;
@@ -856,7 +856,7 @@ git() {
     (recordings / "secretmanager").mkdir()
     (recordings / "secretmanager/case-one.jsonl").write_text("recording")
     private_report = {
-        "scenarios": 2, "recorded": 1, "refused": [{"scenario": "private-case", "step": "private-step", "reason": "private-reason"}],
+        "scenarios": 2, "recorded": 1, "abandoned": 1, "refused": [{"scenario": "private-case", "step": "private-step", "reason": "private-reason"}],
         "transient": [{"scenario": "private-case", "step": "private-step", "code": "UNAVAILABLE"}], "invalid": [],
         "residual": 0, "swept": 1, "incomplete": True, "calls": {"sm-read": 12},
     }
@@ -890,13 +890,14 @@ printf '2\n'
         step(publish, **params)
         public_report = (external / "client.json").read_text()
         assert "private-" not in public_report and json.loads(public_report)["refused"] == 1
+        assert json.loads(public_report)["abandoned"] == 1
         assert json.loads(public_report)["transient"] == 1 and json.loads(public_report)["invalid"] == 0
         assert json.loads((external / "uploaded.json").read_text()) == expected_count
         assert recordings.is_dir() and not (external / "training-recordings").exists()
     summary.write_text("")
     step("Summarize the external calls", MODE="record")
     assert summary.read_text().splitlines() == [
-        "### P0 external recordings", "", "- recorded: 1", "- refused: 1", "- transient: 1", "- invalid: 0", "- residual: 0",
+        "### P0 external recordings", "", "- recorded: 1", "- abandoned: 1", "- refused: 1", "- transient: 1", "- invalid: 0", "- residual: 0",
         "- swept: 1", "- incomplete: 1", "- uploaded objects: 2",
     ]
     step(publish, **dict(params, SCENARIO_SET="training"))

@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/protobuf/reflect/protoregistry"
 
+	"github.com/toshi0607/agent-factory/internal/compare"
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/policy"
 	"github.com/toshi0607/agent-factory/internal/recording"
@@ -166,12 +167,28 @@ func TestDoubleCommand(t *testing.T) {
 	}
 }
 
+func TestDoubleReportsMissingRecordings(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	step := get("get", "{}")
+	putRecording(t, a, "secretmanager/both", 1, "a", step)
+	putRecording(t, b, "secretmanager/both", 2, "a", step)
+	putRecording(t, a, "secretmanager/only-first", 1, "a", step)
+	putRecording(t, b, "secretmanager/only-second", 2, "a") // No steps, but still not a match.
+	r := runCommand[doubleReport](t, 0, "double", "-a", a, "-b", b, "-policy", fixturePolicy)
+	want := doubleReport{Scenarios: 3, Stable: 1, Steps: 2, MatchingSteps: 1, MatchRate: 0.5, Unstable: []instability{
+		{Scenario: "secretmanager/only-first", Diffs: []compare.Diff{}, Reason: "recording missing in pass 2"},
+		{Scenario: "secretmanager/only-second", Diffs: []compare.Diff{}, Reason: "recording missing in pass 1"},
+	}}
+	if !reflect.DeepEqual(r, want) {
+		t.Fatalf("report = %+v, want %+v", r, want)
+	}
+}
+
 func TestDoubleToolErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name, want string
 		right      func(*testing.T, string)
 	}{
-		{"missing pair", "pass 2 is missing", func(*testing.T, string) {}},
 		{"wrong pass", "expected pass 2", func(t *testing.T, dir string) {
 			putRecording(t, dir, "secretmanager/example-case", 1, "a")
 		}},

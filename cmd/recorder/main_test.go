@@ -431,22 +431,23 @@ func TestRecorderIsolationFailureSendsNothing(t *testing.T) {
 	absent(t, out, "example")
 }
 
-func TestRecorderTransientFailuresInvalidateOnlyTheirScenario(t *testing.T) {
+func TestRecorderTransientFailuresAbandonOnlyTheirScenario(t *testing.T) {
 	for _, tc := range []struct {
 		name, method, step, code string
 		serverErr                error
 		local, timeout           bool
+		incomplete               bool
 	}{
 		{name: "unavailable", method: "GetSecret", step: "get", code: "UNAVAILABLE", serverErr: status.Error(codes.Unavailable, "backend")},
 		{name: "deadline", method: "GetSecret", step: "get", code: "DEADLINE_EXCEEDED", serverErr: status.Error(codes.DeadlineExceeded, "backend")},
 		{name: "quota", method: "GetSecret", step: "get", code: "RESOURCE_EXHAUSTED", serverErr: status.Error(codes.ResourceExhausted, "quota")},
 		{name: "cancelled", method: "GetSecret", step: "get", code: "CANCELLED", serverErr: status.Error(codes.Canceled, "backend")},
 		{name: "cleanup step", method: "DeleteSecret", step: "cleanup", code: "UNAVAILABLE", serverErr: status.Error(codes.Unavailable, "backend")},
-		{name: "unauthenticated", method: "GetSecret", step: "get", code: "UNAUTHENTICATED", serverErr: status.Error(codes.Unauthenticated, "backend")},
+		{name: "unauthenticated", method: "GetSecret", step: "get", code: "UNAUTHENTICATED", serverErr: status.Error(codes.Unauthenticated, "backend"), incomplete: true},
 		{name: "internal", method: "GetSecret", step: "get", code: "INTERNAL", serverErr: status.Error(codes.Internal, "backend")},
 		{name: "unknown", method: "GetSecret", step: "get", code: "UNKNOWN", serverErr: errors.New("backend")},
-		{name: "local error without a server status", method: "GetSecret", step: "get", code: "INTERNAL", local: true},
-		{name: "recorder call timeout", method: "GetSecret", step: "get", code: "DEADLINE_EXCEEDED", timeout: true},
+		{name: "local error without a server status", method: "GetSecret", step: "get", code: "INTERNAL", local: true, incomplete: true},
+		{name: "recorder call timeout", method: "GetSecret", step: "get", code: "DEADLINE_EXCEEDED", timeout: true, incomplete: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.timeout {
@@ -497,7 +498,8 @@ func TestRecorderTransientFailuresInvalidateOnlyTheirScenario(t *testing.T) {
 			files := map[string]string{"first": getScenario("first"), "second": getScenario("second")}
 			result, exit, out, calls := recorderRun(t, t.Context(), g, files, true, options)
 			want := []transient{{"secretmanager/first", tc.step, tc.code}}
-			if exit != 1 || !result.Incomplete || result.Recorded != 1 || !slices.Equal(result.Transient, want) ||
+			if (exit == 1) != tc.incomplete || result.Incomplete != tc.incomplete || result.Abandoned != 1 ||
+				result.Recorded != 1 || !slices.Equal(result.Transient, want) ||
 				len(result.Refused) != 0 || len(result.Invalid) != 0 {
 				t.Fatalf("exit %d, report %+v", exit, result)
 			}
@@ -513,6 +515,102 @@ func TestRecorderTransientFailuresInvalidateOnlyTheirScenario(t *testing.T) {
 				t.Fatalf("later scenario was not recorded: %v", err)
 			}
 		})
+	}
+}
+
+func TestRecorderToleratesFewAbandonedScenarios(t *testing.T) {
+	for _, tc := range []struct {
+		abandoned, exit int
+	}{{abandonedMinimum, 0}, {abandonedMinimum + 1, 1}} {
+		t.Run(fmt.Sprint(tc.abandoned), func(t *testing.T) {
+			// Both the step and its cleanup fail, which still counts as one scenario.
+			quota := func(name string) error {
+				if strings.Contains(name, "-quota-") {
+					return status.Error(codes.ResourceExhausted, "quota")
+				}
+				return nil
+			}
+			g := &fakeGateway{
+				get: func(req *smpb.GetSecretRequest) (*smpb.Secret, error) {
+					return &smpb.Secret{Name: req.Name}, quota(req.Name)
+				},
+				delete: func(req *smpb.DeleteSecretRequest) (*emptypb.Empty, error) {
+					return new(emptypb.Empty), quota(req.Name)
+				},
+			}
+			files := map[string]string{"stable": getScenario("stable")}
+			for i := range tc.abandoned {
+				slug := fmt.Sprintf("quota-%d", i)
+				files[slug] = getScenario(slug)
+			}
+			result, exit, out, calls := recorderTest(t, g, files, true)
+			if exit != tc.exit || result.Incomplete != (tc.exit != 0) || result.Abandoned != tc.abandoned ||
+				len(result.Transient) != 2*tc.abandoned || result.Recorded != 1 || len(calls) != 3*len(files) {
+				t.Fatalf("exit %d, report %+v, calls %v", exit, result, calls)
+			}
+			for slug := range files {
+				if slug != "stable" {
+					absent(t, out, slug)
+				}
+			}
+		})
+	}
+}
+
+func TestRecorderCountsOnlyTheFirstFailureAsAbandoned(t *testing.T) {
+	refused, quota := status.Error(codes.PermissionDenied, "gateway refused: resource:name"), status.Error(codes.ResourceExhausted, "quota")
+	for _, tc := range []struct {
+		name          string
+		step, cleanup error
+		abandoned     int
+	}{
+		{"refused, then transient cleanup", refused, quota, 0},
+		{"transient, then refused cleanup", quota, refused, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &fakeGateway{
+				get: func(req *smpb.GetSecretRequest) (*smpb.Secret, error) {
+					if strings.HasSuffix(req.Name, "-first-a") {
+						return nil, tc.step
+					}
+					return &smpb.Secret{Name: req.Name}, nil
+				},
+				delete: func(req *smpb.DeleteSecretRequest) (*emptypb.Empty, error) {
+					if strings.HasSuffix(req.Name, "-first-a") {
+						return nil, tc.cleanup
+					}
+					return new(emptypb.Empty), nil
+				},
+			}
+			result, exit, _, _ := recorderTest(t, g, map[string]string{"first": getScenario("first"), "second": getScenario("second")}, true)
+			if exit != 0 || result.Recorded != 1 || result.Abandoned != tc.abandoned || len(result.Refused) != 1 || len(result.Transient) != 1 {
+				t.Fatalf("exit %d, report %+v", exit, result)
+			}
+		})
+	}
+}
+
+func TestRecorderWithoutRecordingsIsIncomplete(t *testing.T) {
+	refuse := &fakeGateway{get: func(*smpb.GetSecretRequest) (*smpb.Secret, error) {
+		return nil, status.Error(codes.PermissionDenied, "gateway refused: resource:name")
+	}}
+	for name, files := range map[string]map[string]string{
+		"all refused": {"first": getScenario("first")}, "no scenarios": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, exit, _, _ := recorderTest(t, refuse, files, true)
+			if exit != 1 || !result.Incomplete || result.Recorded != 0 || result.Abandoned != 0 {
+				t.Fatalf("exit %d, report %+v", exit, result)
+			}
+		})
+	}
+}
+
+func TestAbandonedTolerance(t *testing.T) {
+	for scenarios, want := range map[int]int{0: 0, 1: 0, 3: 2, 4: 3, 199: 3, 200: 4, 293: 5} {
+		if got := abandonedTolerance(scenarios); got != want {
+			t.Errorf("abandonedTolerance(%d) = %d, want %d", scenarios, got, want)
+		}
 	}
 }
 

@@ -98,6 +98,12 @@ func rerecord(opts rerecordOptions) error {
 			}
 		}
 	}
+	if err := checkMissing(scenarios, a, opts.a, 1); err != nil {
+		return err
+	}
+	if err := checkMissing(scenarios, b, opts.b, 2); err != nil {
+		return err
+	}
 
 	if err := os.Mkdir(opts.out, 0o700); err != nil {
 		return err
@@ -113,6 +119,11 @@ func rerecord(opts rerecordOptions) error {
 		return err
 	}
 	defer source.Close()
+	previousSource, err := os.OpenRoot(opts.old)
+	if err != nil {
+		return err
+	}
+	defer previousSource.Close()
 	dest, err := os.OpenRoot(opts.out)
 	if err != nil {
 		return err
@@ -125,11 +136,21 @@ func rerecord(opts rerecordOptions) error {
 	for _, s := range scenarios {
 		first, hasFirst := a[s.Name]
 		second, hasSecond := b[s.Name]
-		if !hasFirst {
-			return fmt.Errorf("missing pass 1 recording: %s", s.Name)
-		}
-		if !hasSecond {
-			return fmt.Errorf("missing pass 2 recording: %s", s.Name)
+		previous, hasPrevious := old[s.Name]
+		// The recorder abandoned the scenario, which says nothing about the
+		// service. Keep the previous recording, and with it the open ticket,
+		// unless the scenario has changed since.
+		if !hasFirst || !hasSecond {
+			if !hasPrevious || validateNewRecording(s, previous) != nil {
+				report.exclude(s.Name)
+				continue
+			}
+			report.CarriedOverCount++
+			report.Steps += len(previous.steps)
+			if err := copyRecording(previousSource, dest, s.Name); err != nil {
+				return err
+			}
+			continue
 		}
 		if _, diff := compareScenario(first, second, rules.Compare); diff != nil {
 			report.exclude(s.Name)
@@ -139,26 +160,18 @@ func rerecord(opts rerecordOptions) error {
 			return err
 		}
 		report.Steps += len(first.steps)
-		if previous, ok := old[s.Name]; ok {
+		if hasPrevious {
 			if err := report.comparePrevious(previous, first, rules.Compare); err != nil {
 				return err
 			}
 		} else {
 			report.NewSteps += len(first.steps)
 		}
-		relative := s.Name + ".jsonl"
-		data, err := source.ReadFile(relative)
-		if err != nil {
-			return err
-		}
-		if err := dest.MkdirAll(path.Dir(relative), 0o700); err != nil {
-			return err
-		}
-		if err := dest.WriteFile(relative, data, 0o600); err != nil {
+		if err := copyRecording(source, dest, s.Name); err != nil {
 			return err
 		}
 	}
-	if report.ExcludedCount == report.Scenarios {
+	if report.ExcludedCount+report.CarriedOverCount == report.Scenarios {
 		return errors.New("no scenarios retained")
 	}
 	var output any = report.rerecordReport
@@ -172,6 +185,37 @@ func rerecord(opts rerecordOptions) error {
 	}
 	complete = true
 	return nil
+}
+
+// checkMissing accepts missing recordings only if the pass ran the current
+// scenario set and the recorder abandoned at least that many. A refused or
+// invalid scenario, or one added after the pass, still fails.
+func checkMissing(scenarios []scenario.Scenario, recorded map[string]recordingFile, dir string, pass int) error {
+	counts, err := factorystate.ReadPassCounts(dir)
+	if err != nil {
+		return err
+	}
+	if counts.Scenarios == len(scenarios) && len(scenarios)-len(recorded) <= counts.Abandoned {
+		return nil
+	}
+	for _, s := range scenarios {
+		if _, ok := recorded[s.Name]; !ok {
+			return fmt.Errorf("missing pass %d recording: %s", pass, s.Name)
+		}
+	}
+	return fmt.Errorf("pass %d ran %d scenarios, but the current set has %d", pass, counts.Scenarios, len(scenarios))
+}
+
+func copyRecording(source, dest *os.Root, name string) error {
+	relative := name + ".jsonl"
+	data, err := source.ReadFile(relative)
+	if err != nil {
+		return err
+	}
+	if err := dest.MkdirAll(path.Dir(relative), 0o700); err != nil {
+		return err
+	}
+	return dest.WriteFile(relative, data, 0o600)
 }
 
 func validateNewRecording(s scenario.Scenario, recorded recordingFile) error {
