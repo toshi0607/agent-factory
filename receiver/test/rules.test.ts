@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { keepHeaders, keyMatches, parsePath, readBody, statusFor } from "../src/rules.ts";
+import { keepHeaders, keyMatches, parsePath, rawPath, readBody, statusFor } from "../src/rules.ts";
 import vectors from "../testdata/vectors.json";
 
 describe("shared vectors", () => {
@@ -26,6 +26,30 @@ describe("parsePath", () => {
 		for (const path of [`/log/run/${keyHash}/`, `/log/-run/${keyHash}`, `/log/run/${"A".repeat(64)}`, "/log/run"]) {
 			expect(parsePath(path)).toBeNull();
 		}
+	});
+});
+
+describe("rawPath", () => {
+	const keyHash = "a".repeat(64);
+	const parse = (path: string) => parsePath(rawPath(`https://receiver.example${path}`));
+
+	it("ignores the query and keeps the rest", () => {
+		expect(rawPath("https://receiver.example:8443/a/b?next=/../")).toBe("/a/b");
+		expect(parse(`/r/run/${keyHash}/200/task?x=/./`)?.kind).toBe("ingest");
+		expect(parse(`/log/run/${keyHash}`)?.kind).toBe("log");
+	});
+
+	it.each([
+		`/./r/run/${keyHash}/200/task`,
+		`/x/../r/run/${keyHash}/200/task`,
+		`/r/run/${keyHash}/%2e/200/task`,
+		`/r/run/${keyHash}/x/%2E%2e/200/task`,
+		`/r/run/${keyHash}/200\\task`,
+		`/log/./run/${keyHash}`,
+		`/log\\run/${keyHash}`,
+	])("rejects %s, which URL would resolve to a valid path", (path) => {
+		expect(parsePath(new URL(path, "https://receiver.example").pathname)).not.toBeNull();
+		expect(parse(path)).toBeNull();
 	});
 });
 

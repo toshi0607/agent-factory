@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { MAX_METHOD_CHARS, keepHeaders, keyMatches, parsePath, readBody, statusFor } from "./rules.ts";
+import { MAX_METHOD_CHARS, keepHeaders, keyMatches, parsePath, rawPath, readBody, statusFor } from "./rules.ts";
 
 const MAX_RECORDS = 50;
 const LIFETIME_MS = 60 * 60 * 1000;
@@ -46,22 +46,27 @@ export class RunLog extends DurableObject {
 		return attempt;
 	}
 
-	/** Returns every record and deletes them all. */
-	async take(): Promise<LogRecord[]> {
-		this.createTable();
-		const records = this.ctx.storage.sql
+	/** Returns every record and changes nothing. */
+	async read(): Promise<LogRecord[]> {
+		const { sql } = this.ctx.storage;
+		// Do not create the table here: without an arrival no alarm would ever delete it.
+		if (sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'arrivals'").toArray().length === 0) return [];
+		return sql
 			.exec<{ seq: number; record: string }>("SELECT seq, record FROM arrivals ORDER BY seq")
 			.toArray()
 			.map(({ seq, record }) => ({ seq, ...JSON.parse(record) }) as LogRecord);
+	}
+
+	/** Deletes every record and the expiry alarm. */
+	async clear(): Promise<void> {
 		await this.ctx.storage.deleteAll();
-		return records;
 	}
 
 	override async alarm(): Promise<void> {
 		await this.ctx.storage.deleteAll();
 	}
 
-	// Called per request, not in the constructor: deleteAll() drops the table
+	// Called per arrival, not in the constructor: deleteAll() drops the table
 	// while the object stays in memory.
 	private createTable(): void {
 		this.ctx.storage.sql.exec(
@@ -73,15 +78,20 @@ export class RunLog extends DurableObject {
 const empty = (status: number) => new Response(null, { status });
 
 async function handle(request: Request, ctx: ExecutionContext): Promise<Response> {
-	const route = parsePath(new URL(request.url).pathname);
+	const route = parsePath(rawPath(request.url));
 	if (route === null) return empty(404);
 	const name = `${route.run}/${route.keyHash}`;
 
 	if (route.kind === "log") {
-		if (request.method !== "GET") return empty(404);
+		if (request.method !== "GET" && request.method !== "DELETE") return empty(404);
 		if (!(await keyMatches(request.headers.get("authorization"), route.keyHash))) return empty(404);
+		const log = ctx.exports.RunLog.getByName(name);
+		if (request.method === "DELETE") {
+			await log.clear();
+			return empty(204);
+		}
 		return Response.json(
-			{ records: await ctx.exports.RunLog.getByName(name).take() },
+			{ records: await log.read() },
 			{ headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
 		);
 	}

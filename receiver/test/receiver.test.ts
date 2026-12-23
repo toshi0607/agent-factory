@@ -22,8 +22,23 @@ const deliver = (script: string, label = "task", init: RequestInit = { method: "
 	fetchPath(`/r/${run}/${keyHash}/${script}/${label}`, init);
 const readLog = (init: RequestInit = { headers: { authorization: `Bearer ${KEY}` } }) =>
 	fetchPath(`/log/${run}/${keyHash}`, init);
+const clearLog = (headers: Record<string, string> = { authorization: `Bearer ${KEY}` }) =>
+	readLog({ method: "DELETE", headers });
 const records = async () => (await (await readLog()).json<{ records: LogRecord[] }>()).records;
 const stub = () => exports.RunLog.getByName(`${run}/${keyHash}`);
+
+const alarmAt = () => runInDurableObject(stub(), (_, state) => state.storage.getAlarm());
+const tables = () =>
+	runInDurableObject(stub(), (_, state) =>
+		state.storage.sql.exec("SELECT name FROM sqlite_master WHERE name = 'arrivals'").toArray(),
+	);
+
+async function expectAlarmOneHourAfter(first: LogRecord) {
+	// The alarm is set just before the record gets its time, so the two can differ by a few ms.
+	const lead = first.received_at_ms + 60 * 60 * 1000 - (await alarmAt())!;
+	expect(lead).toBeGreaterThanOrEqual(0);
+	expect(lead).toBeLessThan(1000);
+}
 
 async function expectEmpty404(response: Response) {
 	expect(response.status).toBe(404);
@@ -98,13 +113,15 @@ describe("ingest", () => {
 });
 
 describe("read-back", () => {
-	it("returns records in order, then forgets them", async () => {
+	it("returns records in order and keeps them", async () => {
 		await deliver("500.200", "a");
 		await deliver("200", "b");
 		await deliver("500.200", "a");
 		const response = await readLog();
 		expect(response.status).toBe(200);
 		expect(response.headers.get("content-type")).toBe("application/json");
+		expect(response.headers.get("cache-control")).toBe("no-store");
+		expect(response.headers.get("x-content-type-options")).toBe("nosniff");
 		const { records: got } = await response.json<{ records: LogRecord[] }>();
 		expect(got.map(({ seq, label, attempt }) => [seq, label, attempt])).toEqual([
 			[1, "a", 0],
@@ -112,9 +129,21 @@ describe("read-back", () => {
 			[3, "a", 1],
 		]);
 
+		expect(await records()).toEqual(got);
+	});
+
+	it("does not reset the attempt index", async () => {
+		for (const [i, status] of [500, 500, 200, 200].entries()) {
+			expect((await deliver("500.500.200")).status).toBe(status);
+			expect(await records()).toHaveLength(i + 1);
+			expect((await records()).at(-1)!.attempt).toBe(i);
+		}
+	});
+
+	it("stores nothing for a run without arrivals", async () => {
 		expect(await records()).toEqual([]);
-		expect((await deliver("500.200", "a")).status).toBe(500);
-		expect(await records()).toHaveLength(1);
+		expect(await tables()).toEqual([]);
+		expect(await alarmAt()).toBeNull();
 	});
 
 	it("hides the log without the right key, and keeps it", async () => {
@@ -122,7 +151,7 @@ describe("read-back", () => {
 		await expectEmpty404(await readLog({}));
 		await expectEmpty404(await readLog({ headers: { authorization: "Bearer wrong" } }));
 		await expectEmpty404(await readLog({ headers: { authorization: KEY } }));
-		for (const method of ["HEAD", "POST", "DELETE"]) {
+		for (const method of ["HEAD", "POST", "PUT", "OPTIONS"]) {
 			await expectEmpty404(await readLog({ method, headers: { authorization: `Bearer ${KEY}` } }));
 		}
 		expect(await records()).toHaveLength(1);
@@ -138,8 +167,34 @@ describe("read-back", () => {
 	});
 });
 
+describe("delete", () => {
+	it("forgets the records and starts over", async () => {
+		await deliver("500.200");
+		await deliver("500.200");
+		const response = await clearLog();
+		expect(response.status).toBe(204);
+		expect(await response.text()).toBe("");
+		expect(await tables()).toEqual([]);
+		expect(await records()).toEqual([]);
+
+		expect((await deliver("500.200")).status).toBe(500);
+		expect((await records()).map(({ seq, attempt }) => [seq, attempt])).toEqual([[1, 0]]);
+	});
+
+	it("answers 204 when there is nothing to delete", async () => {
+		expect((await clearLog()).status).toBe(204);
+	});
+
+	it("needs the right key", async () => {
+		await deliver("200");
+		for (const headers of [{}, { authorization: "Bearer wrong" }, { authorization: KEY }]) {
+			await expectEmpty404(await clearLog(headers as Record<string, string>));
+		}
+		expect(await records()).toHaveLength(1);
+	});
+});
+
 describe("expiry", () => {
-	const alarmAt = () => runInDurableObject(stub(), (_, state) => state.storage.getAlarm());
 
 	it("is one hour after the first record and deletes everything", async () => {
 		await deliver("500.200");
@@ -148,22 +203,31 @@ describe("expiry", () => {
 		expect(await alarmAt()).toBe(first);
 
 		expect(await runDurableObjectAlarm(stub())).toBe(true);
-		const tables = await runInDurableObject(stub(), (_, state) =>
-			state.storage.sql.exec("SELECT name FROM sqlite_master WHERE name = 'arrivals'").toArray(),
-		);
-		expect(tables).toEqual([]);
+		expect(await tables()).toEqual([]);
 
 		expect((await deliver("500.200")).status).toBe(500);
 		const [record] = await runInDurableObject(stub(), (_, state) =>
 			state.storage.sql.exec<{ record: string }>("SELECT record FROM arrivals").toArray(),
 		);
-		expect(await alarmAt()).toBe(JSON.parse(record!.record).received_at_ms + 60 * 60 * 1000);
+		await expectAlarmOneHourAfter(JSON.parse(record!.record));
 	});
 
-	it("is cancelled by read-back", async () => {
+	it("is unaffected by read-back", async () => {
 		await deliver("200");
+		const before = await alarmAt();
+		expect(before).not.toBeNull();
 		await records();
+		expect(await alarmAt()).toBe(before);
+	});
+
+	it("is cancelled by delete and set again by the next arrival", async () => {
+		await deliver("200");
+		await clearLog();
 		expect(await alarmAt()).toBeNull();
+
+		await deliver("200");
+		const [record] = await records();
+		await expectAlarmOneHourAfter(record!);
 	});
 });
 

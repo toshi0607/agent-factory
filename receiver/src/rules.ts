@@ -13,6 +13,14 @@ export type Route =
 	| { kind: "ingest"; run: string; keyHash: string; script: string; label: string }
 	| { kind: "log"; run: string; keyHash: string };
 
+/**
+ * The path as it was sent. URL.pathname would resolve "/./", "/../", "%2e" and
+ * "\" into a path that parsePath accepts; unresolved, parsePath rejects them.
+ */
+export function rawPath(url: string): string {
+	return /^[^:]+:\/\/[^/?#]*([^?#]*)/.exec(url)?.[1] ?? "";
+}
+
 export function parsePath(pathname: string): Route | null {
 	const [root, kind, run, keyHash, ...rest] = pathname.split("/");
 	if (root !== "" || run === undefined || keyHash === undefined) return null;
