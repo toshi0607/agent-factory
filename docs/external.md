@@ -27,22 +27,24 @@ and `FACTORY_RECORD_TEST_MEMBER`.
    `gateway settle` then records the calls that were forwarded.
 5. `gateway reconcile -summary <file>` requires a clean shutdown, no audit
    error, a work ID, and a final record for each intent.
-   It reports forwarded calls without a Cloud Audit Logs mapping,
-   including Cloud Tasks calls, as mismatches. For unmapped calls and unfinished
+   It reports forwarded calls without a Cloud Audit Logs mapping as mismatches.
+   For unmapped calls and unfinished
    intents, it reports the first audit resource when one is available.
    When these local checks pass, it compares the forwarded calls with Cloud
    Audit Logs entries by the recording service account. The counts must match
    in both directions on two consecutive polls. When every forwarded call is
    one that Cloud Audit Logs may omit, it polls for the full `-wait` before
    concluding, so a call from outside the gateway can still appear. It then
-   checks that no secret with the run prefix remains.
+   checks for leftover resources with the run prefix. When the audit or logs
+   include Cloud Tasks calls, it also checks queues across the project's Cloud
+   Tasks locations.
    A mismatch exits 1 and triggers the stop flag. An unclean gateway summary
    without an unfinished intent or an unexpected Cloud Audit Logs entry is
    incomplete (exit 4); its Cloud Audit Logs are still read when the gateway
    record has a time window.
    When no mismatch is known,
    a tool error such as a duplicate final record or out-of-order sequence exits 2,
-   and missing Cloud Audit Logs entries after the full wait or leftover secrets
+   and missing Cloud Audit Logs entries after the full wait or leftover resources
    produce an incomplete result (exit 4).
 6. After settlement and reconciliation, the job fails if the gateway exited
    with a nonzero status or had to be killed.
@@ -53,8 +55,10 @@ shows fixed status labels and numeric counts.
 No step prints the project, service accounts, provider, or bucket.
 
 The recording service account needs read access to the project's Admin
-Activity and Data Access logs. Data Access logs for Secret Manager must be
-enabled. The account also needs permission to list secrets.
+Activity and Data Access logs. Enable Data Access logs for Secret Manager and
+for Cloud Tasks when recording Cloud Tasks scenarios. The account needs
+permission to list secrets and, for Cloud Tasks reconciliation, list locations
+and queues. The log query covers both service hosts.
 The `factory-external` concurrency group permits one running job per caller
 repository. Concurrent runs from other repositories using the same account can
 produce unexpected entries.
@@ -71,25 +75,28 @@ and accepts at most 1,000 files of up to 64 KiB each. The runner validates eithe
 set with `corpus check -min-per-rpc 0` before starting the gateway. It reports the
 violation count.
 
-`gateway reserve -job-budget record_job_calls` reserves 1,200 reads and 1,200
-writes against the monthly limits of 12,000 reads and 12,000 writes. If the
-monthly budget is exhausted, record mode skips recording and fails the workflow
-after the audit job finishes. The audit still records `external=success`, so
-the budget skip does not set the stop flag.
+`gateway reserve -job-budget record_job_calls -scenarios <dir>` selects the
+categories of the services in the scenario set. It reserves 1,200 reads and
+1,200 writes per represented service. The monthly limits are 12,000 reads
+and 12,000 writes for Secret Manager and 6,000 reads and 6,000 writes for
+Cloud Tasks. If the monthly budget is exhausted, record mode skips recording
+and fails the workflow after the audit job finishes. The audit still records
+`external=success`, so the budget skip does not set the stop flag.
 
 The recorder runs for at most 25 minutes on the same internal network as the
-acceptance client and receives the reserved counts as `-reserved-read` and
-`-reserved-write`. It reads the scenarios and policy from read-only mounts and
-writes redacted JSON Lines to its output directory. It uses the recorder
-account name to redact identifiers. Each scenario ends with its cleanup and a
-sweep through the gateway for secrets with the run prefix.
+acceptance client. It reads the reservation, scenarios, and policy from
+read-only mounts and writes redacted JSON Lines to its output directory. It
+uses the recorder account name to redact identifiers. Each scenario ends with
+its cleanup and a sweep through the gateway for resources with the run prefix.
+The recorder sweeps the project for secrets and the scenario's referenced
+locations for queues. It follows page tokens and checks each returned ID's
+prefix before deleting it. Deleting a queue removes its tasks as well.
 
-The recorder counts its calls by policy category. Before it starts a
-scenario, the remaining reservation must cover every step and cleanup call
-plus a sweep reserve: two reads (a list before and after the sweep's
-deletes), one more read while the run is not yet cancelled (a cancellation
-during the sweep repeats it on a fresh context), and one write per
-CreateSecret step.
+The recorder counts calls by policy category. Before it starts a scenario,
+the remaining reservation must cover every step and cleanup call, two list
+calls per scope (before and after sweep deletes), one extra list per scope in
+case cancellation interrupts the sweep, and one delete per CreateSecret,
+CreateQueue, or UpdateQueue call.
 Otherwise the run stops as incomplete without starting that scenario. A
 gateway budget refusal, any other gateway refusal that is not a policy denial,
 or a sweep that cannot verify an empty prefix also ends the run as incomplete.
@@ -136,8 +143,8 @@ The manifest's recorder report identifies incomplete runs even when every
 produced recording was uploaded successfully. See [Factory state](state.md)
 for the object layout.
 
-Google documents that Secret Manager's `TestIamPermissions` produces no
-Cloud Audit Logs entry, and calls the service rejects with `INVALID_ARGUMENT`
+Google documents that `TestIamPermissions` on both services and Cloud Tasks
+`CreateTask` produce no Cloud Audit Logs entry. Calls the service rejects with `INVALID_ARGUMENT`
 or `ABORTED` were mostly absent from the logs (observed 2026-12-01 and 2026-12-02). Reconciliation accepts
 the absence of these entries and reports their number as `unlogged_optional`;
 an entry that is logged must still match a forwarded call. The gateway audit
@@ -148,6 +155,7 @@ project number substitution and per-method normalisation. It compares
 shortened names only for audit records written before `resource_sha256`
 existed. Reports show the shortened names.
 [Secret Manager audit logging](https://docs.cloud.google.com/secret-manager/docs/audit-logging#methods_that_dont_produce_audit_logs)
+[Cloud Tasks audit logging](https://docs.cloud.google.com/tasks/docs/audit-logging#methods-that-dont-produce-audit-logs)
 
 ### State bucket IAM for recording
 

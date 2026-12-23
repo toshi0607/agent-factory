@@ -3,6 +3,7 @@ package scenario_test
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -351,5 +352,27 @@ func TestResolveFixedVariablesInLists(t *testing.T) {
 	if resource := msg.Get(msg.Descriptor().Fields().ByName("resource")).String(); resource !=
 		"projects/example-project/secrets/runtest-example-case-a" {
 		t.Errorf("resource = %q", resource)
+	}
+}
+
+func TestCallCostPerListScope(t *testing.T) {
+	const tasks = "google.cloud.tasks.v2.CloudTasks/"
+	queue := func(location string) string {
+		return "projects/${PROJECT}/locations/" + location + "/queues/${RUN}-two-regions-a"
+	}
+	s := scenario.Scenario{
+		Name: "cloudtasks/two-regions",
+		Steps: []scenario.Step{
+			{RPC: tasks + "UpdateQueue", Request: map[string]any{"queue": map[string]any{"name": queue("region-b")}}},
+			{RPC: tasks + "GetQueue", Request: map[string]any{"name": queue("region-a")}},
+		},
+		Cleanup: []scenario.Step{{RPC: tasks + "DeleteQueue", Request: map[string]any{"name": queue("region-b")}}},
+	}
+	if got, want := s.SweepParents("p"), []string{"projects/p/locations/region-a", "projects/p/locations/region-b"}; !slices.Equal(got, want) {
+		t.Fatalf("sweep parents = %q, want %q", got, want)
+	}
+	want := map[string]int{tasks + "UpdateQueue": 1, tasks + "GetQueue": 1, tasks + "DeleteQueue": 2, tasks + "ListQueues": 6}
+	if got := s.CallCost(true); !maps.Equal(got, want) {
+		t.Fatalf("call cost = %v, want %v", got, want)
 	}
 }

@@ -19,10 +19,8 @@ import (
 	"syscall"
 	"time"
 
-	_ "cloud.google.com/go/cloudtasks/apiv2/cloudtaskspb"
 	_ "cloud.google.com/go/iam/apiv1/iampb"
 	_ "cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
-	_ "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"google.golang.org/grpc/grpclog"
 	"google.golang.org/protobuf/reflect/protoregistry"
 

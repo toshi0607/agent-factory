@@ -106,12 +106,13 @@ external:
     receiver_urls: []  # Until configured, all HTTP targets are refused.
     test_members: ["serviceAccount:{test_member}"]
     iam_roles: ["roles/secretmanager.secretAccessor"]
+    queue_iam_roles: ["roles/cloudtasks.viewer"]
   # The owner approved a USD 5 monthly recording budget, and these counts are expected to stay within the free tier.
   # Record jobs create and delete resources within seconds.
   budgets:
-    monthly_calls: {sm-write: 12000, sm-read: 12000, tasks-write: 500}
-    job_calls: {sm-write: 20, sm-read: 60, tasks-write: 10}
-    record_job_calls: {sm-write: 1200, sm-read: 1200}
+    monthly_calls: {sm-write: 12000, sm-read: 12000, tasks-read: 6000, tasks-write: 6000}
+    job_calls: {sm-write: 20, sm-read: 60, tasks-read: 60, tasks-write: 20}
+    record_job_calls: {sm-write: 1200, sm-read: 1200, tasks-read: 1200, tasks-write: 1200}
   services:
     google.cloud.secretmanager.v1.SecretManagerService:
       upstream: secretmanager.googleapis.com:443
@@ -226,19 +227,127 @@ external:
     google.cloud.tasks.v2.CloudTasks:
       upstream: cloudtasks.googleapis.com:443
       methods:
+        ListQueues:
+          category: tasks-read
+          fields: [parent, page_size, page_token, filter]
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: location}
+          conditions:
+            - {id: list-filter, expr: 'request.filter == "name:" + run + "-"'}
+            - {id: list-page-size, expr: 'request.page_size >= 1 && request.page_size <= 100'}
         CreateQueue:
           category: tasks-write
-          fields: [parent, queue, queue.name]
+          fields:
+            - parent
+            - queue
+            - queue.name
+            - queue.rate_limits
+            - queue.rate_limits.max_dispatches_per_second
+            - queue.rate_limits.max_concurrent_dispatches
+            - queue.retry_config
+            - queue.retry_config.max_attempts
+            - queue.retry_config.max_retry_duration.*
+            - queue.retry_config.min_backoff.*
+            - queue.retry_config.max_backoff.*
+            - queue.retry_config.max_doublings
           resources:
             - {id: parent, expr: 'request.parent', pattern: location}
             - {id: name, expr: 'request.queue.name', pattern: queue}
           conditions:
             - {id: queue-parent, expr: 'request.queue.name.startsWith(request.parent + "/queues/")'}
+            - {id: retry-attempts, expr: '!has(request.queue.retry_config.max_attempts) || (request.queue.retry_config.max_attempts >= 1 && request.queue.retry_config.max_attempts <= 4)'}
+            - {id: retry-min-backoff, expr: '!has(request.queue.retry_config.min_backoff) || request.queue.retry_config.min_backoff >= duration("1s")'}
+            - {id: retry-max-backoff, expr: '!has(request.queue.retry_config.max_backoff) || request.queue.retry_config.max_backoff <= duration("4s")'}
+        UpdateQueue:
+          category: tasks-write
+          fields:
+            - queue
+            - queue.name
+            - queue.rate_limits
+            - queue.rate_limits.max_dispatches_per_second
+            - queue.rate_limits.max_concurrent_dispatches
+            - queue.retry_config
+            - queue.retry_config.max_attempts
+            - queue.retry_config.max_retry_duration.*
+            - queue.retry_config.min_backoff.*
+            - queue.retry_config.max_backoff.*
+            - queue.retry_config.max_doublings
+            - update_mask
+            - update_mask.paths
+          resources:
+            - {id: name, expr: 'request.queue.name', pattern: queue}
+          conditions:
+            - {id: retry-attempts, expr: '!has(request.queue.retry_config.max_attempts) || (request.queue.retry_config.max_attempts >= 1 && request.queue.retry_config.max_attempts <= 4)'}
+            - {id: retry-min-backoff, expr: '!has(request.queue.retry_config.min_backoff) || request.queue.retry_config.min_backoff >= duration("1s")'}
+            - {id: retry-max-backoff, expr: '!has(request.queue.retry_config.max_backoff) || request.queue.retry_config.max_backoff <= duration("4s")'}
+            - id: queue-update-mask
+              expr: >-
+                !has(request.update_mask) || request.update_mask.paths.all(p, p in [
+                "rate_limits", "rate_limits.max_dispatches_per_second", "rate_limits.max_concurrent_dispatches",
+                "retry_config", "retry_config.max_attempts", "retry_config.max_retry_duration",
+                "retry_config.min_backoff", "retry_config.max_backoff", "retry_config.max_doublings"])
+        GetQueue:
+          category: tasks-read
+          fields: [name]
+          resources:
+            - {id: name, expr: 'request.name', pattern: queue}
         DeleteQueue:
           category: tasks-write
           fields: [name]
           resources:
             - {id: name, expr: 'request.name', pattern: queue}
+        PurgeQueue:
+          category: tasks-write
+          fields: [name]
+          resources:
+            - {id: name, expr: 'request.name', pattern: queue}
+        PauseQueue:
+          category: tasks-write
+          fields: [name]
+          resources:
+            - {id: name, expr: 'request.name', pattern: queue}
+        ResumeQueue:
+          category: tasks-write
+          fields: [name]
+          resources:
+            - {id: name, expr: 'request.name', pattern: queue}
+        GetIamPolicy:
+          category: tasks-read
+          fields: [resource, options, options.requested_policy_version]
+          resources:
+            - {id: resource, expr: 'request.resource', pattern: queue}
+        SetIamPolicy:
+          category: tasks-write
+          fields: [resource, policy, policy.version, policy.etag, policy.bindings, policy.bindings.role, policy.bindings.members]
+          resources:
+            - {id: resource, expr: 'request.resource', pattern: queue}
+          conditions:
+            - id: iam-roles
+              expr: 'has(request.policy) && request.policy.bindings.all(b, b.role in queue_iam_roles)'
+            - id: iam-members
+              expr: 'request.policy.bindings.all(b, b.members.all(m, m in test_members))'
+        TestIamPermissions:
+          category: tasks-read
+          fields: [resource, permissions]
+          resources:
+            - {id: resource, expr: 'request.resource', pattern: queue}
+        ListTasks:
+          category: tasks-read
+          fields: [parent, page_size, page_token]
+          resources:
+            - {id: parent, expr: 'request.parent', pattern: queue}
+          conditions:
+            - {id: list-tasks-page-size, expr: 'request.page_size >= 1 && request.page_size <= 100'}
+        GetTask:
+          category: tasks-read
+          fields: [name]
+          resources:
+            - {id: name, expr: 'request.name', pattern: task}
+        DeleteTask:
+          category: tasks-write
+          fields: [name]
+          resources:
+            - {id: name, expr: 'request.name', pattern: task}
         CreateTask:
           category: tasks-write
           fields:
@@ -272,3 +381,11 @@ compare:
     - {message: google.cloud.secretmanager.v1.ListSecretsResponse, field: next_page_token, kind: value}
     - {message: google.cloud.secretmanager.v1.ListSecretVersionsResponse, field: next_page_token, kind: value}
     - {message: google.iam.v1.Policy, field: etag, kind: value}
+    - {message: google.cloud.tasks.v2.Queue, field: purge_time, kind: time}
+    - {message: google.cloud.tasks.v2.Task, field: create_time, kind: time}
+    - {message: google.cloud.tasks.v2.Task, field: schedule_time, kind: time}
+    - {message: google.cloud.tasks.v2.Attempt, field: schedule_time, kind: time}
+    - {message: google.cloud.tasks.v2.Attempt, field: dispatch_time, kind: time}
+    - {message: google.cloud.tasks.v2.Attempt, field: response_time, kind: time}
+    - {message: google.cloud.tasks.v2.ListQueuesResponse, field: next_page_token, kind: value}
+    - {message: google.cloud.tasks.v2.ListTasksResponse, field: next_page_token, kind: value}

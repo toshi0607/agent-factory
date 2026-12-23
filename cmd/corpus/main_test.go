@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -198,5 +199,86 @@ func TestRealPolicyLoads(t *testing.T) {
 	}
 	if _, err := extpolicy.Load(p, protoregistry.GlobalFiles); err != nil {
 		t.Fatal(err)
+	}
+}
+
+const queueScenario = `name: cloudtasks/queue-case
+rpc_under_test: CreateQueue
+cost: free
+steps:
+  - id: create
+    rpc: google.cloud.tasks.v2.CloudTasks/CreateQueue
+    request:
+      parent: 'projects/${PROJECT}/locations/example-region'
+      queue:
+        name: 'projects/${PROJECT}/locations/example-region/queues/${RUN}-queue-case-a'
+        rate_limits: {max_concurrent_dispatches: 2}
+        retry_config: {max_attempts: 2, min_backoff: 1s, max_backoff: 4s}
+  - id: update
+    rpc: google.cloud.tasks.v2.CloudTasks/UpdateQueue
+    request:
+      queue: {name: 'projects/${PROJECT}/locations/example-region/queues/${RUN}-queue-case-b'}
+      update_mask: retryConfig.maxAttempts
+cleanup:
+  - id: cleanup-a
+    rpc: google.cloud.tasks.v2.CloudTasks/DeleteQueue
+    request: {name: 'projects/${PROJECT}/locations/example-region/queues/${RUN}-queue-case-a'}
+  - id: cleanup-b
+    rpc: google.cloud.tasks.v2.CloudTasks/DeleteQueue
+    request: {name: 'projects/${PROJECT}/locations/example-region/queues/${RUN}-queue-case-b'}
+`
+
+func TestCheckCloudTasks(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, rule, step string
+	}{
+		{"valid", queueScenario, "", ""},
+		{"missing create cleanup", strings.Replace(queueScenario, "/queues/${RUN}-queue-case-a'}", "/queues/${RUN}-queue-case-b'}", 1), "cleanup", "create"},
+		{"missing upsert cleanup", strings.Split(queueScenario, "  - id: cleanup-b")[0], "cleanup", "update"},
+		{"literal run", strings.Replace(queueScenario, "${RUN}-queue-case-a", "runtest-queue-case-a", 1), "resource", "create"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			putFile(t, filepath.Join(dir, "cloudtasks", "queue-case.yaml"), []byte(tc.body))
+			code := 0
+			if tc.rule != "" {
+				code = 1
+			}
+			got := runCommand[scenario.Report](t, code, "check", "-scenarios", dir,
+				"-policy", "../../policy/google-cloud-emulator.yaml", "-min-per-rpc", "0")
+			if got.Scenarios != 1 || got.PerRPC["CreateQueue"] != 1 {
+				t.Fatalf("check = %+v", got)
+			}
+			if tc.rule != "" && !slices.ContainsFunc(got.Violations, func(v scenario.Violation) bool {
+				return v.Rule == tc.rule && v.Step == tc.step
+			}) {
+				t.Fatalf("missing %s violation on %s: %+v", tc.rule, tc.step, got)
+			}
+		})
+	}
+}
+
+func TestCheckGroupsSharedMethodNamesByService(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct{ service, rpc, name string }{
+		{"secretmanager", "google.cloud.secretmanager.v1.SecretManagerService/GetIamPolicy", "projects/${PROJECT}/secrets/${RUN}-iam-case-a"},
+		{"cloudtasks", "google.cloud.tasks.v2.CloudTasks/GetIamPolicy", "projects/${PROJECT}/locations/example-region/queues/${RUN}-iam-case-a"},
+	} {
+		body := `name: ` + tc.service + `/iam-case
+rpc_under_test: GetIamPolicy
+cost: free
+steps:
+  - id: get
+    rpc: ` + tc.rpc + `
+    request: {resource: '` + tc.name + `'}
+cleanup: []
+`
+		putFile(t, filepath.Join(dir, tc.service, "iam-case.yaml"), []byte(body))
+	}
+	got := runCommand[scenario.Report](t, 0, "check", "-scenarios", dir,
+		"-policy", "../../policy/google-cloud-emulator.yaml", "-min-per-rpc", "0")
+	if len(got.PerRPC) != 2 || got.PerRPC["google.cloud.tasks.v2.CloudTasks/GetIamPolicy"] != 1 ||
+		got.PerRPC["google.cloud.secretmanager.v1.SecretManagerService/GetIamPolicy"] != 1 {
+		t.Fatalf("check = %+v", got)
 	}
 }

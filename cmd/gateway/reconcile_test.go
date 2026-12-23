@@ -16,12 +16,14 @@ import (
 
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/gcprest"
+	"github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
 const (
-	recProject   = "recording-test"
-	recRun       = "rabc123def45"
-	recPrincipal = "recording@recording-project.iam.gserviceaccount.com"
+	secretManagerService = recordservice.SecretManager
+	recProject           = "recording-test"
+	recRun               = "rabc123def45"
+	recPrincipal         = "recording@recording-project.iam.gserviceaccount.com"
 )
 
 var recStart = time.Date(2026, 11, 29, 3, 0, 0, 0, time.UTC)
@@ -118,6 +120,7 @@ type fakeGoogle struct {
 	// logPages returns the pages for one entries.list poll (1-based).
 	logPages    func(poll int) [][]map[string]any
 	secretPages [][]string
+	tasksPages  map[string][]string
 	logBody     func(poll int) string // overrides logPages when set
 	secretBody  string                // overrides secretPages when set
 	filters     []string
@@ -189,6 +192,32 @@ func (f *fakeGoogle) roundTrip(r *http.Request) (*http.Response, error) {
 		}
 		data, _ := json.Marshal(body)
 		return respond(200, string(data))
+	case r.Method == http.MethodGet && r.URL.Host == "cloudtasks.googleapis.com" && f.tasksPages != nil:
+		path := "/v2/projects/" + recProject + "/locations"
+		if r.URL.Path == path {
+			if r.URL.Query().Get("pageToken") == "" {
+				return respond(200, `{"locations":[{"locationId":"example-region"}],"nextPageToken":"loc-next"}`)
+			}
+			if r.URL.Query().Get("pageToken") == "loc-next" {
+				return respond(200, `{"locations":[{"locationId":"other-region"}]}`)
+			}
+		}
+		for _, region := range []string{"example-region", "other-region"} {
+			if r.URL.Path == path+"/"+region+"/queues" {
+				if got := r.URL.Query().Get("filter"); got != "name:"+recRun+"-" {
+					f.t.Errorf("queue filter = %q", got)
+				}
+				if r.URL.Query().Get("pageToken") == "" {
+					return respond(200, `{"nextPageToken":"queue-next"}`)
+				}
+				var queues []map[string]string
+				for _, name := range f.tasksPages[region] {
+					queues = append(queues, map[string]string{"name": name})
+				}
+				data, _ := json.Marshal(map[string]any{"queues": queues})
+				return respond(200, string(data))
+			}
+		}
 	}
 	f.t.Errorf("unexpected request %s %s", r.Method, r.URL)
 	return respond(404, `{}`)
@@ -242,7 +271,7 @@ func TestReconcileExactMatch(t *testing.T) {
 	if r.Outcome != "match" || !r.Matched || r.Expected != 8 || r.Actual != 8 || r.Polls != 2 || len(r.LeftoverResources) != 0 || run.sleeps != 1 {
 		t.Fatalf("result = %+v", r)
 	}
-	want := `protoPayload.serviceName="secretmanager.googleapis.com" AND protoPayload.authenticationInfo.principalEmail="` +
+	want := `(protoPayload.serviceName="cloudtasks.googleapis.com" OR protoPayload.serviceName="secretmanager.googleapis.com") AND protoPayload.authenticationInfo.principalEmail="` +
 		recPrincipal + `" AND timestamp>="2026-11-29T02:59:00Z"`
 	if !slices.Equal(google.filters, []string{want, want}) {
 		t.Fatalf("filters = %q", google.filters)
@@ -465,19 +494,19 @@ func TestReconcileRecordingMethods(t *testing.T) {
 }
 
 func TestReconcileUnmappedForwardedCalls(t *testing.T) {
-	const tasksService = "google.cloud.tasks.v2.CloudTasks"
+	const tasksService = recordservice.CloudTasks
 	audit := reconcileFixture(t, "audit.jsonl", fmt.Sprintf(
-		`{"seq":1,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"CreateQueue","resources":["location","queue"],"upstream_code":"OK"}
+		`{"seq":1,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"RunTask","resources":["location","queue"],"upstream_code":"OK"}
 {"seq":2,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"RotateSecret","resources":["version"],"upstream_code":"OK"}
-{"seq":3,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"CreateQueue","resources":["location","queue"],"upstream_code":"ALREADY_EXISTS"}
+{"seq":3,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"RunTask","resources":["location","queue"],"upstream_code":"ALREADY_EXISTS"}
 {"seq":4,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"GetSecret","upstream_code":"OK"}
 {"seq":5,"time":"2026-11-29T03:00:00Z","decision":"refused","service":%q,"method":"DeleteQueue"}
 `, tasksService, secretManagerService, tasksService, tasksService, tasksService))
 	run := runReconcile(t, &fakeGoogle{t: t}, "-audit", audit)
 	want := []unmappedCount{
 		{unmappedCall{secretManagerService, "RotateSecret", "version"}, 1},
-		{unmappedCall{tasksService, "CreateQueue", "location"}, 2},
 		{unmappedCall{tasksService, "GetSecret", ""}, 1},
+		{unmappedCall{tasksService, "RunTask", "location"}, 2},
 	}
 	if run.code != 1 || run.err != nil || run.result.Matched || run.result.Outcome != "mismatch" ||
 		!slices.Equal(run.result.UnreconciledForwarded, want) {
@@ -748,6 +777,79 @@ func TestReconcileRejectsInvalidResourceDigests(t *testing.T) {
 			audit := reconcileFixture(t, "audit.jsonl", fmt.Sprintf(line, recStart.Format(time.RFC3339), secretManagerService, secretName("a"), digests))
 			if run := runReconcile(t, &fakeGoogle{t: t}, "-audit", audit); run.code != 2 || run.err == nil {
 				t.Fatalf("exit %d, err %v", run.code, run.err)
+			}
+		})
+	}
+}
+
+func TestReconcileCloudTasks(t *testing.T) {
+	const number = "123456789012"
+	parent := "projects/" + recProject + "/locations/example-region"
+	queue := parent + "/queues/" + recRun + "-queue"
+	otherParent := "projects/" + recProject + "/locations/other-region"
+	leftover := otherParent + "/queues/" + recRun + "-leftover"
+	var audit strings.Builder
+	logs := []map[string]any{}
+	for i, row := range []struct {
+		service, method, resource string
+		resources                 []string
+	}{
+		{recordservice.CloudTasks, "CreateQueue", parent, []string{parent, queue}},
+		{recordservice.CloudTasks, "UpdateQueue", queue, []string{queue}},
+		{recordservice.CloudTasks, "ListQueues", parent, []string{parent}},
+		{recordservice.CloudTasks, "DeleteQueue", queue, []string{queue}},
+		{recordservice.CloudTasks, "TestIamPermissions", "", []string{queue}},
+		{recordservice.SecretManager, "GetIamPolicy", secretName("a"), []string{secretName("a")}},
+		{recordservice.CloudTasks, "GetIamPolicy", queue, []string{queue}},
+	} {
+		var digests []string
+		for _, resource := range row.resources {
+			digests = append(digests, extpolicy.ResourceDigest(resource))
+		}
+		data, err := json.Marshal(map[string]any{
+			"seq": i + 1, "time": recStart, "decision": "forwarded", "service": row.service,
+			"method": row.method, "resources": row.resources, "resource_sha256": digests, "upstream_code": "OK",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		audit.Write(append(data, '\n'))
+		if row.resource != "" {
+			resource := row.resource
+			config := recordservice.ByProto(row.service)
+			if config.Regional {
+				resource = "//" + config.Host + "/" + strings.Replace(resource, "projects/"+recProject, "projects/"+number, 1)
+			}
+			log := entry(fmt.Sprint(i), row.method, resource, 0)
+			payload := log["protoPayload"].(map[string]any)
+			payload["methodName"], payload["serviceName"] = row.service+"."+row.method, config.Host
+			if row.method == "GetIamPolicy" {
+				payload["methodName"] = "google.iam.v1.IAMPolicy.GetIamPolicy" // The host tells the services apart.
+			}
+			logs = append(logs, log)
+		}
+	}
+	path := reconcileFixture(t, "audit.jsonl", audit.String())
+	for _, tc := range []struct {
+		name string
+		code int
+		leak []string
+	}{
+		{"match", 0, nil},
+		{"queue in a different location", 4, []string{leftover}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any { return [][]map[string]any{logs} },
+				tasksPages: map[string][]string{
+					"example-region": {parent + "/queues/other-" + recRun + "-queue"},
+					"other-region":   tc.leak,
+				},
+			}
+			run := runReconcile(t, google, "-audit", path, "-project-number", number)
+			got := run.result
+			if run.code != tc.code || run.err != nil || got.Expected != 7 || got.Actual != 6 || got.UnloggedOptional != 1 ||
+				len(got.MissingInCloudLogs) != 0 || len(got.UnexpectedInCloudLogs) != 0 || !slices.Equal(got.LeftoverResources, tc.leak) {
+				t.Fatalf("reconcile = %+v", run)
 			}
 		})
 	}

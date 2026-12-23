@@ -23,16 +23,17 @@ import (
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/policy"
 	"github.com/toshi0607/agent-factory/internal/recording"
+	"github.com/toshi0607/agent-factory/internal/recordservice"
 	"github.com/toshi0607/agent-factory/internal/scenario"
 )
 
 const policyPath = "/etc/factory/policy.yaml"
 
 type options struct {
-	addr, scenarios, out, projectNumber, recorderAccount string
-	vars                                                 scenario.Variables
-	pass, reservedRead, reservedWrite                    int
-	interval                                             time.Duration
+	addr, scenarios, out, projectNumber, recorderAccount, reservation string
+	vars                                                              scenario.Variables
+	pass, reservedRead, reservedWrite                                 int
+	interval                                                          time.Duration
 }
 
 type refusal struct {
@@ -88,11 +89,12 @@ func parseOptions(args []string) (options, bool) {
 	flags.StringVar(&opts.recorderAccount, "recorder-account", "", "recording service account email")
 	pass := flags.String("pass", "", "recording pass")
 	flags.DurationVar(&opts.interval, "interval", 200*time.Millisecond, "pause between RPCs")
-	flags.IntVar(&opts.reservedRead, "reserved-read", 0, "reserved Secret Manager reads")
-	flags.IntVar(&opts.reservedWrite, "reserved-write", 0, "reserved Secret Manager writes")
+	flags.StringVar(&opts.reservation, "reservation", "", "gateway reservation JSON file")
+	flags.IntVar(&opts.reservedRead, "reserved-read", 0, "reserved reads per service")
+	flags.IntVar(&opts.reservedWrite, "reserved-write", 0, "reserved writes per service")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || opts.addr == "" || opts.scenarios == "" || opts.out == "" ||
 		!projectNumberPattern.MatchString(opts.projectNumber) || opts.recorderAccount == "" ||
-		(*pass != "1" && *pass != "2") || opts.interval < 0 || opts.reservedRead < 1 || opts.reservedWrite < 1 {
+		(*pass != "1" && *pass != "2") || opts.interval < 0 || (opts.reservation == "" && (opts.reservedRead < 1 || opts.reservedWrite < 1)) {
 		return opts, false
 	}
 	opts.pass = int((*pass)[0] - '0')
@@ -121,8 +123,7 @@ func record(ctx context.Context, opts options, stderr io.Writer, policyFile stri
 	categories, calls := callCategories(policyFile)
 	r := recorder{
 		options: opts, categories: categories, modules: moduleVersions(),
-		reserved: map[string]int{"sm-read": opts.reservedRead, "sm-write": opts.reservedWrite},
-		result:   newReport(calls),
+		result: newReport(calls),
 		redactor: recording.NewRedactor(map[string]string{
 			opts.vars.Project:    recording.ExampleProject,
 			opts.projectNumber:   recording.ExampleProjectNumber,
@@ -140,6 +141,12 @@ func record(ctx context.Context, opts options, stderr io.Writer, policyFile stri
 	}
 	if categories == nil {
 		fmt.Fprintln(stderr, "recorder: could not read the call categories needed for the budget")
+		r.result.Incomplete = true
+		return r.result
+	}
+	r.reserved, err = reservedCalls(opts, calls)
+	if err != nil {
+		fmt.Fprintln(stderr, "recorder: could not read the reservation")
 		r.result.Incomplete = true
 		return r.result
 	}
@@ -200,12 +207,42 @@ func callCategories(file string) (map[string]string, map[string]int) {
 	}
 	categories := make(map[string]string)
 	counts := make(map[string]int)
-	for method, rules := range p.External.Services[secretManagerService].Methods {
-		categories[secretManagerService+"/"+method] = rules.Category
-		counts[rules.Category] = 0
+	for _, service := range recordservice.Services() {
+		for method, rules := range p.External.Services[service.Proto].Methods {
+			categories[service.RPC(method)] = rules.Category
+			counts[rules.Category] = 0
+		}
 	}
 	if len(counts) == 0 {
 		return nil, map[string]int{"total": 0}
 	}
 	return categories, counts
+}
+
+func reservedCalls(opts options, categories map[string]int) (map[string]int, error) {
+	if opts.reservation != "" {
+		data, err := os.ReadFile(opts.reservation)
+		var file struct {
+			Reserved map[string]int `json:"reserved"`
+		}
+		if err != nil || json.Unmarshal(data, &file) != nil || len(file.Reserved) == 0 {
+			return nil, fmt.Errorf("invalid reservation")
+		}
+		for category, count := range file.Reserved {
+			if _, ok := categories[category]; !ok || count <= 0 {
+				return nil, fmt.Errorf("invalid reservation category or count")
+			}
+		}
+		return file.Reserved, nil
+	}
+	reserved := make(map[string]int)
+	for category := range categories {
+		switch {
+		case strings.HasSuffix(category, "-read"):
+			reserved[category] = opts.reservedRead
+		case strings.HasSuffix(category, "-write"):
+			reserved[category] = opts.reservedWrite
+		}
+	}
+	return reserved, nil
 }

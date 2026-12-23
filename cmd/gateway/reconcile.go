@@ -21,19 +21,19 @@ import (
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/gateway"
 	"github.com/toshi0607/agent-factory/internal/gcprest"
+	"github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
 const (
-	secretManagerService = "google.cloud.secretmanager.v1.SecretManagerService"
-	reconcilePoll        = 10 * time.Second
-	logWindowSlack       = 60 * time.Second
-	maxAuditLine         = 1 << 20
+	reconcilePoll  = 10 * time.Second
+	logWindowSlack = 60 * time.Second
+	maxAuditLine   = 1 << 20
 )
 
 // recordAPI is what reconcile reads from the recording project.
 type recordAPI interface {
 	ListLogEntries(ctx context.Context, project, filter string) ([]gcprest.LogEntry, error)
-	ListSecretNames(ctx context.Context, project, filter string) ([]string, error)
+	ListResourceNames(ctx context.Context, service recordservice.Service, project, filter string) ([]string, error)
 }
 
 // logMapping says which audit resource a forwarded call is recorded under in
@@ -55,37 +55,61 @@ var (
 
 // The acceptance rows follow observations from 2026-11-29. A forwarded
 // method without a row is a mismatch.
-var secretManagerLogs = map[string]logMapping{
-	// Admin Activity; resourceName is the new secret, the audit's second resource (parent + secret_id).
-	"CreateSecret": {resource: 1},
-	// Data Access; resourceName is the requested secret, also for NOT_FOUND (status.code 5).
-	"GetSecret": {resource: 0},
-	// Admin Activity; resourceName is the deleted secret.
-	"DeleteSecret": {resource: 0},
-	// Admin Activity; resourceName is the new version (.../versions/<n>), the audit only knows the parent secret.
-	"AddSecretVersion": {resource: 0, normalize: func(logged, _ string) string { return versionSuffix.ReplaceAllString(logged, "") }},
-	// Data Access; resourceName is the requested version.
-	"AccessSecretVersion": {resource: 0},
-	// Data Access; resourceName was the project or empty.
-	"ListSecrets": {resource: 0, normalize: func(logged, project string) string {
-		if logged == "" {
-			return "projects/" + project
-		}
-		return logged
-	}},
-	// Not observed (the acceptance run refuses it); assumed to be logged on the secret.
-	"SetIamPolicy": {resource: 0},
-	// Recording rows use the requested secret, the list parent, or the requested version.
-	"UpdateSecret":         {resource: 0},
-	"ListSecretVersions":   {resource: 0},
-	"GetSecretVersion":     {resource: 0},
-	"DisableSecretVersion": {resource: 0},
-	"EnableSecretVersion":  {resource: 0},
-	"DestroySecretVersion": {resource: 0},
-	"GetIamPolicy":         {resource: 0},
-	// Google documents no Cloud Audit Logs entry for this method; splitOptional
-	// accepts its absence.
-	"TestIamPermissions": {resource: 0},
+var serviceLogs = map[string]map[string]logMapping{
+	recordservice.SecretManager: {
+		// Admin Activity; resourceName is the new secret, the audit's second resource (parent + secret_id).
+		"CreateSecret": {resource: 1},
+		// Data Access; resourceName is the requested secret, also for NOT_FOUND (status.code 5).
+		"GetSecret": {resource: 0},
+		// Admin Activity; resourceName is the deleted secret.
+		"DeleteSecret": {resource: 0},
+		// Admin Activity; resourceName is the new version (.../versions/<n>), the audit only knows the parent secret.
+		"AddSecretVersion": {resource: 0, normalize: func(logged, _ string) string { return versionSuffix.ReplaceAllString(logged, "") }},
+		// Data Access; resourceName is the requested version.
+		"AccessSecretVersion": {resource: 0},
+		// Data Access; resourceName was the project or empty.
+		"ListSecrets": {resource: 0, normalize: func(logged, project string) string {
+			if logged == "" {
+				return "projects/" + project
+			}
+			return logged
+		}},
+		// Not observed (the acceptance run refuses it); assumed to be logged on the secret.
+		"SetIamPolicy": {resource: 0},
+		// Recording rows use the requested secret, the list parent, or the requested version.
+		"UpdateSecret":         {resource: 0},
+		"ListSecretVersions":   {resource: 0},
+		"GetSecretVersion":     {resource: 0},
+		"DisableSecretVersion": {resource: 0},
+		"EnableSecretVersion":  {resource: 0},
+		"DestroySecretVersion": {resource: 0},
+		"GetIamPolicy":         {resource: 0},
+		// Google documents no Cloud Audit Logs entry for this method; splitOptional
+		// accepts its absence.
+		"TestIamPermissions": {resource: 0},
+	},
+	// Observed on 2026-12-24 with one real call per method. CreateQueue is logged
+	// on the location, unlike CreateSecret, and the other calls on the requested
+	// resource or list parent, also for NOT_FOUND. TestIamPermissions and
+	// CreateTask left no entry.
+	recordservice.CloudTasks: {
+		"CreateQueue":        {resource: 0},
+		"ListQueues":         {resource: 0},
+		"GetQueue":           {resource: 0},
+		"UpdateQueue":        {resource: 0},
+		"DeleteQueue":        {resource: 0},
+		"PurgeQueue":         {resource: 0},
+		"PauseQueue":         {resource: 0},
+		"ResumeQueue":        {resource: 0},
+		"GetIamPolicy":       {resource: 0},
+		"SetIamPolicy":       {resource: 0},
+		"TestIamPermissions": {resource: 0},
+		"ListTasks":          {resource: 0},
+		"GetTask":            {resource: 0},
+		"DeleteTask":         {resource: 0},
+		// Google documents that CreateTask does not generate an audit log.
+		"CreateTask": {resource: 0},
+	},
 }
 
 type callKey struct {
@@ -104,7 +128,8 @@ type callCount struct {
 // audit records written before the gateway recorded it.
 type callIdentity struct {
 	callKey
-	digest string
+	service string
+	digest  string
 }
 
 type unmappedCall struct {
@@ -208,9 +233,13 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	filter := fmt.Sprintf(`protoPayload.serviceName="secretmanager.googleapis.com" AND `+
+	var hosts []string
+	for _, service := range recordservice.Services() {
+		hosts = append(hosts, fmt.Sprintf(`protoPayload.serviceName=%q`, service.Host))
+	}
+	filter := fmt.Sprintf(`(%s) AND `+
 		`protoPayload.authenticationInfo.principalEmail="%s" AND timestamp>="%s"`,
-		principal, since.Add(-logWindowSlack).UTC().Format(time.RFC3339Nano))
+		strings.Join(hosts, " OR "), principal, since.Add(-logWindowSlack).UTC().Format(time.RFC3339Nano))
 
 	deadline := c.now().Add(opts.wait)
 	// With no call that must appear, an early match proves nothing: wait the
@@ -218,13 +247,14 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 	_, optional := splitOptional(difference(expected, nil))
 	waitFull := optional == result.Expected
 	previousMatch := false
+	var actual map[callIdentity]int
 	for {
 		entries, err := api.ListLogEntries(ctx, opts.project, filter)
 		if err != nil {
 			return 2, err
 		}
 		result.Polls++
-		actual := loggedCalls(entries, opts, expected)
+		actual = loggedCalls(entries, opts, expected)
 		result.Actual = total(actual)
 		result.MissingInCloudLogs, result.UnloggedOptional = splitOptional(difference(expected, actual))
 		result.UnexpectedInCloudLogs = difference(actual, expected)
@@ -247,21 +277,39 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	// Listing is itself a logged ListSecrets call, so it runs after the last log query.
-	names, err := api.ListSecretNames(ctx, opts.project, "name:"+opts.run)
-	if err != nil {
-		if len(result.UnexpectedInCloudLogs) > 0 {
-			// Keep the mismatch verdict if the subsequent resource check fails.
-			code, writeErr := writeReconcileResult(opts.out, result)
-			return code, errors.Join(err, writeErr)
-		}
-		return 2, err
+	// Listing is itself audited, so it runs after the last log query.
+	active := make(map[string]bool)
+	for call := range expected {
+		active[call.service] = true
+	}
+	for call := range actual {
+		active[call.service] = true
 	}
 	result.LeftoverResources = []string{}
-	for _, name := range names {
-		_, rest, ok := strings.Cut(strings.TrimPrefix(name, "projects/"), "/")
-		if ok && strings.HasPrefix(name, "projects/") && strings.HasPrefix(rest, "secrets/"+opts.run+"-") {
-			result.LeftoverResources = append(result.LeftoverResources, name)
+	for _, service := range recordservice.Services() {
+		// Preserve the project-wide secret check for acceptance and old audits.
+		// A regional scan is needed only when the run involves that service.
+		if service.Regional && !active[service.Proto] {
+			continue
+		}
+		filter := "name:" + opts.run
+		if service.SubstringFilter {
+			filter += "-"
+		}
+		names, err := api.ListResourceNames(ctx, service, opts.project, filter)
+		if err != nil {
+			if len(result.UnexpectedInCloudLogs) > 0 {
+				// Keep the mismatch verdict if the subsequent resource check fails.
+				code, writeErr := writeReconcileResult(opts.out, result)
+				return code, errors.Join(err, writeErr)
+			}
+			return 2, err
+		}
+		for _, name := range names {
+			root, _, _ := strings.Cut(strings.TrimPrefix(name, "projects/"), "/")
+			if parent := service.Parent(name, root); parent != "" && strings.HasPrefix(service.ResourceID(name, parent), opts.run+"-") {
+				result.LeftoverResources = append(result.LeftoverResources, name)
+			}
 		}
 	}
 	return writeReconcileResult(opts.out, result)
@@ -298,7 +346,7 @@ func cleanGatewaySummary(path string) bool {
 		summary.CleanShutdown && !summary.AuditError && strings.TrimSpace(summary.WorkID) != ""
 }
 
-// readForwarded returns the forwarded Secret Manager calls as a multiset and
+// readForwarded returns the forwarded calls as a multiset and
 // the time of the earliest audit record. It records calls it cannot reconcile.
 func readForwarded(r io.Reader, result *reconcileResult) (map[callIdentity]int, time.Time, error) {
 	expected := make(map[callIdentity]int)
@@ -350,8 +398,8 @@ func readForwarded(r io.Reader, result *reconcileResult) (map[callIdentity]int, 
 		if rec.Decision != "forwarded" {
 			continue
 		}
-		mapping, ok := secretManagerLogs[rec.Method]
-		if !ok || rec.Service != secretManagerService {
+		mapping, ok := serviceLogs[rec.Service][rec.Method]
+		if !ok {
 			unmapped[unmappedCall{rec.Service, rec.Method, resource}]++
 			continue
 		}
@@ -359,7 +407,7 @@ func readForwarded(r io.Reader, result *reconcileResult) (map[callIdentity]int, 
 			readErr = invalid
 			break
 		}
-		call := callIdentity{callKey: callKey{rec.Method, rec.Resources[mapping.resource], rec.UpstreamCode}}
+		call := callIdentity{callKey: callKey{rec.Method, rec.Resources[mapping.resource], rec.UpstreamCode}, service: rec.Service}
 		if rec.ResourceSHA256 != nil {
 			if len(rec.ResourceSHA256) != len(rec.Resources) || !resourceHash.MatchString(rec.ResourceSHA256[mapping.resource]) {
 				readErr = invalid
@@ -398,19 +446,27 @@ func loggedCalls(entries []gcprest.LogEntry, opts reconcileOptions, expected map
 			}
 			seen[id] = true
 		}
-		method := entry.ProtoPayload.MethodName
-		method = method[strings.LastIndexByte(method, '.')+1:]
+		fullMethod := entry.ProtoPayload.MethodName
+		i := strings.LastIndexByte(fullMethod, '.') + 1
+		service, method := strings.TrimSuffix(fullMethod[:i], "."), fullMethod[i:]
+		// The host identifies the service even if the logged method has another prefix.
+		if config := recordservice.ByHost(entry.ProtoPayload.ServiceName); config.Proto != "" {
+			service = config.Proto
+		}
 		resource := entry.ProtoPayload.ResourceName
+		if config := recordservice.ByProto(service); config.Regional {
+			resource = strings.TrimPrefix(resource, "//"+config.Host+"/")
+		}
 		if opts.number != "" {
 			if rest, ok := strings.CutPrefix(resource, "projects/"+opts.number); ok && (rest == "" || rest[0] == '/') {
 				resource = "projects/" + opts.project + rest
 			}
 		}
-		if mapping, ok := secretManagerLogs[method]; ok && mapping.normalize != nil {
+		if mapping, ok := serviceLogs[service][method]; ok && mapping.normalize != nil {
 			resource = mapping.normalize(resource, opts.project)
 		}
 		// The gateway audit shortens long names; reports show that form.
-		call := callIdentity{callKey: callKey{method, extpolicy.AuditResourceName(resource), rpccode.Code(entry.StatusCode()).String()}}
+		call := callIdentity{callKey: callKey{method, extpolicy.AuditResourceName(resource), rpccode.Code(entry.StatusCode()).String()}, service: service}
 		if expected[call] == 0 {
 			call.digest = extpolicy.ResourceDigest(resource)
 		}
@@ -420,14 +476,14 @@ func loggedCalls(entries []gcprest.LogEntry, opts reconcileOptions, expected map
 }
 
 // splitOptional separates missing calls that Cloud Audit Logs does not
-// reliably record: TestIamPermissions (documented as unlogged) and calls the
+// reliably record: TestIamPermissions and CreateTask (documented as unlogged) and calls the
 // service rejected with INVALID_ARGUMENT or ABORTED (observed 2026-12-01 and
 // 2026-12-02: most such calls were not logged). When such a call is logged, it must still match a forwarded call.
 func splitOptional(missing []callCount) ([]callCount, int) {
 	required := []callCount{}
 	optional := 0
 	for _, call := range missing {
-		if call.Method == "TestIamPermissions" || call.Code == "INVALID_ARGUMENT" || call.Code == "ABORTED" {
+		if call.Method == "TestIamPermissions" || call.Method == "CreateTask" || call.Code == "INVALID_ARGUMENT" || call.Code == "ABORTED" {
 			optional += call.Count
 			continue
 		}

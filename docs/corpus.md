@@ -7,8 +7,8 @@ The corpus commands use local files and linked protobuf descriptors.
 Store one YAML file per scenario at `<dir>/<service>/<slug>.yaml`. A corpus
 directory holds at most 1,000 scenario files of up to 64 KiB each. The name
 must match the path without its extension. Slugs match `[a-z0-9-]{3,60}`.
-The `secretmanager` service maps to
-`google.cloud.secretmanager.v1.SecretManagerService`.
+The `secretmanager` directory maps to `google.cloud.secretmanager.v1.SecretManagerService`.
+The `cloudtasks` directory maps to `google.cloud.tasks.v2.CloudTasks`.
 
 ```yaml
 name: secretmanager/add-version-missing-secret
@@ -38,6 +38,38 @@ Start secret names with `projects/${PROJECT}/secrets/${RUN}-<slug>-`.
 Use `projects/${PROJECT}` as the parent for ListSecrets. Each CreateSecret
 in `steps` requires a DeleteSecret in `cleanup` for its composed name.
 
+Cloud Tasks queue names start with
+`projects/${PROJECT}/locations/<location>/queues/${RUN}-<slug>-`. Use a literal
+location that Cloud Tasks supports, because the recorder lists every referenced
+location after the scenario and a failed list stops the run. Use
+`projects/${PROJECT}/locations/<location>` as the parent for CreateQueue and
+ListQueues. Include `filter: 'name:${RUN}-'`
+and a `page_size` from 1 to 100 for ListQueues. ListTasks takes a queue parent
+and also requires an explicit page size from 1 to 100. Each CreateQueue or
+UpdateQueue in `steps` requires a DeleteQueue in `cleanup` for the same name.
+UpdateQueue can create a missing queue. DeleteQueue removes its tasks as well.
+
+```yaml
+name: cloudtasks/create-queue
+rpc_under_test: CreateQueue
+cost: free
+steps:
+  - id: create
+    rpc: google.cloud.tasks.v2.CloudTasks/CreateQueue
+    request:
+      parent: 'projects/${PROJECT}/locations/us-central1'
+      queue:
+        name: 'projects/${PROJECT}/locations/us-central1/queues/${RUN}-create-queue-a'
+        retry_config: {max_attempts: 2, min_backoff: 1s, max_backoff: 4s}
+cleanup:
+  - id: delete
+    rpc: google.cloud.tasks.v2.CloudTasks/DeleteQueue
+    request:
+      name: 'projects/${PROJECT}/locations/us-central1/queues/${RUN}-create-queue-a'
+```
+
+See [Adding a service](adding-a-service.md) for the registry and policy wiring.
+
 ## Recordings
 
 Store one JSON Lines file per scenario and pass at
@@ -63,7 +95,7 @@ Redaction replaces configured originals in JSON strings. The default
 replacements are `example-project`, `123456789012`,
 `test-member@example-project.iam.gserviceaccount.com`, and
 `recorder@example-project.iam.gserviceaccount.com`. The run prefix becomes
-`r0` (`recording.ExampleRun`), so secret IDs read `r0-<slug>-…`. Residual
+`r0` (`recording.ExampleRun`), so secret and queue IDs read `r0-<slug>-…`. Residual
 checks are case-insensitive.
 
 ## Commands
@@ -83,7 +115,9 @@ corpus mutate -scenarios <training-dir> -policy <file> -out <new-dir> -max <n> \
   includes that fact in the report. When `-min-per-rpc` is positive, each
   RPC also needs at least 5 training and 2 holdout scenarios after `split`;
   a shortfall is a `split` violation. The default of 8 is the smallest
-  group that meets both. Violations exit 1.
+  group that meets both. Counts are per service and method. When two services
+  use the same short method name, `per_rpc` uses the full RPC names for those
+  methods. Violations exit 1.
 - `split` copies each RPC's first `max(2, ceil(0.3*n))` scenarios by
   ascending SHA-256 of the scenario name into holdout, up to the group size.
   The remaining files go into training. It prints both counts as JSON.
@@ -117,12 +151,14 @@ shortest and longest project and run IDs the gateway accepts. The command
 checks the complete set again before moving it into `-out`.
 
 The budget counts one recording pass. Each scenario costs its step and
-cleanup calls in their policy categories plus the recorder's sweep reserve:
-3 reads per scenario and 1 write per create-shaped call. Categories ending
-in `-read` use `-job-read` and categories ending in `-write` use
-`-job-write`; each service needs exactly one of each. All input scenarios
-count as already recorded in the job. Their cost is subtracted first, and
-10% of the remainder (rounded up) is kept as a margin.
+cleanup calls in their policy categories plus the recorder's sweep reserve.
+The reserve covers 3 reads for each list scope (the project for Secret Manager,
+each referenced location for Cloud Tasks) and 1 write per create or upsert
+that can leave a resource. Each service needs one `*-read` and one `*-write`
+category. `-job-read` and `-job-write` apply to each service's categories
+independently. The cost of all input scenarios is subtracted from their own
+categories first. The command keeps 10% of each remainder (rounded up) as a
+margin.
 
 `-keys-out` receives the lines of `-previous`, then one stable key per chosen
 scenario in selection order. Pass that file as `-previous` in the next

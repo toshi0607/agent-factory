@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/cloudtasks/apiv2/cloudtaskspb"
 	"cloud.google.com/go/iam/apiv1/iampb"
 	smpb "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -29,24 +30,34 @@ import (
 
 	"github.com/toshi0607/agent-factory/internal/clientisolation"
 	"github.com/toshi0607/agent-factory/internal/recording"
+	"github.com/toshi0607/agent-factory/internal/recordservice"
 	"github.com/toshi0607/agent-factory/internal/scenario"
 )
 
 const (
-	testProject = "recording-test-project"
-	testNumber  = "876543210"
-	testMember  = "tester@example.invalid"
-	testAccount = "recorder-test@example.invalid"
-	testRun     = "rabcd1234567"
-	testParent  = "projects/" + testProject
+	secretManagerService = recordservice.SecretManager
+	testProject          = "recording-test-project"
+	testNumber           = "876543210"
+	testMember           = "tester@example.invalid"
+	testAccount          = "recorder-test@example.invalid"
+	testRun              = "rabcd1234567"
+	testParent           = "projects/" + testProject
 )
 
 type fakeGateway struct {
 	smpb.UnimplementedSecretManagerServiceServer
+	queues fakeQueueGateway
 	get    func(*smpb.GetSecretRequest) (*smpb.Secret, error)
 	update func(*smpb.UpdateSecretRequest) (*smpb.Secret, error)
 	list   func(*smpb.ListSecretsRequest) (*smpb.ListSecretsResponse, error)
 	delete func(*smpb.DeleteSecretRequest) (*emptypb.Empty, error)
+}
+
+type fakeQueueGateway struct {
+	cloudtaskspb.UnimplementedCloudTasksServer
+	createQueue func(*cloudtaskspb.CreateQueueRequest) (*cloudtaskspb.Queue, error)
+	listQueues  func(*cloudtaskspb.ListQueuesRequest) (*cloudtaskspb.ListQueuesResponse, error)
+	deleteQueue func(*cloudtaskspb.DeleteQueueRequest) (*emptypb.Empty, error)
 }
 
 func (g *fakeGateway) GetSecret(_ context.Context, req *smpb.GetSecretRequest) (*smpb.Secret, error) {
@@ -79,6 +90,18 @@ func (g *fakeGateway) GetIamPolicy(context.Context, *iampb.GetIamPolicyRequest) 
 	return &iampb.Policy{Version: int32(number)}, nil
 }
 
+func (g *fakeQueueGateway) CreateQueue(_ context.Context, req *cloudtaskspb.CreateQueueRequest) (*cloudtaskspb.Queue, error) {
+	return g.createQueue(req)
+}
+
+func (g *fakeQueueGateway) ListQueues(_ context.Context, req *cloudtaskspb.ListQueuesRequest) (*cloudtaskspb.ListQueuesResponse, error) {
+	return g.listQueues(req)
+}
+
+func (g *fakeQueueGateway) DeleteQueue(_ context.Context, req *cloudtaskspb.DeleteQueueRequest) (*emptypb.Empty, error) {
+	return g.deleteQueue(req)
+}
+
 func recorderTest(t *testing.T, g *fakeGateway, files map[string]string, isolated bool) (report, int, string, []string) {
 	t.Helper()
 	return recorderRun(t, t.Context(), g, files, isolated, nil)
@@ -94,21 +117,26 @@ func recorderRun(t *testing.T, ctx context.Context, g *fakeGateway, files map[st
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		mu.Lock()
-		calls = append(calls, strings.TrimPrefix(info.FullMethod, "/"+secretManagerService+"/"))
+		calls = append(calls, filepath.Base(info.FullMethod))
 		mu.Unlock()
 		return handler(ctx, req)
 	}))
 	smpb.RegisterSecretManagerServiceServer(server, g)
+	cloudtaskspb.RegisterCloudTasksServer(server, &g.queues)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 
 	scenarios, out := t.TempDir(), t.TempDir()
-	if err := os.Mkdir(filepath.Join(scenarios, "secretmanager"), 0o700); err != nil {
-		t.Fatal(err)
-	}
 	for slug, body := range files {
-		file := filepath.Join(scenarios, "secretmanager", slug+".yaml")
-		if err := os.WriteFile(file, []byte("name: secretmanager/"+slug+"\ncost: free\n"+body), 0o600); err != nil {
+		name := slug
+		if !strings.Contains(name, "/") {
+			name = "secretmanager/" + name
+		}
+		file := filepath.Join(scenarios, name+".yaml")
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("name: "+name+"\ncost: free\n"+body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -509,7 +537,7 @@ cleanup:
 }
 
 func TestAffordableReservesSweepLists(t *testing.T) {
-	get := scenario.Scenario{Steps: []scenario.Step{{RPC: secretManagerService + "/GetSecret"}}}
+	get := scenario.Scenario{Name: "secretmanager/get", Steps: []scenario.Step{{RPC: secretManagerService + "/GetSecret"}}}
 	for _, tc := range []struct {
 		repeatable bool
 		reads      int
@@ -583,4 +611,92 @@ func TestRecorderRepeatsSweepCancelledMidway(t *testing.T) {
 		t.Fatalf("gateway calls: %v, want %v", calls, want)
 	}
 	absent(t, out, "second")
+}
+
+func TestRecorderCloudTasksCleanupAndSweep(t *testing.T) {
+	const scenarioName = "cloudtasks/queue-case"
+	const location = "/locations/example-region"
+	const queuePath = location + "/queues/" + testRun + "-queue-case-a"
+	const body = `rpc_under_test: CreateQueue
+steps:
+  - id: create
+    rpc: google.cloud.tasks.v2.CloudTasks/CreateQueue
+    request:
+      parent: 'projects/${PROJECT}/locations/example-region'
+      queue: {name: 'projects/${PROJECT}/locations/example-region/queues/${RUN}-queue-case-a'}
+cleanup:
+  - id: cleanup
+    rpc: google.cloud.tasks.v2.CloudTasks/DeleteQueue
+    request: {name: 'projects/${PROJECT}/locations/example-region/queues/${RUN}-queue-case-a'}
+`
+	for _, tc := range []struct {
+		name, reserved string
+		wantExit       int
+	}{
+		{"enough for paginated sweep", `{"reserved":{"tasks-read":3,"tasks-write":3}}`, 0},
+		{"short on reads", `{"reserved":{"tasks-read":2,"tasks-write":3}}`, 1},
+		{"short on writes", `{"reserved":{"tasks-read":3,"tasks-write":2,"sm-write":999}}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := testParent + queuePath
+			created, deletes, lists := false, 0, 0
+			g := &fakeGateway{queues: fakeQueueGateway{
+				createQueue: func(req *cloudtaskspb.CreateQueueRequest) (*cloudtaskspb.Queue, error) {
+					if req.GetQueue().GetName() != name || req.Parent != testParent+location {
+						t.Errorf("unexpected create request %v", req)
+					}
+					created = true
+					return req.Queue, nil
+				},
+				deleteQueue: func(req *cloudtaskspb.DeleteQueueRequest) (*emptypb.Empty, error) {
+					if req.Name != name || !created {
+						t.Errorf("unexpected delete request %v", req)
+					}
+					deletes++
+					if deletes == 1 {
+						return nil, status.Error(codes.FailedPrecondition, "cleanup failed")
+					}
+					created = false
+					return new(emptypb.Empty), nil
+				},
+				listQueues: func(req *cloudtaskspb.ListQueuesRequest) (*cloudtaskspb.ListQueuesResponse, error) {
+					lists++
+					if req.Parent != testParent+location || req.Filter != "name:"+testRun+"-" || req.PageSize != 100 ||
+						(req.PageToken == "next") != (lists == 2) {
+						t.Errorf("unexpected list request %v", req)
+					}
+					if lists == 2 {
+						return &cloudtaskspb.ListQueuesResponse{Queues: []*cloudtaskspb.Queue{{Name: "projects/" + testNumber + queuePath}}}, nil
+					}
+					res := &cloudtaskspb.ListQueuesResponse{Queues: []*cloudtaskspb.Queue{{Name: testParent + location + "/queues/unrelated-" + testRun + "-a"}}}
+					if lists == 1 {
+						res.NextPageToken = "next"
+					}
+					return res, nil
+				},
+			}}
+			reservation := filepath.Join(t.TempDir(), "reservation.json")
+			if err := os.WriteFile(reservation, []byte(tc.reserved), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			result, exit, out, calls := recorderRun(t, t.Context(), g, map[string]string{scenarioName: body}, true, nil, "-reservation", reservation)
+			if exit != tc.wantExit || result.Incomplete != (exit != 0) {
+				t.Fatalf("exit %d, report %+v", exit, result)
+			}
+			if exit != 0 {
+				if len(calls) != 0 {
+					t.Fatalf("sent %v before reserving the sweep", calls)
+				}
+				return
+			}
+			want := []string{"CreateQueue", "DeleteQueue", "ListQueues", "ListQueues", "DeleteQueue", "ListQueues"}
+			if !slices.Equal(calls, want) || result.Recorded != 1 || result.Swept != 1 || result.Calls["tasks-read"] != 3 || result.Calls["tasks-write"] != 3 {
+				t.Fatalf("calls %v, report %+v", calls, result)
+			}
+			data, err := os.ReadFile(filepath.Join(out, scenarioName+".jsonl"))
+			if err != nil || !bytes.Contains(data, []byte(`"cleanup":true`)) || strings.Contains(string(data), testRun) {
+				t.Fatalf("recording missing cleanup or redaction: %v", err)
+			}
+		})
+	}
 }

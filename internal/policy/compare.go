@@ -4,9 +4,10 @@ import (
 	"fmt"
 
 	_ "cloud.google.com/go/iam/apiv1/iampb"
-	_ "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
+
+	_ "github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
 // Compare configures the opaque fields used in corpus comparisons.

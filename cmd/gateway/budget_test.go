@@ -108,7 +108,7 @@ func TestReserveCommand(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || string(data) != "{\"month\":\"2026-11\",\"work_id\":\"work-1\",\"reserved\":{\"sm-read\":60,\"sm-write\":20,\"tasks-write\":10}}\n" {
+			if err != nil || string(data) != "{\"month\":\"2026-11\",\"work_id\":\"work-1\",\"reserved\":{\"sm-read\":60,\"sm-write\":20,\"tasks-read\":60,\"tasks-write\":20}}\n" {
 				t.Fatalf("output = %q, %v", data, err)
 			}
 			info, err := os.Stat(out)
@@ -119,8 +119,8 @@ func TestReserveCommand(t *testing.T) {
 				t.Errorf("reservation mode = %o, want 600", got)
 			}
 			if tc.state.month != "2026-11" || tc.state.workID != "work-1" ||
-				!maps.Equal(tc.state.counts, map[string]int{"sm-read": 60, "sm-write": 20, "tasks-write": 10}) ||
-				!maps.Equal(tc.state.monthly, map[string]int{"sm-read": 12000, "sm-write": 12000, "tasks-write": 500}) ||
+				!maps.Equal(tc.state.counts, map[string]int{"sm-read": 60, "sm-write": 20, "tasks-read": 60, "tasks-write": 20}) ||
+				!maps.Equal(tc.state.monthly, map[string]int{"sm-read": 12000, "sm-write": 12000, "tasks-read": 6000, "tasks-write": 6000}) ||
 				tc.state.meta != (factorystate.ReservationMeta{RunID: "42", RunAttempt: "2"}) {
 				t.Fatalf("reservation passed to ledger = %+v", tc.state)
 			}
@@ -151,7 +151,7 @@ func TestReserveRecordBudget(t *testing.T) {
 				return
 			}
 			reservation, err := readReservation(out)
-			want := map[string]int{"sm-read": 1200, "sm-write": 1200}
+			want := map[string]int{"sm-read": 1200, "sm-write": 1200, "tasks-read": 1200, "tasks-write": 1200}
 			if err != nil || !maps.Equal(reservation.Reserved, want) || !maps.Equal(state.counts, want) {
 				t.Fatalf("reservation = %+v, state counts %v, err %v", reservation, state.counts, err)
 			}
@@ -258,5 +258,61 @@ func writeBudgetFile(t *testing.T, path, data string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReserveRecordScenarioServices(t *testing.T) {
+	const tasksScenario = `name: cloudtasks/get-queue
+rpc_under_test: GetQueue
+cost: free
+steps:
+  - id: get
+    rpc: google.cloud.tasks.v2.CloudTasks/GetQueue
+    request: {name: 'projects/${PROJECT}/locations/example-region/queues/${RUN}-get-queue-a'}
+cleanup: []
+`
+	const smScenario = `name: secretmanager/get-secret
+rpc_under_test: GetSecret
+cost: free
+steps:
+  - id: get
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/GetSecret
+    request: {name: 'projects/${PROJECT}/secrets/${RUN}-get-secret-a'}
+cleanup: []
+`
+	for _, tc := range []struct {
+		name      string
+		tasks, sm bool
+		want      map[string]int
+	}{
+		{"queues only", true, false, map[string]int{"tasks-read": 1200, "tasks-write": 1200}},
+		{"secrets only", false, true, map[string]int{"sm-read": 1200, "sm-write": 1200}},
+		{"mixed", true, true, map[string]int{"tasks-read": 1200, "tasks-write": 1200, "sm-read": 1200, "sm-write": 1200}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.tasks {
+				if err := os.Mkdir(filepath.Join(dir, "cloudtasks"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeBudgetFile(t, filepath.Join(dir, "cloudtasks/get-queue.yaml"), tasksScenario)
+			}
+			if tc.sm {
+				if err := os.Mkdir(filepath.Join(dir, "secretmanager"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeBudgetFile(t, filepath.Join(dir, "secretmanager/get-secret.yaml"), smScenario)
+			}
+			state := new(fakeBudgetState)
+			out := filepath.Join(t.TempDir(), "reservation.json")
+			code, err := testCommands(state, io.Discard).reserve(t.Context(), []string{
+				"-policy", "../../policy/google-cloud-emulator.yaml", "-work-id", "work-1", "-out", out,
+				"-job-budget", "record_job_calls", "-scenarios", dir,
+			})
+			res, readErr := readReservation(out)
+			if code != 0 || err != nil || readErr != nil || !maps.Equal(state.counts, tc.want) || !maps.Equal(res.Reserved, tc.want) {
+				t.Fatalf("reserve = %d, %v, %v, ledger = %v, file = %v", code, err, readErr, state.counts, res.Reserved)
+			}
+		})
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"google.golang.org/genproto/googleapis/api/annotations"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+
+	"github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
 const (
@@ -112,7 +114,7 @@ func snake(name string) string {
 	return b.String()
 }
 
-// createShape describes an AIP-133 Create<X> method.
+// createShape describes an AIP-133 Create<X> method or a registered upsert.
 type createShape struct {
 	// id is the chain to the new resource ID: <x>_id, or the body's name.
 	id []protoreflect.FieldDescriptor
@@ -125,6 +127,12 @@ type createShape struct {
 func createShapeOf(method protoreflect.MethodDescriptor) *createShape {
 	resource, ok := strings.CutPrefix(string(method.Name()), "Create")
 	if !ok || resource == "" {
+		service := recordservice.ByProto(string(method.Parent().FullName()))
+		if service.Upsert == string(method.Name()) {
+			body := method.Input().Fields().ByName(protoreflect.Name(service.Body))
+			name := body.Message().Fields().ByName("name")
+			return &createShape{id: []protoreflect.FieldDescriptor{body, name}, deleteRPC: service.RPC(service.Delete)}
+		}
 		return nil
 	}
 	shape := &createShape{}

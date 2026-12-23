@@ -15,10 +15,11 @@ import (
 	"slices"
 	"strings"
 
-	_ "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"go.yaml.in/yaml/v3"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
+
+	"github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
 // Scenario is one ordered set of calls and its cleanup.
@@ -53,9 +54,6 @@ type Violation struct {
 }
 
 var (
-	services = map[string]string{
-		"secretmanager": "google.cloud.secretmanager.v1.SecretManagerService",
-	}
 	slugPattern = regexp.MustCompile(`^[a-z0-9-]{3,60}$`)
 	idPattern   = regexp.MustCompile(`^[a-z0-9-]+$`)
 )
@@ -206,7 +204,8 @@ func readLimited(root fs.FS, file string) ([]byte, error) {
 func (s *Scenario) validate(service, slug string, report func(string, string, string),
 	checkStep func(Step, func(string, string, string)),
 ) {
-	fullService := services[service]
+	config := recordservice.Lookup(service)
+	fullService := config.Proto
 	sd := serviceDescriptor(fullService)
 	if sd == nil {
 		report("", "service", fmt.Sprintf("unknown service %q", service))
@@ -248,15 +247,15 @@ func (s *Scenario) validate(service, slug string, report func(string, string, st
 			if !duplicate {
 				earlier[step.ID] = method
 			}
-			if service == "secretmanager" && method != nil && string(method.Parent().FullName()) == fullService {
-				step.checkResources(slug, report)
+			if method != nil && string(method.Parent().FullName()) == fullService {
+				checkResources(config, *step, slug, report)
 			}
 			if checkStep != nil {
 				checkStep(*step, report)
 			}
 		}
 	}
-	if service == "secretmanager" {
-		s.checkCleanup(fullService, report)
+	if fullService != "" {
+		checkCleanup(config, *s, report)
 	}
 }

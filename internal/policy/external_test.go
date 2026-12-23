@@ -30,6 +30,12 @@ func TestOptionalExternalPolicy(t *testing.T) {
 		p.External.Budgets.RecordJobCalls["sm-write"] != 1_200 || p.External.Budgets.RecordJobCalls["sm-read"] != 1_200 {
 		t.Fatalf("unexpected external budgets: %+v", p.External.Budgets)
 	}
+	for _, category := range []string{"tasks-read", "tasks-write"} {
+		job := map[string]int{"tasks-read": 60, "tasks-write": 20}[category]
+		if b := p.External.Budgets; b.MonthlyCalls[category] != 6_000 || b.JobCalls[category] != job || b.RecordJobCalls[category] != 1_200 {
+			t.Fatalf("unexpected %s budgets: %+v", category, b)
+		}
+	}
 }
 
 func TestInvalidExternalPolicies(t *testing.T) {

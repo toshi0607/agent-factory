@@ -1,4 +1,4 @@
-// Package gcprest reads Cloud Logging entries and Secret Manager secret names
+// Package gcprest reads Cloud Logging entries and recording resource names
 // and writes Cloud Monitoring metrics over REST. It reaches only the
 // Google hosts it needs, follows no redirects, caps response sizes, and keeps
 // request URLs and Google error messages out of its errors.
@@ -15,24 +15,27 @@ import (
 	"net/url"
 	"regexp"
 	"time"
+
+	"github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
 const (
 	loggingURL       = "https://logging.googleapis.com/v2/entries:list"
-	secretManagerURL = "https://secretmanager.googleapis.com/v1/"
 	requestTimeout   = 30 * time.Second
 	errorBodyLimit   = 16 << 10
 	pageBodyLimit    = 8 << 20
 	maxPages         = 50
 	logPageSize      = 1000
-	secretPageSize   = 250
+	resourcePageSize = 250
 )
 
-var allowedHosts = map[string]bool{
-	"logging.googleapis.com":       true,
-	"monitoring.googleapis.com":    true,
-	"secretmanager.googleapis.com": true,
-}
+var allowedHosts = func() map[string]bool {
+	hosts := map[string]bool{"logging.googleapis.com": true, "monitoring.googleapis.com": true}
+	for _, service := range recordservice.Services() {
+		hosts[service.Host] = true
+	}
+	return hosts
+}()
 
 // TokenSource supplies an OAuth access token for the cloud-platform scope.
 type TokenSource interface {
@@ -75,6 +78,7 @@ type LogEntry struct {
 	Timestamp    string `json:"timestamp"`
 	ProtoPayload struct {
 		MethodName   string `json:"methodName"`
+		ServiceName  string `json:"serviceName"`
 		ResourceName string `json:"resourceName"`
 		Status       *struct {
 			Code *int32 `json:"code"`
@@ -128,40 +132,73 @@ func (c *Client) ListLogEntries(ctx context.Context, project, filter string) ([]
 	return nil, fmt.Errorf("%s: more than %d pages", operation, maxPages)
 }
 
-// ListSecretNames returns the full names of the project's secrets that
-// match the Secret Manager list filter.
-func (c *Client) ListSecretNames(ctx context.Context, project, filter string) ([]string, error) {
-	const operation = "Secret Manager secrets.list"
+// ListResourceNames lists project-wide resources of the registered service.
+// For regional services it discovers the project's locations before listing.
+func (c *Client) ListResourceNames(ctx context.Context, service recordservice.Service, project, filter string) ([]string, error) {
 	if !projectID.MatchString(project) {
-		return nil, errors.New(operation + ": invalid project")
+		return nil, errors.New("list recording resources: invalid project")
+	}
+	root := "projects/" + project
+	base := "https://" + service.Host + "/" + service.Version + "/"
+	parents := []string{root}
+	if service.Regional {
+		locations, err := c.listResources(ctx, base+root, "locations", "")
+		if err != nil {
+			return nil, err
+		}
+		parents = nil
+		for _, location := range locations {
+			parent := root + "/locations/" + location.LocationID
+			if service.Parent(parent, project) != parent {
+				return nil, errors.New("locations.list: invalid location")
+			}
+			parents = append(parents, parent)
+		}
 	}
 	var names []string
-	token := ""
+	for _, parent := range parents {
+		items, err := c.listResources(ctx, base+parent, service.Collection, filter)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			names = append(names, item.Name)
+		}
+	}
+	return names, nil
+}
+
+type resourceItem struct {
+	Name       string `json:"name"`
+	LocationID string `json:"locationId"`
+}
+
+func (c *Client) listResources(ctx context.Context, parent, collection, filter string) ([]resourceItem, error) {
+	operation := collection + ".list"
+	query := url.Values{"pageSize": {fmt.Sprint(resourcePageSize)}}
+	if filter != "" {
+		query.Set("filter", filter)
+	}
+	var items []resourceItem
 	for range maxPages {
-		query := url.Values{"pageSize": {fmt.Sprint(secretPageSize)}}
-		if filter != "" {
-			query.Set("filter", filter)
-		}
-		if token != "" {
-			query.Set("pageToken", token)
-		}
-		target := secretManagerURL + "projects/" + project + "/secrets?" + query.Encode()
-		var page struct {
-			Secrets []struct {
-				Name string `json:"name"`
-			} `json:"secrets"`
-			NextPageToken string `json:"nextPageToken"`
-		}
+		target := parent + "/" + collection + "?" + query.Encode()
+		var page map[string]json.RawMessage
 		if err := c.call(ctx, http.MethodGet, target, nil, operation, &page); err != nil {
 			return nil, err
 		}
-		for _, secret := range page.Secrets {
-			names = append(names, secret.Name)
+		var next string
+		var batch []resourceItem
+		if raw, ok := page[collection]; ok && json.Unmarshal(raw, &batch) != nil {
+			return nil, errors.New(operation + ": invalid resource list")
 		}
-		if page.NextPageToken == "" {
-			return names, nil
+		if raw, ok := page["nextPageToken"]; ok && json.Unmarshal(raw, &next) != nil {
+			return nil, errors.New(operation + ": invalid page token")
 		}
-		token = page.NextPageToken
+		items = append(items, batch...)
+		if next == "" {
+			return items, nil
+		}
+		query.Set("pageToken", next)
 	}
 	return nil, fmt.Errorf("%s: more than %d pages", operation, maxPages)
 }

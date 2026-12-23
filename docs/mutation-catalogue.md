@@ -160,11 +160,11 @@ rounds' keys, and the per-job call budgets.
    uses of this path in this RPC, variant index, h)`. The tier is the
    Tier column; `field-clear` takes 1 on `REQUIRED` fields and 3 otherwise.
 7. **Budget**: a scenario's cost per policy category is its step and
-   cleanup calls plus the recorder's sweep reserve (3 reads, and 1 write
-   per create-shaped step). Skip a candidate whose cost would push the
+   cleanup calls plus the recorder's sweep reserve (3 reads per list
+   scope, and 1 write per create or upsert step). Skip a candidate whose cost would push the
    chosen set over the job budget left after the scenarios already
    recorded in the same job, less a 10% margin. The default budget is
-   `record_job_calls` (1200 reads and 1200 writes); passes 1 and 2 each
+   `record_job_calls` (1200 reads and 1200 writes per service); passes 1 and 2 each
    spend it.
 8. **Output** the chosen candidates in selection order, together with
    their keys, so the next round can exclude them.

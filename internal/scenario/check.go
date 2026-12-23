@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
+	"github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
 // Report is the aggregate result of a corpus check.
@@ -30,7 +31,7 @@ const (
 func countByRPC(scenarios []Scenario) map[string]int {
 	counts := make(map[string]int)
 	for _, s := range scenarios {
-		counts[s.RPCUnderTest]++
+		counts[s.rpcUnderTest()]++
 	}
 	return counts
 }
@@ -80,82 +81,146 @@ func policyCheck(engine *extpolicy.Engine, runtime extpolicy.Runtime) func(Step,
 }
 
 func report(scenarios []Scenario, violations []Violation, minimum int) Report {
-	counts := make(map[string]int)
 	var counted []Scenario
+	methods := make(map[string]string)
+	shortNames := make(map[string]int)
 	for _, s := range scenarios {
-		service, _, _ := strings.Cut(s.Path, "/")
-		if sd := serviceDescriptor(services[service]); sd != nil && sd.Methods().ByName(protoreflect.Name(s.RPCUnderTest)) != nil {
-			counts[s.RPCUnderTest]++
+		if sd := serviceDescriptor(s.Service().Proto); sd != nil && sd.Methods().ByName(protoreflect.Name(s.RPCUnderTest)) != nil {
+			rpc := s.rpcUnderTest()
+			if _, ok := methods[rpc]; !ok {
+				methods[rpc] = s.RPCUnderTest
+				shortNames[s.RPCUnderTest]++
+			}
 			counted = append(counted, s)
 		}
 	}
 	training, holdout := Split(counted)
 	trainingCounts, holdoutCounts := countByRPC(training), countByRPC(holdout)
-	for _, rpc := range slices.Sorted(maps.Keys(counts)) {
-		if count := counts[rpc]; count < minimum {
-			violations = append(violations, Violation{Rule: "min-per-rpc", Detail: fmt.Sprintf("%s has %d scenarios, need %d", rpc, count, minimum)})
+	counts := make(map[string]int, len(methods))
+	for _, rpc := range slices.Sorted(maps.Keys(methods)) {
+		name := methods[rpc]
+		if shortNames[name] > 1 {
+			name = rpc
+		}
+		count := trainingCounts[rpc] + holdoutCounts[rpc]
+		counts[name] = count
+		if count < minimum {
+			violations = append(violations, Violation{Rule: "min-per-rpc", Detail: fmt.Sprintf("%s has %d scenarios, need %d", name, count, minimum)})
 		}
 		if minimum > 0 && (trainingCounts[rpc] < MinTrainingPerRPC || holdoutCounts[rpc] < MinHoldoutPerRPC) {
 			violations = append(violations, Violation{Rule: "split", Detail: fmt.Sprintf(
 				"%s splits into %d training and %d holdout scenarios, need %d and %d",
-				rpc, trainingCounts[rpc], holdoutCounts[rpc], MinTrainingPerRPC, MinHoldoutPerRPC)})
+				name, trainingCounts[rpc], holdoutCounts[rpc], MinTrainingPerRPC, MinHoldoutPerRPC)})
 		}
 	}
 	return Report{len(scenarios), violations, counts}
 }
 
-func (s Step) checkResources(slug string, report func(string, string, string)) {
-	prefix := "projects/${PROJECT}/secrets/${RUN}-" + slug + "-"
-	check := func(field string, raw any, exists bool) {
-		if exists {
-			if name, ok := raw.(string); !ok || !strings.HasPrefix(name, prefix) {
-				report(s.ID, "resource", fmt.Sprintf("%s must start with %q", field, prefix))
+// resourceFields extracts resource names in the templates, before variables are resolved.
+func resourceFields(s recordservice.Service, request map[string]any) map[string]any {
+	fields := make(map[string]any)
+	for _, field := range []string{"name", "resource", "parent"} {
+		if raw, ok := request[field]; ok {
+			fields[field] = raw
+		}
+	}
+	bodies := []string{s.Body}
+	if s.Regional {
+		bodies = append(bodies, "task")
+	}
+	for _, body := range bodies {
+		if nested, ok := request[body].(map[string]any); ok {
+			if raw, ok := nested["name"]; ok {
+				fields[body+".name"] = raw
 			}
 		}
 	}
-	for _, field := range []string{"name", "resource"} {
-		raw, exists := s.Request[field]
-		check(field, raw, exists)
+	return fields
+}
+
+func checkResources(s recordservice.Service, step Step, slug string, report func(string, string, string)) {
+	const project = "${PROJECT}"
+	fields := resourceFields(s, step.Request)
+	method := string(step.method.Name())
+	check := func(field string, raw any) {
+		name, ok := raw.(string)
+		parent := s.Parent(name, project)
+		prefix := parent + "/" + s.Collection + "/${RUN}-" + slug + "-"
+		if ok && parent != "" && strings.HasPrefix(name, prefix) {
+			return
+		}
+		if parent == "" {
+			root := "projects/${PROJECT}"
+			if s.Regional {
+				root += "/locations/<location>"
+			}
+			prefix = root + "/" + s.Collection + "/${RUN}-" + slug + "-"
+		}
+		report(step.ID, "resource", fmt.Sprintf("%s must start with %q", field, prefix))
 	}
-	if secret, ok := s.Request["secret"].(map[string]any); ok {
-		raw, exists := secret["name"]
-		check("secret.name", raw, exists)
+	for _, field := range []string{"name", "resource", s.Body + ".name", "task.name"} {
+		if raw, ok := fields[field]; ok {
+			check(field, raw)
+		}
 	}
-	switch s.method.Name() {
-	case "CreateSecret":
-		check("parent + secret_id", s.createdName(), true)
-	case "ListSecrets":
-		if parent, _ := s.Request["parent"].(string); parent != "projects/${PROJECT}" {
-			report(s.ID, "resource", "ListSecrets parent must equal projects/${PROJECT}")
+	switch {
+	case method == s.Create && s.CreateID != "":
+		check("parent + "+s.CreateID, createdName(s, step))
+	case method == s.List || method == s.Create:
+		parent, _ := fields["parent"].(string)
+		if parent == "" || parent != s.Parent(parent, project) {
+			want := "projects/${PROJECT}"
+			if s.Regional {
+				want += "/locations/<location>"
+			}
+			report(step.ID, "resource", method+" parent must equal "+want)
 		}
 	default:
-		raw, exists := s.Request["parent"]
-		check("parent", raw, exists)
+		if raw, ok := fields["parent"]; ok {
+			check("parent", raw)
+		}
+	}
+	if s.Regional && s.Creates(step.RPC) {
+		if _, present := fields[s.Body+".name"]; !present {
+			check(s.Body+".name", nil)
+		}
 	}
 }
 
-func (s Step) createdName() string {
-	parent, _ := s.Request["parent"].(string)
-	id, ok := s.Request["secret_id"]
+func createdName(s recordservice.Service, step Step) string {
+	if s.CreateID == "" {
+		name, _ := resourceFields(s, step.Request)[s.Body+".name"].(string)
+		return name
+	}
+	parent, _ := step.Request["parent"].(string)
+	id, ok := step.Request[s.CreateID]
 	if !ok {
-		id = s.Request["secretId"]
+		id = step.Request[s.Body+"Id"]
 	}
-	secretID, _ := id.(string)
-	return parent + "/secrets/" + secretID
+	resourceID, _ := id.(string)
+	return parent + "/" + s.Collection + "/" + resourceID
 }
 
-func (s Scenario) checkCleanup(service string, report func(string, string, string)) {
+func checkCleanup(s recordservice.Service, scenario Scenario, report func(string, string, string)) {
 	deletes := make(map[string]bool)
-	for _, step := range s.Cleanup {
-		if step.RPC == service+"/DeleteSecret" {
-			if name, ok := step.Request["name"].(string); ok {
+	for _, step := range scenario.Cleanup {
+		if step.RPC == s.RPC(s.Delete) {
+			if name, ok := step.Request["name"].(string); ok && name != "" {
 				deletes[name] = true
 			}
 		}
 	}
-	for _, step := range s.Steps {
-		if step.RPC == service+"/CreateSecret" && !deletes[step.createdName()] {
-			report(step.ID, "cleanup", "CreateSecret requires a matching DeleteSecret in cleanup")
+	for _, step := range scenario.Steps {
+		if s.Creates(step.RPC) && !deletes[createdName(s, step)] {
+			_, method, _ := strings.Cut(step.RPC, "/")
+			report(step.ID, "cleanup", method+" requires a matching "+s.Delete+" in cleanup")
+		}
+	}
+	if s.Regional {
+		for _, step := range scenario.Cleanup {
+			if s.Creates(step.RPC) {
+				report(step.ID, "cleanup", "cleanup cannot create resources")
+			}
 		}
 	}
 }

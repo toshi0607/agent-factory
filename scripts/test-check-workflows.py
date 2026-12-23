@@ -100,7 +100,12 @@ def mutations(source):
     yield "recorder without timeout", replace(source, "timeout --signal=TERM --kill-after=75 1500 docker run", "docker run")
     yield "recorder without cleanup grace", replace(source, "--kill-after=75 1500", "--kill-after=10 1500")
     yield "recorder without reservations", replace(
-        source, ' \\\n            -reserved-read "$RESERVED_READ" -reserved-write "$RESERVED_WRITE" 2>/dev/null', " 2>/dev/null"
+        source, ' \\\n            -reservation /etc/factory/reservation.json 2>/dev/null', " 2>/dev/null"
+    )
+    yield "writable reservation mount", replace(source, 'target=/etc/factory/reservation.json,readonly', 'target=/etc/factory/reservation.json')
+    yield "record reserves every service", replace(source, ' -scenarios "$scenarios")', ')')
+    yield "holdout reserves training categories", replace(
+        source, 'scenarios="$RUNNER_TEMP/recorder-private/holdout"', 'scenarios="$RUNNER_TEMP/caller/corpus/scenarios"'
     )
     yield "holdout audit in artifact", replace(source, 'elif [[ "$SCENARIO_SET" == training ]]; then\n                # Reconcile', 'else\n                # Reconcile')
     yield "second audit copy", replace(

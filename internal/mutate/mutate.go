@@ -411,44 +411,17 @@ func (g *generator) classes(service string) (read, write string, err error) {
 	return read, write, nil
 }
 
-// cost mirrors the recorder's reservation: every step and cleanup call, three
-// list calls for the sweep, and one delete per create-shaped call.
+// cost uses the same call estimate as the recorder.
 func (g *generator) cost(s scenario.Scenario) map[string]int {
 	need := make(map[string]int)
-	for _, step := range slices.Concat(s.Steps, s.Cleanup) {
-		category, ok := g.engine.Category("/" + step.RPC)
+	for rpc, count := range s.CallCost(true) {
+		category, ok := g.engine.Category("/" + rpc)
 		if !ok {
 			category = "uncategorized"
 		}
-		need[category]++
-		service, _, _ := strings.Cut(step.RPC, "/")
-		if md, err := scenario.Method(step.RPC); err == nil && createShapeOf(md) != nil {
-			_, write, err := g.classes(service)
-			if err != nil {
-				write = "uncategorized"
-			}
-			need[write]++
-		}
-	}
-	if len(s.Steps) > 0 {
-		service, _, _ := strings.Cut(s.Steps[0].RPC, "/")
-		read, _, err := g.classes(service)
-		if err != nil {
-			read = "uncategorized"
-		}
-		need[read] += 3
+		need[category] += count
 	}
 	return need
-}
-
-func (g *generator) budgetClass(category string) (string, bool) {
-	switch {
-	case strings.HasSuffix(category, "-read"):
-		return "read", true
-	case strings.HasSuffix(category, "-write"):
-		return "write", true
-	}
-	return "", false
 }
 
 type tuple struct {
@@ -498,23 +471,26 @@ func (g *generator) selectCandidates(gated []*candidate, existing map[string]boo
 
 	// All input scenarios count as already recorded, including generated ones.
 	spent := map[string]int{}
-	used := map[string]int{}
+	limits := map[string]int{}
 	for _, s := range g.Bases {
+		service := s.Service().Proto
+		read, write, err := g.classes(service)
+		if err != nil {
+			return Result{}, err
+		}
+		limits[read], limits[write] = g.JobRead, g.JobWrite
 		for category, n := range g.cost(s) {
-			class, ok := g.budgetClass(category)
-			if !ok {
+			if category != read && category != write {
 				return Result{}, errors.New("a base step has no read or write budget category")
 			}
-			used[class] += n
 			g.report.EstimatedCalls[category] += n
 		}
 	}
-	// The margin is 10% (rounded up) of the remaining budget.
-	available := func(job, used int) int {
-		left := job - used
-		return max(0, left-(left+9)/10)
+	// The margin is 10% (rounded up) of each category's remaining budget.
+	for category, job := range limits {
+		left := job - g.report.EstimatedCalls[category]
+		limits[category] = max(0, left-(left+9)/10)
 	}
-	limit := map[string]int{"read": available(g.JobRead, used["read"]), "write": available(g.JobWrite, used["write"])}
 
 	prefixes := make(map[string]string)
 	for name := range existing {
@@ -551,8 +527,7 @@ func (g *generator) selectCandidates(gated []*candidate, existing map[string]boo
 				progressed = true
 				fits := true
 				for category, n := range c.cost {
-					class, ok := g.budgetClass(category)
-					if !ok || spent[class]+n > limit[class] {
+					if spent[category]+n > limits[category] {
 						fits = false
 					}
 				}
@@ -566,8 +541,7 @@ func (g *generator) selectCandidates(gated []*candidate, existing map[string]boo
 				}
 				prefixes[c.hash[:12]] = name
 				for category, n := range c.cost {
-					class, _ := g.budgetClass(category)
-					spent[class] += n
+					spent[category] += n
 					g.report.EstimatedCalls[category] += n
 				}
 				opRPC[rpc][c.op]++

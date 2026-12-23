@@ -512,7 +512,7 @@ if workflow_file == external_file:
     corpus = {"CORPUS_NAME": "${{ inputs.corpus_name }}", "SCENARIO_SET": selection["SCENARIO_SET"], "PASS": "${{ inputs.pass }}", **state}
     pinned = {
         "Reserve the job's external calls": {
-            "id": "reserve", "working-directory": "factory", "env": {"MODE": selection["MODE"], **state},
+            "id": "reserve", "working-directory": "factory", "env": {**selection, **state},
         },
         "Stop and remove the containers": {"env": selection},
         "Settle the reservation": {"env": state},
@@ -1195,7 +1195,7 @@ if workflow_file == external_file
             "PASS" => "${{ inputs.pass }}"}.merge(state)
   pinned = {
     "Reserve the job's external calls" => {
-      "id" => "reserve", "working-directory" => "factory", "env" => {"MODE" => selection["MODE"]}.merge(state)
+      "id" => "reserve", "working-directory" => "factory", "env" => selection.merge(state)
     },
     "Stop and remove the containers" => {"env" => selection},
     "Settle the reservation" => {"env" => state},
@@ -1415,12 +1415,13 @@ timeout --signal=TERM --kill-after=75 1500 docker run --name p0-ext-client --net
   --pids-limit 64 --memory 256m --log-driver=none --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
   --mount type=bind,source="$RUNNER_TEMP/bin/recorder",target=/opt/factory/recorder,readonly \
   --mount type=bind,source="$GITHUB_WORKSPACE/factory/policy/google-cloud-emulator.yaml",target=/etc/factory/policy.yaml,readonly \
+  --mount type=bind,source="$RUNNER_TEMP/gateway/reservation.json",target=/etc/factory/reservation.json,readonly \
   --mount type=bind,source="$scenarios",target=/scenarios,readonly \
   --mount type=bind,source="$private/recordings",target=/out \
   "$CHECK_IMAGE" /opt/factory/recorder -addr gateway:8443 -scenarios /scenarios -out /out \
   -project "$RECORD_PROJECT" -project-number "$RECORD_PROJECT_NUMBER" -run "$RUN_PREFIX" \
   -test-member "$TEST_MEMBER" -recorder-account "$RECORDER_ACCOUNT" -pass "$PASS" \
-  -reserved-read "$RESERVED_READ" -reserved-write "$RESERVED_WRITE" 2>/dev/null \
+  -reservation /etc/factory/reservation.json 2>/dev/null \
   | head -c 1048576 > "$private/report.json"
 BASH
 )
@@ -1678,7 +1679,11 @@ mkdir -m 0700 "$RUNNER_TEMP/gateway" "$RUNNER_TEMP/external"
 reservation="$RUNNER_TEMP/gateway/reservation.json"
 args=()
 if [[ "$MODE" == record ]]; then
-  args=(-job-budget record_job_calls)
+  scenarios="$RUNNER_TEMP/recorder-private/holdout"
+  if [[ "$SCENARIO_SET" == training ]]; then
+    scenarios="$RUNNER_TEMP/caller/corpus/scenarios"
+  fi
+  args=(-job-budget record_job_calls -scenarios "$scenarios")
 fi
 status=0
 "$RUNNER_TEMP/bin/gateway" reserve -policy policy/google-cloud-emulator.yaml \
@@ -1695,13 +1700,15 @@ esac
 printf 'reserved=true\n' >> "$GITHUB_OUTPUT"
 chmod 0644 "$reservation"
 cp -- "$reservation" "$RUNNER_TEMP/external/reservation.json"
-reserved_read="$(jq -er '.reserved["sm-read"]' "$reservation")"
-reserved_write="$(jq -er '.reserved["sm-write"]' "$reservation")"
-if [[ ! "$reserved_read" =~ ^[1-9][0-9]{0,5}$ || ! "$reserved_write" =~ ^[1-9][0-9]{0,5}$ ]]; then
-  printf 'The reservation has no Secret Manager read and write counts\n' >&2
-  exit 1
+if [[ "$MODE" == acceptance ]]; then
+  reserved_read="$(jq -er '.reserved["sm-read"]' "$reservation")"
+  reserved_write="$(jq -er '.reserved["sm-write"]' "$reservation")"
+  if [[ ! "$reserved_read" =~ ^[1-9][0-9]{0,5}$ || ! "$reserved_write" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    printf 'The reservation has no Secret Manager read and write counts\n' >&2
+    exit 1
+  fi
+  printf 'RESERVED_READ=%s\nRESERVED_WRITE=%s\n' "$reserved_read" "$reserved_write" >> "$GITHUB_ENV"
 fi
-printf 'RESERVED_READ=%s\nRESERVED_WRITE=%s\n' "$reserved_read" "$reserved_write" >> "$GITHUB_ENV"
 BASH
 IFS= read -r -d '' external_settle_step <<'BASH' || true
 set -euo pipefail

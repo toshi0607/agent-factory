@@ -220,3 +220,37 @@ func TestMutateUnwritableKeyList(t *testing.T) {
 		t.Fatalf("key list failure left output: %v", err)
 	}
 }
+
+func TestMutateWithTwoServices(t *testing.T) {
+	bases := t.TempDir()
+	putFile(t, filepath.Join(bases, "cloudtasks/queue-case.yaml"), []byte(queueScenario))
+	// The Secret Manager base exhausts its read budget by itself.
+	putFile(t, filepath.Join(bases, "secretmanager/list-queues.yaml"), []byte(`name: secretmanager/list-queues
+rpc_under_test: ListSecrets
+cost: free
+steps:
+  - id: list-a
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/ListSecrets
+    request: {parent: 'projects/${PROJECT}', page_size: 5, filter: 'name:${RUN}-'}
+  - id: list-b
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/ListSecrets
+    request: {parent: 'projects/${PROJECT}', page_size: 5, filter: 'name:${RUN}-'}
+  - id: list-c
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/ListSecrets
+    request: {parent: 'projects/${PROJECT}', page_size: 5, filter: 'name:${RUN}-'}
+  - id: list-d
+    rpc: google.cloud.secretmanager.v1.SecretManagerService/ListSecrets
+    request: {parent: 'projects/${PROJECT}', page_size: 5, filter: 'name:${RUN}-'}
+cleanup: []
+`))
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	const policy = "../../policy/google-cloud-emulator.yaml"
+	report := runCommand[mutate.Report](t, 0, "mutate", "-scenarios", bases, "-policy", policy, "-out", out,
+		"-job-read", "7", "-job-write", "20", "-max", "100", "-keys-out", filepath.Join(dir, "keys"))
+	if report.Chosen != 1 || report.ChosenPerRPC["google.cloud.tasks.v2.CloudTasks/CreateQueue"] != 1 ||
+		report.EstimatedCalls["sm-read"] != 7 || report.EstimatedCalls["tasks-read"] != 6 || report.EstimatedCalls["tasks-write"] != 12 {
+		t.Fatalf("mutation report = %+v", report)
+	}
+	runCommand[scenario.Report](t, 0, "check", "-scenarios", out, "-policy", policy, "-min-per-rpc", "0")
+}

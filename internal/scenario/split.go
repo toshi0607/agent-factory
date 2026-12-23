@@ -16,7 +16,8 @@ func Split(scenarios []Scenario) (training, holdout []Scenario) {
 	}
 	groups := make(map[string][]ranked)
 	for _, s := range scenarios {
-		groups[s.RPCUnderTest] = append(groups[s.RPCUnderTest], ranked{s, sha256.Sum256([]byte(s.Name))})
+		rpc := s.rpcUnderTest()
+		groups[rpc] = append(groups[rpc], ranked{s, sha256.Sum256([]byte(s.Name))})
 	}
 	for _, rpc := range slices.Sorted(maps.Keys(groups)) {
 		group := groups[rpc]

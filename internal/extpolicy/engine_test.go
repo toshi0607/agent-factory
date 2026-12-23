@@ -350,6 +350,18 @@ func TestQueueResources(t *testing.T) {
 		{"create other location", "CreateQueue", "condition:queue-parent", &cloudtaskspb.CreateQueueRequest{Parent: project + "/locations/other-region", Queue: &cloudtaskspb.Queue{Name: queue}}},
 		{"create target override", "CreateQueue", "field:queue.http_target", &cloudtaskspb.CreateQueueRequest{Parent: location, Queue: &cloudtaskspb.Queue{Name: queue, HttpTarget: &cloudtaskspb.HttpTarget{}}}},
 		{"create App Engine override", "CreateQueue", "field:queue.app_engine_routing_override", &cloudtaskspb.CreateQueueRequest{Parent: location, Queue: &cloudtaskspb.Queue{Name: queue, AppEngineRoutingOverride: &cloudtaskspb.AppEngineRouting{}}}},
+		{"create logging config", "CreateQueue", "field:queue.stackdriver_logging_config", &cloudtaskspb.CreateQueueRequest{Parent: location, Queue: &cloudtaskspb.Queue{Name: queue, StackdriverLoggingConfig: &cloudtaskspb.StackdriverLoggingConfig{SamplingRatio: 1}}}},
+		{"update App Engine override", "UpdateQueue", "field:queue.app_engine_routing_override", &cloudtaskspb.UpdateQueueRequest{Queue: &cloudtaskspb.Queue{Name: queue, AppEngineRoutingOverride: &cloudtaskspb.AppEngineRouting{}}}},
+		{"update wrong prefix", "UpdateQueue", "resource:name", &cloudtaskspb.UpdateQueueRequest{Queue: &cloudtaskspb.Queue{Name: location + "/queues/queue"}}},
+		{"get", "GetQueue", "", &cloudtaskspb.GetQueueRequest{Name: queue}},
+		{"purge", "PurgeQueue", "", &cloudtaskspb.PurgeQueueRequest{Name: queue}},
+		{"pause", "PauseQueue", "", &cloudtaskspb.PauseQueueRequest{Name: queue}},
+		{"resume", "ResumeQueue", "", &cloudtaskspb.ResumeQueueRequest{Name: queue}},
+		{"purge wrong prefix", "PurgeQueue", "resource:name", &cloudtaskspb.PurgeQueueRequest{Name: location + "/queues/queue"}},
+		{"get task", "GetTask", "", &cloudtaskspb.GetTaskRequest{Name: queue + "/tasks/" + run + "-task"}},
+		{"delete task", "DeleteTask", "", &cloudtaskspb.DeleteTaskRequest{Name: queue + "/tasks/" + run + "-task"}},
+		{"delete task without prefix", "DeleteTask", "resource:name", &cloudtaskspb.DeleteTaskRequest{Name: queue + "/tasks/task"}},
+		{"run task", "RunTask", "method", &cloudtaskspb.RunTaskRequest{Name: queue + "/tasks/" + run + "-task"}},
 		{"delete", "DeleteQueue", "", &cloudtaskspb.DeleteQueueRequest{Name: queue}},
 		{"delete wrong prefix", "DeleteQueue", "resource:name", &cloudtaskspb.DeleteQueueRequest{Name: location + "/queues/queue"}},
 	} {
@@ -501,4 +513,57 @@ func TestCanonicalForward(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestQueueRetryBounds(t *testing.T) {
+	engine := load(t, example(t))
+	for _, tc := range []struct {
+		name, rule string
+		retry      *cloudtaskspb.RetryConfig
+	}{
+		{"omitted", "", nil},
+		{"lower endpoint", "", &cloudtaskspb.RetryConfig{MaxAttempts: 1, MinBackoff: &durationpb.Duration{Seconds: 1}}},
+		{"upper endpoint", "", &cloudtaskspb.RetryConfig{MaxAttempts: 4, MaxBackoff: &durationpb.Duration{Seconds: 4}}},
+		{"unlimited attempts", "condition:retry-attempts", &cloudtaskspb.RetryConfig{MaxAttempts: -1}},
+		{"too many attempts", "condition:retry-attempts", &cloudtaskspb.RetryConfig{MaxAttempts: 5}},
+		{"min below one second", "condition:retry-min-backoff", &cloudtaskspb.RetryConfig{MinBackoff: &durationpb.Duration{Nanos: 999999999}}},
+		{"max above four seconds", "condition:retry-max-backoff", &cloudtaskspb.RetryConfig{MaxBackoff: &durationpb.Duration{Seconds: 4, Nanos: 1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &cloudtaskspb.Queue{Name: queue, RetryConfig: tc.retry}
+			create := &cloudtaskspb.CreateQueueRequest{Parent: location, Queue: body}
+			update := &cloudtaskspb.UpdateQueueRequest{Queue: body, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"retry_config"}}}
+			assertRule(t, engine.Decide(runtime, "/"+tasks+"/CreateQueue", wire(t, create)), tc.rule)
+			assertRule(t, engine.Decide(runtime, "/"+tasks+"/UpdateQueue", wire(t, update)), tc.rule)
+		})
+	}
+}
+
+func TestQueueIAMAndLists(t *testing.T) {
+	engine := load(t, example(t))
+	const viewer = "roles/cloudtasks.viewer"
+	for _, tc := range []struct{ role, member, rule string }{
+		{viewer, "serviceAccount:" + member, ""},
+		{iamRole, "serviceAccount:" + member, "condition:iam-roles"},
+		{viewer, "allUsers", "condition:iam-members"},
+	} {
+		req := &iampb.SetIamPolicyRequest{Resource: queue, Policy: &iampb.Policy{
+			Bindings: []*iampb.Binding{{Role: tc.role, Members: []string{tc.member}}},
+		}}
+		assertRule(t, engine.Decide(runtime, "/"+tasks+"/SetIamPolicy", wire(t, req)), tc.rule)
+	}
+	list := &cloudtaskspb.ListQueuesRequest{Parent: location, PageSize: 100, Filter: "name:" + run + "-"}
+	assertRule(t, engine.Decide(runtime, "/"+tasks+"/ListQueues", wire(t, list)), "")
+	list.Parent = "projects/other-project/locations/example-region"
+	assertRule(t, engine.Decide(runtime, "/"+tasks+"/ListQueues", wire(t, list)), "resource:parent")
+	listTasks := &cloudtaskspb.ListTasksRequest{Parent: queue, PageSize: 100}
+	assertRule(t, engine.Decide(runtime, "/"+tasks+"/ListTasks", wire(t, listTasks)), "")
+	for _, size := range []int32{0, 101} {
+		listTasks.PageSize = size
+		assertRule(t, engine.Decide(runtime, "/"+tasks+"/ListTasks", wire(t, listTasks)), "condition:list-tasks-page-size")
+	}
+	mask := &cloudtaskspb.UpdateQueueRequest{Queue: &cloudtaskspb.Queue{Name: queue},
+		UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"app_engine_routing_override"}},
+	}
+	assertRule(t, engine.Decide(runtime, "/"+tasks+"/UpdateQueue", wire(t, mask)), "condition:queue-update-mask")
 }

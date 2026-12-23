@@ -8,27 +8,24 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	smpb "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	rpccode "google.golang.org/genproto/googleapis/rpc/code"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
-	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/toshi0607/agent-factory/internal/delivery"
 	"github.com/toshi0607/agent-factory/internal/recording"
+	"github.com/toshi0607/agent-factory/internal/recordservice"
 	"github.com/toshi0607/agent-factory/internal/scenario"
 )
-
-const secretManagerService = "google.cloud.secretmanager.v1.SecretManagerService"
 
 var (
 	errResidual  = errors.New("residual identifier")
@@ -93,7 +90,7 @@ func (r *recorder) recordScenario(ctx context.Context, s scenario.Scenario) {
 	}
 	err := delivery.WriteNew(out, func(dst io.Writer) error {
 		writer, err := recording.NewWriter(redactedWriter{dst, r.redactor}, recording.Header{
-			Scenario: s.Name, ScenarioSHA256: s.SHA256, RecordedAt: time.Now().UTC(), Pass: r.pass, Modules: r.modules,
+			Scenario: s.Name, ScenarioSHA256: s.SHA256, RecordedAt: time.Now().UTC(), Pass: r.pass, Modules: r.scenarioModules(s.Service()),
 		})
 		if err != nil {
 			return err
@@ -147,15 +144,18 @@ func (r *recorder) runScenario(ctx context.Context, s scenario.Scenario, writer 
 			}
 		}
 	}
-	detach()
-	swept := r.sweep(active, s.Name)
-	if !swept && active == ctx && ctx.Err() != nil {
-		// The cancellation arrived during the sweep. Repeat it on a fresh context.
+	service := s.Service()
+	for _, parent := range s.SweepParents(r.vars.Project) {
 		detach()
-		swept = r.sweep(active, s.Name)
-	}
-	if !swept {
-		r.stop()
+		swept := r.sweepParent(active, s.Name, service, parent)
+		if !swept && active == ctx && ctx.Err() != nil {
+			// Repeat only the sweep that was interrupted.
+			detach()
+			swept = r.sweepParent(active, s.Name, service, parent)
+		}
+		if !swept {
+			r.stop()
+		}
 	}
 	if failed == nil && r.stopped {
 		return errStopped
@@ -163,22 +163,25 @@ func (r *recorder) runScenario(ctx context.Context, s scenario.Scenario, writer 
 	return failed
 }
 
-// affordable reports whether the remaining reservation covers every step and
-// cleanup call of s plus the sweep: two lists (before and after its deletes),
-// one more list when the sweep can repeat, and one delete per CreateSecret.
-func (r *recorder) affordable(s scenario.Scenario, repeatable bool) bool {
-	need := make(map[string]int)
-	for _, step := range slices.Concat(s.Steps, s.Cleanup) {
-		need[r.category(step.RPC)]++
-		if step.RPC == secretManagerService+"/CreateSecret" {
-			need[r.category(secretManagerService+"/DeleteSecret")]++
+func (r *recorder) scenarioModules(service recordservice.Service) map[string]string {
+	modules := make(map[string]string, len(r.modules))
+	for key, version := range r.modules {
+		modules[key] = version
+	}
+	for _, other := range recordservice.Services() {
+		if other.Proto != service.Proto {
+			delete(modules, other.Module)
 		}
 	}
-	lists := 2
-	if repeatable {
-		lists++
+	return modules
+}
+
+// affordable reports whether the reservation covers the scenario and its sweep.
+func (r *recorder) affordable(s scenario.Scenario, repeatable bool) bool {
+	need := make(map[string]int)
+	for rpc, count := range s.CallCost(repeatable) {
+		need[r.category(rpc)] += count
 	}
-	need[r.category(secretManagerService+"/ListSecrets")] += lists
 	for category, n := range need {
 		if r.result.Calls[category]+n > r.reserved[category] {
 			return false
@@ -316,45 +319,66 @@ func (r *recorder) safe(value string) string {
 	return value
 }
 
-func (r *recorder) sweep(ctx context.Context, scenarioName string) bool {
-	parent := "projects/" + r.vars.Project
+func (r *recorder) sweepParent(ctx context.Context, name string, service recordservice.Service, parent string) bool {
+	listRPC, deleteRPC := service.RPC(service.List), service.RPC(service.Delete)
+	list, listErr := scenario.Method(listRPC)
+	del, deleteErr := scenario.Method(deleteRPC)
+	if listErr != nil || deleteErr != nil {
+		return false
+	}
 	prefix := r.vars.Run + "-"
-	req := &smpb.ListSecretsRequest{Parent: parent, Filter: "name:" + prefix, PageSize: 100}
+	request := scenario.Step{RPC: listRPC, Request: map[string]any{
+		"parent": parent, "filter": "name:" + prefix, "page_size": 100,
+	}}
+	numericParent := strings.Replace(parent, "projects/"+r.vars.Project, "projects/"+r.projectNumber, 1)
 	for range 5 {
-		res := new(smpb.ListSecretsResponse)
-		_, err := r.invoke(ctx, secretManagerService+"/ListSecrets", req, res)
-		if r.refused(scenarioName, "sweep-list", err) || err != nil {
+		req, err := request.Resolve(r.vars, nil)
+		if err != nil {
 			return false
 		}
-		if len(res.Secrets) == 0 {
-			if res.NextPageToken == "" {
-				return true
-			}
-			req.PageToken = res.NextPageToken
-			continue
+		res := dynamicpb.NewMessage(list.Output())
+		_, err = r.invoke(ctx, listRPC, req, res)
+		if r.refused(name, "sweep-list", err) || err != nil {
+			return false
 		}
-		for _, secret := range res.Secrets {
-			name := secret.GetName()
-			// Responses can use the project number in canonical resource names.
-			// Send only IDs confirmed to belong to this run, under the policy's project ID.
-			project, path, ok := strings.Cut(strings.TrimPrefix(name, "projects/"), "/")
-			id, validID := strings.CutPrefix(path, "secrets/"+prefix)
-			if !strings.HasPrefix(name, "projects/") || !ok || (project != r.vars.Project && project != r.projectNumber) ||
-				!validID || strings.Contains(id, "/") {
+		fields := res.Descriptor().Fields()
+		resources := res.Get(fields.ByName(protoreflect.Name(service.Collection))).List()
+		deleted := false
+		for i := 0; i < resources.Len(); i++ {
+			resource := resources.Get(i).Message()
+			fullName := resource.Get(resource.Descriptor().Fields().ByName("name")).String()
+			// The service can return canonical names containing a project number.
+			path := cmp.Or(service.ResourceID(fullName, parent), service.ResourceID(fullName, numericParent))
+			if path == "" {
 				return false
 			}
-			_, err := r.invoke(ctx, secretManagerService+"/DeleteSecret", &smpb.DeleteSecretRequest{
-				Name: parent + "/" + path,
-			}, new(emptypb.Empty))
-			if r.refused(scenarioName, "sweep-delete", err) {
+			if !strings.HasPrefix(path, prefix) {
+				if service.SubstringFilter {
+					continue
+				}
+				return false
+			}
+			deleteRequest := dynamicpb.NewMessage(del.Input())
+			deleteRequest.Set(del.Input().Fields().ByName("name"), protoreflect.ValueOfString(parent+"/"+service.Collection+"/"+path))
+			_, err := r.invoke(ctx, deleteRPC, deleteRequest, dynamicpb.NewMessage(del.Output()))
+			if r.refused(name, "sweep-delete", err) {
 				return false
 			}
 			if err == nil {
 				r.result.Swept++
 			}
+			deleted = true
 		}
-		// Deletions change the first page. Start from it on the next round.
-		req.PageToken = ""
+		if deleted {
+			// Deletions change the first page. Start from it on the next round.
+			delete(request.Request, "page_token")
+			continue
+		}
+		next := res.Get(fields.ByName("next_page_token")).String()
+		if next == "" {
+			return true
+		}
+		request.Request["page_token"] = next
 	}
 	return false
 }

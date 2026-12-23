@@ -15,6 +15,7 @@ import (
 	"github.com/toshi0607/agent-factory/internal/factorystate"
 	"github.com/toshi0607/agent-factory/internal/gateway"
 	"github.com/toshi0607/agent-factory/internal/policy"
+	"github.com/toshi0607/agent-factory/internal/scenario"
 )
 
 type budgetState interface {
@@ -55,10 +56,11 @@ func (c commands) reserve(ctx context.Context, args []string) (int, error) {
 	workID := flags.String("work-id", "", "work ID to reserve for")
 	out := flags.String("out", "", "new reservation JSON file")
 	jobBudget := flags.String("job-budget", "job_calls", "per-job budget to reserve")
+	scenarios := flags.String("scenarios", "", "scenario directory selecting categories from record_job_calls")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return 2, errors.New("invalid reserve flags")
 	}
-	if *jobBudget != "job_calls" && *jobBudget != "record_job_calls" {
+	if (*jobBudget != "job_calls" && *jobBudget != "record_job_calls") || (*scenarios != "" && *jobBudget != "record_job_calls") {
 		return 2, errors.New("invalid -job-budget")
 	}
 	if !factorystate.ValidWorkID(*workID) {
@@ -94,6 +96,12 @@ func (c commands) reserve(ctx context.Context, args []string) (int, error) {
 			return 2, errors.New("the policy has no record_job_calls budget")
 		}
 		res.Reserved = p.External.Budgets.RecordJobCalls
+		if *scenarios != "" {
+			res.Reserved, err = recordLimits(*scenarios, p.External)
+			if err != nil {
+				return 2, err
+			}
+		}
 	}
 	if _, err := os.Lstat(*out); !errors.Is(err, os.ErrNotExist) {
 		return 2, errors.New("-out must be a new file")
@@ -123,6 +131,35 @@ func (c commands) reserve(ctx context.Context, args []string) (int, error) {
 		return 2, errors.New("could not prepare -out")
 	}
 	return 0, nil
+}
+
+// recordLimits selects the policy categories for all services in the scenario set.
+func recordLimits(dir string, external *policy.External) (policy.CallLimits, error) {
+	scenarios, violations, err := scenario.Load(dir)
+	if err != nil || len(violations) != 0 || len(scenarios) == 0 {
+		return nil, errors.New("could not load a valid nonempty scenario set")
+	}
+	limits := make(policy.CallLimits)
+	seen := make(map[string]bool)
+	for _, s := range scenarios {
+		service := s.Service().Proto
+		if seen[service] {
+			continue
+		}
+		seen[service] = true
+		methods := external.Services[service].Methods
+		if len(methods) == 0 {
+			return nil, errors.New("a scenario service has no external policy methods")
+		}
+		for _, method := range methods {
+			count := external.Budgets.RecordJobCalls[method.Category]
+			if count <= 0 {
+				return nil, errors.New("a scenario service category has no record_job_calls budget")
+			}
+			limits[method.Category] = count
+		}
+	}
+	return limits, nil
 }
 
 func (c commands) settle(ctx context.Context, args []string) (int, error) {
