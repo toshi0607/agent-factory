@@ -8,6 +8,7 @@ import (
 	"net/mail"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"cel.dev/cel-go/common/types"
@@ -16,11 +17,17 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/toshi0607/agent-factory/internal/harness"
 )
 
-// Runtime supplies the project, run prefix, and test member for one decision.
+// Runtime supplies the values that policy expressions use for one decision.
 type Runtime struct {
 	Project, Run, TestMember string
+	Receiver                 string    // Canonical delivery receiver base, or empty when none is configured.
+	Now                      time.Time // The zero time refuses every future schedule time.
 }
 
 // Decision records the result and any routing and resource metadata.
@@ -56,6 +63,11 @@ func (rt Runtime) Validate() error {
 	}
 	if !runID.MatchString(rt.Run) {
 		return errors.New("invalid -run")
+	}
+	if rt.Receiver != "" {
+		if base, err := harness.ParseReceiverBase(rt.Receiver); err != nil || base != rt.Receiver {
+			return errors.New("invalid receiver URL")
+		}
 	}
 	invalidMember := errors.New("invalid -test-member")
 	if len(rt.TestMember) > 254 {
@@ -101,6 +113,9 @@ func (e *Engine) Decide(rt Runtime, fullMethod string, wire []byte) (d Decision)
 	if path := m.fields.disallowed(msg, ""); path != "" {
 		return d.deny("field:"+path, "field is not allowed")
 	}
+	if path := m.invalidTime(msg, ""); path != "" {
+		return d.deny("field:"+path, "field is not a valid Timestamp or Duration")
+	}
 	d.RuleID = "decode"
 	if rt.Validate() != nil {
 		return d.deny("decode", "invalid policy runtime")
@@ -121,6 +136,7 @@ func (e *Engine) Decide(rt Runtime, fullMethod string, wire []byte) (d Decision)
 
 	if len(m.conditions) > 0 {
 		activation["project"], activation["run"] = rt.Project, rt.Run
+		activation["receiver"], activation["now"] = rt.Receiver, rt.Now
 		for name, values := range e.lists {
 			resolved := make([]string, len(values))
 			for i, value := range values {
@@ -268,6 +284,42 @@ func (fields fieldSet) disallowed(msg protoreflect.Message, prefix string) strin
 		return denied == ""
 	})
 	return denied
+}
+
+// invalidTime returns the path of a Timestamp or Duration that a condition reads
+// and that is outside the range of its type. CEL normalizes or wraps such a
+// value, so a bound could hold for a value other than the one forwarded. Fields
+// without a bound stay for the service to judge.
+func (m method) invalidTime(msg protoreflect.Message, prefix string) string {
+	var invalid string
+	msg.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		nested := nestedMessage(field)
+		if nested == nil {
+			return true
+		}
+		path := prefix + string(field.Name())
+		var check func(seconds int64, nanos int32) bool
+		switch nested.FullName() {
+		case "google.protobuf.Timestamp":
+			check = func(s int64, n int32) bool { return (&timestamppb.Timestamp{Seconds: s, Nanos: n}).IsValid() }
+		case "google.protobuf.Duration":
+			check = func(s int64, n int32) bool { return (&durationpb.Duration{Seconds: s, Nanos: n}).IsValid() }
+		default:
+			anyMessage(field, value, func(nested protoreflect.Message) bool {
+				invalid = m.invalidTime(nested, path+".")
+				return invalid != ""
+			})
+			return invalid == ""
+		}
+		if (m.conditionFields[path] || m.conditionFields[prefix+"*"]) && anyMessage(field, value, func(time protoreflect.Message) bool {
+			fields := time.Descriptor().Fields()
+			return !check(time.Get(fields.ByName("seconds")).Int(), int32(time.Get(fields.ByName("nanos")).Int()))
+		}) {
+			invalid = path
+		}
+		return invalid == ""
+	})
+	return invalid
 }
 
 func anyMessage(field protoreflect.FieldDescriptor, value protoreflect.Value, match func(protoreflect.Message) bool) bool {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/toshi0607/agent-factory/internal/patchcheck"
 	"github.com/toshi0607/agent-factory/internal/policy"
+	"github.com/toshi0607/agent-factory/internal/recordservice"
 	"github.com/toshi0607/agent-factory/internal/work"
 	"github.com/toshi0607/agent-factory/judge/google-cloud-emulator/p0"
 	"github.com/toshi0607/agent-factory/poc/record"
@@ -250,6 +251,12 @@ func inspectCandidate(clone string, p policy.Policy, task work.Task, patches pat
 	roleTree, _, problem := applyPatch(clone, d.BaseCommit, "role", patches.role, rolePaths)
 	if problem != nil {
 		return problem
+	}
+	if code, err := patchcheck.CheckSources(clone, d.BaseCommit, roleTree, recordservice.DeliveryDirectories()); err != nil {
+		if rejection, ok := errors.AsType[*patchcheck.Rejection](err); ok && code == 1 {
+			return rejectPath(rejection.Category, rejection.Path)
+		}
+		return failed("cannot inspect role sources")
 	}
 	if patches.generatedHash == nil {
 		d.TreeSHA = roleTree

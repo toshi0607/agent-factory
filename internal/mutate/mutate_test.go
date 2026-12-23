@@ -287,3 +287,48 @@ func TestNoServiceNamesInCode(t *testing.T) {
 		t.Fatal("registry")
 	}
 }
+
+func TestGeneratePassesDeliveryStepsThrough(t *testing.T) {
+	const queue = "projects/${PROJECT}/locations/example-region/queues/${RUN}-http-case-q"
+	const body = `name: cloudtasks/http-case
+rpc_under_test: CreateQueue
+cost: free
+steps:
+  - id: queue
+    rpc: google.cloud.tasks.v2.CloudTasks/CreateQueue
+    request:
+      parent: projects/${PROJECT}/locations/example-region
+      queue: {name: '` + queue + `', retry_config: {max_attempts: 3, min_backoff: 1s, max_backoff: 1s}}
+  - id: task
+    rpc: google.cloud.tasks.v2.CloudTasks/CreateTask
+    request:
+      parent: ` + queue + `
+      task: {schedule_time: '${NOW+1s}', http_request: {url: '${RECEIVER}/500.200/first', body: aGVsbG8=}}
+  - id: deliveries
+    rpc: harness/AwaitDeliveries
+    request: {count: 2, max_wait: 20s}
+cleanup:
+  - id: delete
+    rpc: google.cloud.tasks.v2.CloudTasks/DeleteQueue
+    request: {name: '` + queue + `'}
+`
+	engine := testEngine(t, "../../policy/google-cloud-emulator.yaml")
+	bases, violations, err := scenario.CheckFS(fstest.MapFS{"cloudtasks/http-case.yaml": {Data: []byte(body)}}, engine, testRuntime)
+	if err != nil || len(violations) != 0 {
+		t.Fatalf("base: %v %+v", err, violations)
+	}
+	result, err := Generate(Config{Bases: bases, Engine: engine, Runtimes: []extpolicy.Runtime{testRuntime}, Max: 20, JobRead: 1000, JobWrite: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Files) == 0 {
+		t.Fatalf("no scenario was generated: %+v", result.Report)
+	}
+	for _, f := range result.Files {
+		for _, want := range []string{"rpc: harness/AwaitDeliveries", "max_wait: 20s", "${RECEIVER}/500.200/first"} {
+			if !strings.Contains(string(f.Data), want) {
+				t.Errorf("%s lost %q", f.Path, want)
+			}
+		}
+	}
+}

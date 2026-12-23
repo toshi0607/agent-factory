@@ -42,3 +42,4 @@ jobs:
       scenario_set: ${{ inputs.scenario_set }}
       pass: ${{ inputs.pass }}
       corpus_name: google-cloud-emulator
+      receiver_url: ${{ vars.FACTORY_RECEIVER_URL }}

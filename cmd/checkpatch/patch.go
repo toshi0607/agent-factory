@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/toshi0607/agent-factory/internal/patchcheck"
+	"github.com/toshi0607/agent-factory/internal/recordservice"
 	"github.com/toshi0607/agent-factory/judge/google-cloud-emulator/p0"
 )
 
@@ -32,11 +33,26 @@ func inspectTicketPatch(product, base string, patch []byte) (int, error) {
 		}
 		return true
 	})
+	return code, ticketPatchError(err)
+}
+
+// inspectSources vets the service sources of the applied patch, which is the
+// repository's HEAD.
+func inspectSources(repo, base string, ticket bool) (int, error) {
+	code, err := patchcheck.CheckSources(repo, base, "HEAD", recordservice.DeliveryDirectories())
+	if ticket {
+		err = ticketPatchError(err)
+	}
+	return code, err
+}
+
+// ticketPatchError keeps patch text out of the result.
+func ticketPatchError(err error) error {
 	if rejection, ok := errors.AsType[*patchcheck.Rejection](err); ok {
-		return code, fmt.Errorf("ticket patch rejected (%s): %q", rejection.Category, rejection.Path)
+		return fmt.Errorf("ticket patch rejected (%s): %q", rejection.Category, rejection.Path)
 	}
 	if err != nil {
-		return code, errors.New("cannot inspect ticket patch")
+		return errors.New("cannot inspect ticket patch")
 	}
-	return code, nil
+	return nil
 }

@@ -77,6 +77,9 @@ checker's own test suite is separate and takes about 20 minutes:
 python3 scripts/test-check-workflows.py
 ```
 
+`make check` leaves it out because the default `python3` may lack PyYAML, so run
+it with an interpreter that has the module, for example `python3.12`.
+
 After changing a `uses:` line, regenerate the lockfile with `gh actions-lock`.
 
 ## Status

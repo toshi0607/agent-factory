@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/factorystate"
+	deliverylog "github.com/toshi0607/agent-factory/internal/harness"
 	"github.com/toshi0607/agent-factory/internal/policy"
 )
 
@@ -70,6 +72,7 @@ type Server struct {
 	audit    *auditLog
 	now      func() time.Time
 	upstream upstreamPool
+	receiver *http.Client
 	slots    chan struct{}
 
 	stop      StopStore
@@ -82,6 +85,8 @@ type Server struct {
 	denials     atomic.Uint64
 	stopSet     atomic.Bool
 	stopFailed  atomic.Bool
+
+	receiverCalls atomic.Uint64
 
 	countMu sync.Mutex
 	limits  policy.CallLimits
@@ -107,6 +112,7 @@ func newServer(cfg Config, now func() time.Time, dialOptions []grpc.DialOption) 
 	s := &Server{
 		engine: cfg.Engine, runtime: cfg.Runtime, tokens: cfg.Tokens, audit: audit, now: now,
 		upstream: upstreamPool{connections: make(map[string]*grpc.ClientConn), dialOptions: dialOptions},
+		receiver: newReceiverClient(),
 		slots:    make(chan struct{}, maxConnections),
 		stop:     cfg.Stop, stopGate: make(chan struct{}, 1),
 		workID: cfg.WorkID, denialLimit: cfg.StopAfterDenials,
@@ -174,6 +180,7 @@ func (s *Server) Shutdown(ctx context.Context) (Summary, error) {
 		s.grpc.Stop()
 		<-done
 	}
+	s.receiver.CloseIdleConnections()
 	summary, auditErr := s.audit.close()
 	summary.Denials, summary.StopSet = s.denials.Load(), s.stopSet.Load()
 	if s.stopFailed.Load() {
@@ -215,7 +222,12 @@ func (s *Server) handle(_ any, stream grpc.ServerStream) error {
 	if rule := s.checkStop(ctx); rule != "" {
 		return s.refuse(ctx, rec, start, body, codes.Unavailable, rule)
 	}
-	decision := s.engine.Decide(s.runtime, fullMethod, body)
+	if fullMethod == deliverylog.ReadLog || fullMethod == deliverylog.DeleteLog {
+		return s.receiverLog(ctx, stream, rec, start, fullMethod, body)
+	}
+	runtime := s.runtime
+	runtime.Now = s.now()
+	decision := s.engine.Decide(runtime, fullMethod, body)
 	rec.Category = decision.Category
 	rec.Resources = append(rec.Resources, decision.Resources...)
 	rec.ResourceSHA256 = append(rec.ResourceSHA256, decision.ResourceSHA256...)

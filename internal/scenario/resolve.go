@@ -10,16 +10,21 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
+
+	"github.com/toshi0607/agent-factory/internal/harness"
 )
 
 // Variables supplies the fixed substitutions for a run.
 type Variables struct {
 	Project, Run, TestMember string
+	Receiver                 string    // Expansion of ${RECEIVER}.
+	Now                      time.Time // Base of ${NOW+<duration>}.
 }
 
 // ResolutionError identifies a variable that could not be resolved.
@@ -41,7 +46,9 @@ type access struct {
 
 var pathSegment = regexp.MustCompile(`^([a-zA-Z_][a-zA-Z_0-9]*)(?:\[([0-9]+)\])?$`)
 
-func (s *Step) compileReferences(earlier map[string]protoreflect.MethodDescriptor, report func(string, string, string)) {
+// compileReferences checks the template variables. The receiver and clock
+// variables exist only for services with deliveries.
+func (s *Step) compileReferences(earlier map[string]protoreflect.MethodDescriptor, deliveries bool, report func(string, string, string)) {
 	invalid := func(rule, detail string) {
 		s.invalidTemplate = true
 		report(s.ID, rule, detail)
@@ -55,6 +62,11 @@ func (s *Step) compileReferences(earlier map[string]protoreflect.MethodDescripto
 		switch variable {
 		case "PROJECT", "RUN", "TEST_MEMBER":
 			return "", nil
+		}
+		if deliveries {
+			if _, ok := harness.NowOffset(variable); ok || variable == "RECEIVER" {
+				return "", nil
+			}
 		}
 		step, path, ok := referenceParts(variable)
 		if !ok {
@@ -152,6 +164,11 @@ func (s Step) request(vars Variables, responses map[string]proto.Message, exampl
 			return vars.Run, nil
 		case "TEST_MEMBER":
 			return vars.TestMember, nil
+		case "RECEIVER":
+			return vars.Receiver, nil
+		}
+		if offset, ok := harness.NowOffset(variable); ok {
+			return vars.Now.UTC().Add(offset).Truncate(time.Microsecond).Format(time.RFC3339Nano), nil
 		}
 		ref, ok := s.refs[variable]
 		if !ok && s.method == nil {

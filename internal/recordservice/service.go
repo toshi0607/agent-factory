@@ -9,6 +9,8 @@ import (
 
 	_ "cloud.google.com/go/cloudtasks/apiv2/cloudtaskspb"
 	_ "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
+
+	_ "github.com/toshi0607/agent-factory/internal/harness" // Register the pseudo-RPC descriptors.
 )
 
 const (
@@ -25,6 +27,11 @@ type Service struct {
 	// A Cloud Tasks name filter is a substring match, so its results can
 	// also include queues whose IDs do not start with the run prefix.
 	SubstringFilter bool
+	// Deliveries marks a service that sends HTTP requests on its own. Its
+	// scenarios may use the harness steps, ${RECEIVER} and ${NOW+<duration>},
+	// replay runs its emulator on a virtual clock, and its handlers must not
+	// use the real clock or the network directly.
+	Deliveries bool
 
 	Create, Upsert, Body string
 	CreateID             string // Field holding a separate ID when the create request composes the name.
@@ -39,12 +46,23 @@ var services = map[string]Service{
 	"cloudtasks": {
 		Proto: CloudTasks, Host: "cloudtasks.googleapis.com", Version: "v2", Module: "cloud.google.com/go/cloudtasks",
 		List: "ListQueues", Delete: "DeleteQueue", Collection: "queues", Regional: true,
-		SubstringFilter: true, Create: "CreateQueue", Upsert: "UpdateQueue", Body: "queue",
+		SubstringFilter: true, Deliveries: true, Create: "CreateQueue", Upsert: "UpdateQueue", Body: "queue",
 	},
 }
 
 // Lookup returns the entry for a corpus directory.
 func Lookup(directory string) Service { return services[directory] }
+
+// DeliveryDirectories returns the corpus directories of services with Deliveries set.
+func DeliveryDirectories() []string {
+	var out []string
+	for _, dir := range slices.Sorted(maps.Keys(services)) {
+		if services[dir].Deliveries {
+			out = append(out, dir)
+		}
+	}
+	return out
+}
 
 // Services returns the registered services in directory order.
 func Services() []Service {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -77,6 +78,9 @@ type ExternalCondition struct {
 	Expr string `yaml:"expr"`
 }
 
+// reservedVariables are the CEL variables that the policy engine defines.
+var reservedVariables = []string{"request", "project", "run", "receiver", "now"}
+
 var (
 	identifier      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	fieldPath       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*(\.\*)?$`)
@@ -102,7 +106,7 @@ func (p *External) Validate() error {
 		}
 	}
 	for name := range p.Lists {
-		if !identifier.MatchString(name) || name == "request" || name == "project" || name == "run" {
+		if !identifier.MatchString(name) || slices.Contains(reservedVariables, name) {
 			return fmt.Errorf("external list %q has an invalid or reserved CEL variable name", name)
 		}
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/gateway"
 	"github.com/toshi0607/agent-factory/internal/gcprest"
+	"github.com/toshi0607/agent-factory/internal/harness"
 	"github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
@@ -107,6 +108,8 @@ var serviceLogs = map[string]map[string]logMapping{
 		"ListTasks":          {resource: 0},
 		"GetTask":            {resource: 0},
 		"DeleteTask":         {resource: 0},
+		// Not observed; assumed to be logged on the requested task.
+		"RunTask": {resource: 0},
 		// Google documents that CreateTask does not generate an audit log.
 		"CreateTask": {resource: 0},
 	},
@@ -395,7 +398,8 @@ func readForwarded(r io.Reader, result *reconcileResult) (map[callIdentity]int, 
 		if rec.Decision == "intent" {
 			pending[rec.Seq] = unfinishedIntent{rec.Seq, rec.Method, resource}
 		}
-		if rec.Decision != "forwarded" {
+		// Receiver log calls do not reach a Google API, so no log entry can match them.
+		if rec.Decision != "forwarded" || rec.Service == harness.ReceiverLogService {
 			continue
 		}
 		mapping, ok := serviceLogs[rec.Service][rec.Method]

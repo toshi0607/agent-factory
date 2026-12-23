@@ -60,7 +60,10 @@ func Load(p policy.Policy, files Resolver) (*Engine, error) {
 	}
 
 	e.lists = make(map[string][]string, len(p.External.Lists))
-	conditionVars := []cel.EnvOption{cel.Variable("project", cel.StringType), cel.Variable("run", cel.StringType)}
+	conditionVars := []cel.EnvOption{
+		cel.Variable("project", cel.StringType), cel.Variable("run", cel.StringType),
+		cel.Variable("receiver", cel.StringType), cel.Variable("now", cel.TimestampType),
+	}
 	for _, name := range slices.Sorted(maps.Keys(p.External.Lists)) {
 		e.lists[name] = slices.Clone(p.External.Lists[name])
 		conditionVars = append(conditionVars, cel.Variable(name, cel.ListType(cel.StringType)))

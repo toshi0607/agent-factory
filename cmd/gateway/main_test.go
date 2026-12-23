@@ -100,6 +100,38 @@ func TestParseFlags(t *testing.T) {
 	}
 }
 
+func TestParseFlagsReceiverURL(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"", ""},
+		{"https://receiver.example", "https://receiver.example"},
+		{"https://Receiver.Example/", "https://receiver.example"},
+		{"http://receiver.example", "invalid"},
+		{"https://receiver.example:8443", "invalid"},
+		{"https://receiver.example/r", "invalid"},
+		{"https://receiver.example?x=1", "invalid"},
+		{"https://receiver.example?", "invalid"},
+		{"https://receiver.example/#x", "invalid"},
+		{"https://user:pass@receiver.example", "invalid"},
+		{"https://127.0.0.1", "invalid"},
+		{"https://localhost", "invalid"},
+		{"receiver.example", "invalid"},
+	} {
+		opts, err := parseFlags(requiredFlags, func(name string) string {
+			if name == envReceiverURL {
+				return tc.raw
+			}
+			return gatewayEnv[name]
+		})
+		if tc.want == "invalid" {
+			if err == nil || !strings.Contains(err.Error(), envReceiverURL) || strings.Contains(err.Error(), "receiver.example") {
+				t.Errorf("%q: error = %v", tc.raw, err)
+			}
+		} else if err != nil || opts.runtime.Receiver != tc.want {
+			t.Errorf("%q: receiver = %q, %v, want %q", tc.raw, opts.runtime.Receiver, err, tc.want)
+		}
+	}
+}
+
 func TestRunRejectsInvalidRecordingAccountBeforeListen(t *testing.T) {
 	const badAccount = "private-config-value"
 	var stdout strings.Builder

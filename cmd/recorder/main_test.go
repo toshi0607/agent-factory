@@ -46,16 +46,18 @@ const (
 
 type fakeGateway struct {
 	smpb.UnimplementedSecretManagerServiceServer
-	queues fakeQueueGateway
-	get    func(*smpb.GetSecretRequest) (*smpb.Secret, error)
-	update func(*smpb.UpdateSecretRequest) (*smpb.Secret, error)
-	list   func(*smpb.ListSecretsRequest) (*smpb.ListSecretsResponse, error)
-	delete func(*smpb.DeleteSecretRequest) (*emptypb.Empty, error)
+	queues   fakeQueueGateway
+	receiver fakeReceiver
+	get      func(*smpb.GetSecretRequest) (*smpb.Secret, error)
+	update   func(*smpb.UpdateSecretRequest) (*smpb.Secret, error)
+	list     func(*smpb.ListSecretsRequest) (*smpb.ListSecretsResponse, error)
+	delete   func(*smpb.DeleteSecretRequest) (*emptypb.Empty, error)
 }
 
 type fakeQueueGateway struct {
 	cloudtaskspb.UnimplementedCloudTasksServer
 	createQueue func(*cloudtaskspb.CreateQueueRequest) (*cloudtaskspb.Queue, error)
+	createTask  func(*cloudtaskspb.CreateTaskRequest) (*cloudtaskspb.Task, error)
 	listQueues  func(*cloudtaskspb.ListQueuesRequest) (*cloudtaskspb.ListQueuesResponse, error)
 	deleteQueue func(*cloudtaskspb.DeleteQueueRequest) (*emptypb.Empty, error)
 }
@@ -94,6 +96,10 @@ func (g *fakeQueueGateway) CreateQueue(_ context.Context, req *cloudtaskspb.Crea
 	return g.createQueue(req)
 }
 
+func (g *fakeQueueGateway) CreateTask(_ context.Context, req *cloudtaskspb.CreateTaskRequest) (*cloudtaskspb.Task, error) {
+	return g.createTask(req)
+}
+
 func (g *fakeQueueGateway) ListQueues(_ context.Context, req *cloudtaskspb.ListQueuesRequest) (*cloudtaskspb.ListQueuesResponse, error) {
 	return g.listQueues(req)
 }
@@ -123,6 +129,7 @@ func recorderRun(t *testing.T, ctx context.Context, g *fakeGateway, files map[st
 	}))
 	smpb.RegisterSecretManagerServiceServer(server, g)
 	cloudtaskspb.RegisterCloudTasksServer(server, &g.queues)
+	g.receiver.register(server)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 

@@ -557,6 +557,14 @@ if workflow_file == external_file:
         "${{ runner.temp }}/external/" + file for file in names
     ]:
         fail(workflow_file, "upload only the external evidence files and staged training recordings")
+    # The receiver address goes to the gateway only. The other two mentions are
+    # the input itself and the validation message.
+    receiver = {"Validate inputs": "RECEIVER_URL", "Start the gateway": "FACTORY_RECEIVER_URL"}
+    if source.count("receiver_url") != 4 or any(
+        step.get("env", {}).get(receiver[step["name"]]) != "${{ inputs.receiver_url }}"
+        for step in steps if step.get("name") in receiver
+    ):
+        fail(workflow_file, "pass receiver_url only to the validation and gateway steps")
     token = re.compile(r"""\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\b)""", re.I)
     if len(token.findall(source)) != 2 or len(token.findall(yaml.safe_dump(workflow))) != 2:
         fail(workflow_file, "allow the GitHub token only in the training checkout and notify steps")
@@ -1245,6 +1253,14 @@ if workflow_file == external_file
          artifact.dig("with", "path").to_s.lines.map(&:chomp) == names.map { |file| "${{ runner.temp }}/external/#{file}" }
     abort "#{workflow_file}: upload only the external evidence files and staged training recordings"
   end
+  # The receiver address goes to the gateway only. The other two mentions are
+  # the input itself and the validation message.
+  receiver = {"Validate inputs" => "RECEIVER_URL", "Start the gateway" => "FACTORY_RECEIVER_URL"}
+  unless source.scan("receiver_url").size == 4 && steps.select { |step| receiver.key?(step["name"]) }.all? { |step|
+    step.dig("env", receiver[step["name"]]) == "${{ inputs.receiver_url }}"
+  }
+    abort "#{workflow_file}: pass receiver_url only to the validation and gateway steps"
+  end
   token = /\b(?:github\s*(?:\.\s*token\b|\[\s*['"]token['"]\s*\])|secrets\b)/i
   unless source.scan(token).size == 2 && workflow.to_yaml.scan(token).size == 2
     abort "#{workflow_file}: allow the GitHub token only in the training checkout and notify steps"
@@ -1736,7 +1752,7 @@ docker create --name p0-ext-gateway --network bridge \
   --mount type=bind,source="$GITHUB_WORKSPACE/factory/policy/google-cloud-emulator.yaml",target=/etc/factory/policy.yaml,readonly \
   --mount type=bind,source="$RUNNER_TEMP/gateway-out",target=/out \
   -e FACTORY_GCP_WIF_PROVIDER -e FACTORY_GCP_SERVICE_ACCOUNT -e FACTORY_STATE_BUCKET \
-  -e FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT -e FACTORY_COMMIT \
+  -e FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT -e FACTORY_COMMIT -e FACTORY_RECEIVER_URL \
   -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
   -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN \
   "$CHECK_IMAGE" /opt/factory/gateway serve -listen 0.0.0.0:8443 -listen-any \

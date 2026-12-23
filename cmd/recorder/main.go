@@ -60,6 +60,8 @@ type report struct {
 	Swept      int            `json:"swept"`
 	Incomplete bool           `json:"incomplete"`
 	Calls      map[string]int `json:"calls"`
+	// ReceiverLogsLeft counts scenarios whose receiver log could not be deleted.
+	ReceiverLogsLeft int `json:"receiver_logs_left,omitzero"`
 }
 
 func newReport(calls map[string]int) report {
@@ -121,16 +123,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, checkIsol
 
 func record(ctx context.Context, opts options, stderr io.Writer, policyFile string, dialOptions []grpc.DialOption) report {
 	categories, calls := callCategories(policyFile)
+	identifiers := map[string]string{
+		opts.vars.Project:    recording.ExampleProject,
+		opts.projectNumber:   recording.ExampleProjectNumber,
+		opts.vars.TestMember: recording.ExampleTestMember,
+		opts.recorderAccount: recording.ExampleRecorder,
+		opts.vars.Run:        recording.ExampleRun,
+	}
 	r := recorder{
 		options: opts, categories: categories, modules: moduleVersions(),
-		result: newReport(calls),
-		redactor: recording.NewRedactor(map[string]string{
-			opts.vars.Project:    recording.ExampleProject,
-			opts.projectNumber:   recording.ExampleProjectNumber,
-			opts.vars.TestMember: recording.ExampleTestMember,
-			opts.recorderAccount: recording.ExampleRecorder,
-			opts.vars.Run:        recording.ExampleRun,
-		}),
+		result: newReport(calls), identifiers: identifiers, redactor: recording.NewRedactor(identifiers),
 	}
 	scenarios, violations, err := scenario.Load(opts.scenarios)
 	r.result.Scenarios = len(scenarios)
@@ -173,6 +175,9 @@ func record(ctx context.Context, opts options, stderr io.Writer, policyFile stri
 		if r.stopped {
 			break
 		}
+	}
+	if r.result.ReceiverLogsLeft > 0 {
+		fmt.Fprintln(stderr, "recorder: could not delete every receiver log")
 	}
 	if r.result.Incomplete {
 		fmt.Fprintln(stderr, "recorder: run incomplete")

@@ -33,6 +33,112 @@ func TestCreateArgs(t *testing.T) {
 	}
 }
 
+func TestDeliverySockets(t *testing.T) {
+	root := t.TempDir()
+	dir, other := filepath.Join(root, "d-1"), filepath.Join(root, "d-2")
+	for _, path := range []string{dir, other, filepath.Join(dir, "nested")} {
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	args := func(admin, dispatch string) []string {
+		return []string{"-project-number", "example-project=1", "-clock", "virtual", "-admin", admin, "-dispatch-via", dispatch}
+	}
+	in := func(dir string) []string { return args("unix:"+dir+"/admin.sock", "unix:"+dir+"/recv.sock") }
+	got, rewritten, err := deliverySockets(root, in(dir))
+	if err != nil || got != dir || !slices.Equal(rewritten, in("/sock")) {
+		t.Fatalf("deliverySockets = %q, %q, %v", got, rewritten, err)
+	}
+	plain := []string{"-project-number", "example-project=1"}
+	if got, rewritten, err := deliverySockets(root, plain); err != nil || got != "" || !slices.Equal(rewritten, plain) {
+		t.Fatalf("without sockets = %q, %q, %v", got, rewritten, err)
+	}
+	for name, tc := range map[string]struct {
+		root string
+		args []string
+	}{
+		"outside root":      {root, in(t.TempDir())},
+		"root itself":       {root, in(root)},
+		"nested directory":  {root, in(filepath.Join(dir, "nested"))},
+		"parent traversal":  {root, in(dir + "/../../d-1")},
+		"symlink":           {root, in(link)},
+		"missing directory": {root, in(filepath.Join(root, "missing"))},
+		"no socket root":    {"", in(dir)},
+		"two directories":   {root, args("unix:"+dir+"/admin.sock", "unix:"+other+"/recv.sock")},
+		"other name":        {root, args("unix:"+dir+"/emu.sock", "unix:"+dir+"/recv.sock")},
+		"not a socket path": {root, args(dir+"/admin.sock", "unix:"+dir+"/recv.sock")},
+		"admin only":        {root, in(dir)[:6]},
+	} {
+		if got, _, err := deliverySockets(tc.root, tc.args); err == nil {
+			t.Errorf("%s: accepted %q", name, got)
+		}
+	}
+}
+
+func TestRunMountsDeliveryDirectory(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "eb-")
+	if err != nil {
+		t.Skipf("short temporary directory unavailable: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	bin, dir := t.TempDir(), filepath.Join(root, "d-1")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"recv.sock", "emu.sock"} {
+		listener, err := net.Listen("unix", filepath.Join(dir, name))
+		if err != nil {
+			t.Skipf("Unix socket unavailable: %v", err)
+		}
+		defer listener.Close()
+	}
+	script := `#!/bin/sh
+case "$1" in
+    create) printf '%s\n' "$@" > "$0.args" ;;
+    inspect) printf '2\n' ;;
+    start) printf '` + listeningPrefix + `unix:/sock/emu.sock\n' ;;
+    rm) ;;
+    *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var stdout strings.Builder
+	if err := run(t.Context(), []string{"-addr", "127.0.0.1:0", "-label", "fixture", "-image", "fixture", "-binary-dir", bin,
+		"-socket-root", root, "--", "-admin", "unix:" + dir + "/admin.sock", "-dispatch-via", "unix:" + dir + "/recv.sock"}, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	if want := "unix:" + dir + "/emu.sock"; !strings.Contains(stdout.String(), want) {
+		t.Errorf("announced %q, want %s", stdout.String(), want)
+	}
+	data, err := os.ReadFile(filepath.Join(bin, "docker.args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	var mounts []string
+	for i, arg := range args {
+		if arg == "-v" {
+			mounts = append(mounts, args[i+1])
+		}
+	}
+	if !slices.Equal(mounts, []string{bin + ":/product:ro", dir + ":/sock:rw"}) ||
+		!slices.Equal(args[len(args)-4:], []string{"-admin", "unix:/sock/admin.sock", "-dispatch-via", "unix:/sock/recv.sock"}) {
+		t.Errorf("create args = %q", args)
+	}
+	// Replay owns the directory, and emubox adds none of its own.
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "d-1" {
+		t.Errorf("socket root holds %v, error %v", entries, err)
+	}
+}
+
 func TestForwardListening(t *testing.T) {
 	var out bytes.Buffer
 	input := strings.Repeat("x", 1<<20) + "\nprivate startup detail\n" + listeningPrefix + "unix:/arbitrary.sock\n" +

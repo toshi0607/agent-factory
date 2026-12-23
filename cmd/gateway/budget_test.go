@@ -171,6 +171,7 @@ func TestSettleCommand(t *testing.T) {
 		code                int
 	}{
 		{name: "clean summary", summary: clean, used: map[string]int{"sm-read": 2}, found: true},
+		{name: "receiver calls spend no budget", summary: strings.Replace(clean, `"clean_shutdown"`, `"receiver_calls":31,"clean_shutdown"`, 1), used: map[string]int{"sm-read": 2}, found: true},
 		{name: "no calls", summary: `{` + identity + `,"clean_shutdown":true,"categories":{}}`, used: map[string]int{}, found: true},
 		{name: "missing summary", note: "Gateway summary is missing.", used: map[string]int{"sm-read": 3}, found: true},
 		{name: "unclean summary", summary: `{` + identity + `,"clean_shutdown":false,"audit_error":true,"categories":{"sm-read":{"forwarded":2}}}`, note: "Gateway did not shut down cleanly.", used: map[string]int{"sm-read": 3}, found: true},

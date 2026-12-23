@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/toshi0607/agent-factory/internal/harness"
 	"github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
@@ -45,6 +46,9 @@ func (s Scenario) CallCost(repeatable bool) map[string]int {
 	service := s.Service()
 	need := make(map[string]int)
 	for _, step := range slices.Concat(s.Steps, s.Cleanup) {
+		if harness.IsStep(step.RPC) {
+			continue // The harness answers these without an API call.
+		}
 		need[step.RPC]++
 		if service.Creates(step.RPC) {
 			need[service.RPC(service.Delete)]++

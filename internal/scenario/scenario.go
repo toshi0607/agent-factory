@@ -19,6 +19,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 
+	"github.com/toshi0607/agent-factory/internal/harness"
 	"github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
@@ -222,7 +223,8 @@ func (s *Scenario) validate(service, slug string, report func(string, string, st
 	}
 
 	earlier := make(map[string]protoreflect.MethodDescriptor)
-	for _, group := range [][]Step{s.Steps, s.Cleanup} {
+	for groupIndex, group := range [][]Step{s.Steps, s.Cleanup} {
+		cleanup := groupIndex == 1
 		for i := range group {
 			step := &group[i]
 			if !idPattern.MatchString(step.ID) {
@@ -236,6 +238,7 @@ func (s *Scenario) validate(service, slug string, report func(string, string, st
 			switch {
 			case err != nil:
 				report(step.ID, "rpc", err.Error())
+			case config.Deliveries && !cleanup && harness.IsStep(step.RPC):
 			case string(method.Parent().FullName()) != fullService:
 				report(step.ID, "rpc", "step RPC must belong to the scenario service")
 			}
@@ -243,19 +246,22 @@ func (s *Scenario) validate(service, slug string, report func(string, string, st
 			if step.Request == nil {
 				report(step.ID, "request", "request must be a mapping")
 			}
-			step.compileReferences(earlier, report)
+			step.compileReferences(earlier, config.Deliveries, report)
 			if !duplicate {
 				earlier[step.ID] = method
 			}
 			if method != nil && string(method.Parent().FullName()) == fullService {
 				checkResources(config, *step, slug, report)
 			}
-			if checkStep != nil {
+			if checkStep != nil && !harness.IsStep(step.RPC) {
 				checkStep(*step, report)
 			}
 		}
 	}
 	if fullService != "" {
 		checkCleanup(config, *s, report)
+	}
+	if config.Deliveries {
+		checkDeliveries(config, *s, report)
 	}
 }

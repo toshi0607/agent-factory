@@ -2,9 +2,12 @@ package extpolicy_test
 
 import (
 	"bytes"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/cloudtasks/apiv2/cloudtaskspb"
 	"cloud.google.com/go/iam/apiv1/iampb"
@@ -31,7 +34,7 @@ const (
 	queue      = location + "/queues/" + run + "-queue"
 	task       = queue + "/tasks/" + run + "-task"
 	member     = "tester@example-project.iam.gserviceaccount.com"
-	receiver   = "https://receiver.example/"
+	receiver   = "https://receiver.example"
 	iamRole    = "roles/secretmanager.secretAccessor"
 	replicaKey = "secret.replication.user_managed.replicas.customer_managed_encryption.kms_key_name"
 )
@@ -282,54 +285,144 @@ func TestIAMPolicy(t *testing.T) {
 }
 
 func TestCreateTask(t *testing.T) {
-	p := example(t)
-	empty := load(t, p)
-	p.External.Lists["receiver_urls"] = []string{receiver}
-	engine := load(t, p)
+	engine := load(t, example(t))
+	runtime := runtime
+	runtime.Receiver, runtime.Now = receiver, time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	hash := strings.Repeat("0a", 32)
+	target := receiver + "/r/" + run + "/" + hash + "/500.500.200/first-1"
+	type change func(*cloudtaskspb.CreateTaskRequest, *cloudtaskspb.HttpRequest)
+	url := func(url string) change {
+		return func(_ *cloudtaskspb.CreateTaskRequest, http *cloudtaskspb.HttpRequest) { http.Url = url }
+	}
+	replaced := func(old, replacement string) change { return url(strings.Replace(target, old, replacement, 1)) }
+	header := func(name string) change {
+		return func(_ *cloudtaskspb.CreateTaskRequest, http *cloudtaskspb.HttpRequest) {
+			http.Headers = map[string]string{name: "value"}
+		}
+	}
+	schedule := func(ahead time.Duration) change {
+		return func(req *cloudtaskspb.CreateTaskRequest, _ *cloudtaskspb.HttpRequest) {
+			req.Task.ScheduleTime = timestamppb.New(runtime.Now.Add(ahead))
+		}
+	}
+	deadline := func(d time.Duration) change {
+		return func(req *cloudtaskspb.CreateTaskRequest, _ *cloudtaskspb.HttpRequest) {
+			req.Task.DispatchDeadline = durationpb.New(d)
+		}
+	}
+	rawSchedule := func(seconds int64, nanos int32) change {
+		return func(req *cloudtaskspb.CreateTaskRequest, _ *cloudtaskspb.HttpRequest) {
+			req.Task.ScheduleTime = &timestamppb.Timestamp{Seconds: seconds, Nanos: nanos}
+		}
+	}
+	rawDeadline := func(seconds int64, nanos int32) change {
+		return func(req *cloudtaskspb.CreateTaskRequest, _ *cloudtaskspb.HttpRequest) {
+			req.Task.DispatchDeadline = &durationpb.Duration{Seconds: seconds, Nanos: nanos}
+		}
+	}
+	headers := func(count int, value string) change {
+		return func(_ *cloudtaskspb.CreateTaskRequest, http *cloudtaskspb.HttpRequest) {
+			http.Headers = map[string]string{}
+			for i := range count {
+				http.Headers["x-test-"+strings.Repeat("a", 38)+strconv.Itoa(10+i)] = value
+			}
+		}
+	}
+	body := func(size int) change {
+		return func(_ *cloudtaskspb.CreateTaskRequest, http *cloudtaskspb.HttpRequest) {
+			http.Body = make([]byte, size)
+		}
+	}
+	names := func(parent, name string) change {
+		return func(req *cloudtaskspb.CreateTaskRequest, _ *cloudtaskspb.HttpRequest) {
+			req.Parent, req.Task.Name = parent, name
+		}
+	}
 	for _, tt := range []struct {
-		name, parent, taskName, url, auth, rule string
-		emptyList                               bool
+		name   string
+		change change
+		rule   string
 	}{
-		{name: "allow receiver and name", parent: queue, taskName: task, url: receiver},
-		{name: "allow omitted name", parent: queue, url: receiver},
-		{name: "empty receiver list", parent: queue, taskName: task, url: receiver, emptyList: true, rule: "condition:task-receiver"},
-		{name: "other receiver", parent: queue, taskName: task, url: "https://other.example/", rule: "condition:task-receiver"},
-		{name: "receiver prefix", parent: queue, taskName: task, url: receiver + "path", rule: "condition:task-receiver"},
-		{name: "missing target", parent: queue, taskName: task, rule: "condition:task-receiver"},
-		{name: "wrong queue prefix", parent: location + "/queues/queue", url: receiver, rule: "resource:parent"},
-		{name: "other project", parent: "projects/other-project/locations/example-region/queues/" + run + "-queue", url: receiver, rule: "resource:parent"},
-		{name: "wrong task prefix", parent: queue, taskName: queue + "/tasks/task", url: receiver, rule: "resource:name"},
-		{name: "task in other queue", parent: queue, taskName: location + "/queues/" + run + "-other/tasks/" + run + "-task", url: receiver, rule: "condition:task-parent"},
-		{name: "OIDC", parent: queue, url: receiver, auth: "oidc", rule: "field:task.http_request.oidc_token"},
-		{name: "OAuth", parent: queue, url: receiver, auth: "oauth", rule: "field:task.http_request.oauth_token"},
-		{name: "App Engine", parent: queue, auth: "app-engine", rule: "field:task.app_engine_http_request"},
+		{"receiver and name", names(queue, task), ""},
+		{"omitted name", names(queue, ""), ""},
+		{"other host", replaced("receiver.example", "other.example"), "condition:task-receiver"},
+		{"host suffix", replaced("receiver.example", "receiver.example.other"), "condition:task-receiver"},
+		{"user information", replaced("receiver.example", "receiver.example@other.example"), "condition:task-receiver"},
+		{"plain http", replaced("https:", "http:"), "condition:task-receiver"},
+		{"base only", url(receiver + "/"), "condition:task-receiver"},
+		{"other run", replaced("/"+run+"/", "/runxyz/"), "condition:task-receiver"},
+		{"log path", replaced("/r/", "/log/"), "condition:task-receiver"},
+		{"short hash", replaced(hash, hash[1:]), "condition:task-receiver"},
+		{"uppercase hash", replaced(hash, strings.ToUpper(hash)), "condition:task-receiver"},
+		{"script letters", replaced("500.500.200", "500.abc"), "condition:task-receiver"},
+		{"long script", replaced("500.500.200", strings.Repeat("200.", 10)), "condition:task-receiver"},
+		{"missing label", replaced("/first-1", ""), "condition:task-receiver"},
+		{"long label", replaced("first-1", strings.Repeat("a", 41)), "condition:task-receiver"},
+		{"extra segment", replaced("first-1", "first-1/more"), "condition:task-receiver"},
+		{"query", replaced("first-1", "first-1?x=1"), "condition:task-receiver"},
+		{"fragment", replaced("first-1", "first-1#x"), "condition:task-receiver"},
+		{"trailing newline", replaced("first-1", "first-1\n"), "condition:task-receiver"},
+		{"oversized URL", replaced("first-1", strings.Repeat("a", 500_000)), "condition:task-receiver"},
+		{"missing target", func(req *cloudtaskspb.CreateTaskRequest, _ *cloudtaskspb.HttpRequest) { req.Task.MessageType = nil }, "condition:task-receiver"},
+		{"content type", header("Content-Type"), ""},
+		{"test header", header("X-Test-Case"), ""},
+		{"authorization header", header("Authorization"), "condition:task-headers"},
+		{"host header", header("Host"), "condition:task-headers"},
+		{"header prefix only", header("x-test-"), "condition:task-headers"},
+		{"many headers", func(_ *cloudtaskspb.CreateTaskRequest, http *cloudtaskspb.HttpRequest) {
+			http.Headers = map[string]string{}
+			for i := range 5000 {
+				http.Headers["x-test-"+strconv.Itoa(i)] = ""
+			}
+		}, "condition:task-headers"},
+		{"schedule at limit", schedule(10 * time.Second), ""},
+		{"eight headers at the value limit", headers(8, strings.Repeat("v", 256)), ""},
+		{"nine headers", headers(9, "v"), "condition:task-headers"},
+		{"header value beyond limit", headers(1, strings.Repeat("v", 257)), "condition:task-headers"},
+		{"multibyte header value beyond limit", headers(1, strings.Repeat("é", 129)), "condition:task-headers"},
+		{"huge header value", headers(1, strings.Repeat("v", 500_000)), "condition:task-headers"},
+		{"body at limit", body(8192), ""},
+		{"body beyond limit", body(8193), "condition:task-body"},
+		{"schedule one hour ago", schedule(-time.Hour), ""},
+		{"schedule more than one hour ago", schedule(-time.Hour - 1), "condition:task-schedule"},
+		{"schedule at the epoch", rawSchedule(0, 0), "condition:task-schedule"},
+		{"overflowing schedule", rawSchedule(math.MaxInt64, 0), "field:task.schedule_time"},
+		{"schedule with negative nanos", rawSchedule(runtime.Now.Unix()+11, -2e9), "field:task.schedule_time"},
+		{"schedule before year 1", rawSchedule(math.MinInt64, 0), "field:task.schedule_time"},
+		{"schedule beyond limit", schedule(10*time.Second + 1), "condition:task-schedule"},
+		{"deadline at limit", deadline(30 * time.Second), ""},
+		{"smallest deadline", deadline(1), ""},
+		{"zero deadline", deadline(0), "condition:task-dispatch-deadline"},
+		{"negative deadline", deadline(-time.Hour), "condition:task-dispatch-deadline"},
+		{"deadline with mixed signs", rawDeadline(31, -2e9), "field:task.dispatch_deadline"},
+		{"overflowing deadline", rawDeadline(math.MaxInt64, 0), "field:task.dispatch_deadline"},
+		{"deadline beyond limit", deadline(30*time.Second + 1), "condition:task-dispatch-deadline"},
+		{"wrong queue prefix", names(location+"/queues/queue", ""), "resource:parent"},
+		{"other project", names("projects/other-project/locations/example-region/queues/"+run+"-queue", ""), "resource:parent"},
+		{"wrong task prefix", names(queue, queue+"/tasks/task"), "resource:name"},
+		{"task in other queue", names(queue, location+"/queues/"+run+"-other/tasks/"+run+"-task"), "condition:task-parent"},
+		{"OIDC", func(_ *cloudtaskspb.CreateTaskRequest, http *cloudtaskspb.HttpRequest) {
+			http.AuthorizationHeader = &cloudtaskspb.HttpRequest_OidcToken{OidcToken: &cloudtaskspb.OidcToken{}}
+		}, "field:task.http_request.oidc_token"},
+		{"OAuth", func(_ *cloudtaskspb.CreateTaskRequest, http *cloudtaskspb.HttpRequest) {
+			http.AuthorizationHeader = &cloudtaskspb.HttpRequest_OauthToken{OauthToken: &cloudtaskspb.OAuthToken{}}
+		}, "field:task.http_request.oauth_token"},
+		{"App Engine", func(req *cloudtaskspb.CreateTaskRequest, _ *cloudtaskspb.HttpRequest) {
+			req.Task.MessageType = &cloudtaskspb.Task_AppEngineHttpRequest{AppEngineHttpRequest: &cloudtaskspb.AppEngineHttpRequest{}}
+		}, "field:task.app_engine_http_request"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			task := &cloudtaskspb.Task{Name: tt.taskName}
-			if tt.url != "" {
-				http := &cloudtaskspb.HttpRequest{Url: tt.url}
-				switch tt.auth {
-				case "oidc":
-					http.AuthorizationHeader = &cloudtaskspb.HttpRequest_OidcToken{OidcToken: &cloudtaskspb.OidcToken{}}
-				case "oauth":
-					http.AuthorizationHeader = &cloudtaskspb.HttpRequest_OauthToken{OauthToken: &cloudtaskspb.OAuthToken{}}
-				}
-				task.MessageType = &cloudtaskspb.Task_HttpRequest{HttpRequest: http}
-			}
-			if tt.auth == "app-engine" {
-				task.MessageType = &cloudtaskspb.Task_AppEngineHttpRequest{AppEngineHttpRequest: &cloudtaskspb.AppEngineHttpRequest{}}
-			}
-			active := engine
-			if tt.emptyList {
-				active = empty
-			}
-			req := &cloudtaskspb.CreateTaskRequest{Parent: tt.parent, Task: task}
-			d := active.Decide(runtime, "/"+tasks+"/CreateTask", wire(t, req))
+			http := &cloudtaskspb.HttpRequest{Url: target}
+			req := &cloudtaskspb.CreateTaskRequest{Parent: queue, Task: &cloudtaskspb.Task{
+				MessageType: &cloudtaskspb.Task_HttpRequest{HttpRequest: http},
+			}}
+			tt.change(req, http)
+			d := engine.Decide(runtime, "/"+tasks+"/CreateTask", wire(t, req))
 			assertRule(t, d, tt.rule)
 			if d.Allowed {
-				want := []string{tt.parent}
-				if tt.taskName != "" {
-					want = append(want, tt.taskName)
+				want := []string{req.Parent}
+				if req.Task.Name != "" {
+					want = append(want, req.Task.Name)
 				}
 				if !slices.Equal(d.Resources, want) {
 					t.Fatalf("Resources = %q, want %q", d.Resources, want)
@@ -337,6 +430,16 @@ func TestCreateTask(t *testing.T) {
 			}
 		})
 	}
+	t.Run("no receiver configured", func(t *testing.T) {
+		runtime := runtime
+		runtime.Receiver = ""
+		for _, target := range []string{target, strings.TrimPrefix(target, receiver)} {
+			req := &cloudtaskspb.CreateTaskRequest{Parent: queue, Task: &cloudtaskspb.Task{
+				MessageType: &cloudtaskspb.Task_HttpRequest{HttpRequest: &cloudtaskspb.HttpRequest{Url: target}},
+			}}
+			assertRule(t, engine.Decide(runtime, "/"+tasks+"/CreateTask", wire(t, req)), "condition:task-receiver")
+		}
+	})
 }
 
 func TestQueueResources(t *testing.T) {
@@ -358,10 +461,12 @@ func TestQueueResources(t *testing.T) {
 		{"pause", "PauseQueue", "", &cloudtaskspb.PauseQueueRequest{Name: queue}},
 		{"resume", "ResumeQueue", "", &cloudtaskspb.ResumeQueueRequest{Name: queue}},
 		{"purge wrong prefix", "PurgeQueue", "resource:name", &cloudtaskspb.PurgeQueueRequest{Name: location + "/queues/queue"}},
-		{"get task", "GetTask", "", &cloudtaskspb.GetTaskRequest{Name: queue + "/tasks/" + run + "-task"}},
+		{"get task", "GetTask", "", &cloudtaskspb.GetTaskRequest{Name: task, ResponseView: cloudtaskspb.Task_FULL}},
+		{"list tasks", "ListTasks", "", &cloudtaskspb.ListTasksRequest{Parent: queue, PageSize: 1, ResponseView: cloudtaskspb.Task_FULL}},
 		{"delete task", "DeleteTask", "", &cloudtaskspb.DeleteTaskRequest{Name: queue + "/tasks/" + run + "-task"}},
 		{"delete task without prefix", "DeleteTask", "resource:name", &cloudtaskspb.DeleteTaskRequest{Name: queue + "/tasks/task"}},
-		{"run task", "RunTask", "method", &cloudtaskspb.RunTaskRequest{Name: queue + "/tasks/" + run + "-task"}},
+		{"run task", "RunTask", "", &cloudtaskspb.RunTaskRequest{Name: task, ResponseView: cloudtaskspb.Task_FULL}},
+		{"run task without prefix", "RunTask", "resource:name", &cloudtaskspb.RunTaskRequest{Name: queue + "/tasks/task"}},
 		{"delete", "DeleteQueue", "", &cloudtaskspb.DeleteQueueRequest{Name: queue}},
 		{"delete wrong prefix", "DeleteQueue", "resource:name", &cloudtaskspb.DeleteQueueRequest{Name: location + "/queues/queue"}},
 	} {
@@ -475,6 +580,7 @@ func TestRuntimeShape(t *testing.T) {
 		{"valid", runtime, ""},
 		{"invalid project", extpolicy.Runtime{Project: "example/project", Run: run, TestMember: member}, "decode"},
 		{"invalid run", extpolicy.Runtime{Project: runtime.Project, Run: "a123", TestMember: member}, "decode"},
+		{"invalid receiver", extpolicy.Runtime{Project: runtime.Project, Run: run, TestMember: member, Receiver: "http://receiver.example"}, "decode"},
 		{"invalid member", extpolicy.Runtime{Project: runtime.Project, Run: run, TestMember: "Tester <" + member + ">"}, "decode"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -527,6 +633,11 @@ func TestQueueRetryBounds(t *testing.T) {
 		{"unlimited attempts", "condition:retry-attempts", &cloudtaskspb.RetryConfig{MaxAttempts: -1}},
 		{"too many attempts", "condition:retry-attempts", &cloudtaskspb.RetryConfig{MaxAttempts: 5}},
 		{"min below one second", "condition:retry-min-backoff", &cloudtaskspb.RetryConfig{MinBackoff: &durationpb.Duration{Nanos: 999999999}}},
+		{"min with mixed signs", "field:queue.retry_config.min_backoff", &cloudtaskspb.RetryConfig{MinBackoff: &durationpb.Duration{Seconds: -1, Nanos: 2e9 + 1e8}}},
+		{"overflowing min", "field:queue.retry_config.min_backoff", &cloudtaskspb.RetryConfig{MinBackoff: &durationpb.Duration{Seconds: math.MaxInt64}}},
+		{"max with mixed signs", "field:queue.retry_config.max_backoff", &cloudtaskspb.RetryConfig{MaxBackoff: &durationpb.Duration{Seconds: 5, Nanos: -2e9}}},
+		// No condition reads max_retry_duration, so the service judges it.
+		{"unread invalid duration", "", &cloudtaskspb.RetryConfig{MaxRetryDuration: &durationpb.Duration{Seconds: 5, Nanos: -2e9}}},
 		{"max above four seconds", "condition:retry-max-backoff", &cloudtaskspb.RetryConfig{MaxBackoff: &durationpb.Duration{Seconds: 4, Nanos: 1}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

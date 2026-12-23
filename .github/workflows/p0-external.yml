@@ -36,6 +36,10 @@ on:
         type: string
       corpus_name:
         type: string
+      receiver_url:
+        # Without it, the gateway refuses tasks with an HTTP target.
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -76,6 +80,7 @@ jobs:
           SCENARIO_SET: ${{ inputs.scenario_set }}
           PASS: ${{ inputs.pass }}
           CORPUS_NAME: ${{ inputs.corpus_name }}
+          RECEIVER_URL: ${{ inputs.receiver_url }}
         run: |
           if [[ ! "$FACTORY_REF" =~ ^[0-9a-f]{40}$ ]]; then
             printf 'factory_ref must be a full lowercase commit SHA\n' >&2
@@ -106,6 +111,11 @@ jobs:
           fi
           if [[ "$MODE" == record || -n "$CORPUS_NAME" ]]; then
             [[ "$CORPUS_NAME" =~ ^[a-z0-9-]{1,40}$ ]] || invalid corpus_name
+          fi
+          if [[ -n "$RECEIVER_URL" ]]; then
+            [[ ${#RECEIVER_URL} -le 253 && "$RECEIVER_URL" =~ ^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$ ]] ||
+              invalid receiver_url
+            printf '::add-mask::%s\n' "$RECEIVER_URL" "${RECEIVER_URL#https://}"
           fi
           if [[ "$MODE" == record ]]; then
             printf '::add-mask::%s\n' "$GCP_WIF_PROVIDER" "$GCP_EXT_STATE_SERVICE_ACCOUNT" \
@@ -262,6 +272,7 @@ jobs:
           FACTORY_STATE_BUCKET: ${{ inputs.state_bucket }}
           RECORD_PROJECT: ${{ inputs.record_project }}
           TEST_MEMBER: ${{ inputs.test_member }}
+          FACTORY_RECEIVER_URL: ${{ inputs.receiver_url }}
         run: |
           set -euo pipefail
           docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated p0-ext-net >/dev/null
@@ -280,7 +291,7 @@ jobs:
             --mount type=bind,source="$GITHUB_WORKSPACE/factory/policy/google-cloud-emulator.yaml",target=/etc/factory/policy.yaml,readonly \
             --mount type=bind,source="$RUNNER_TEMP/gateway-out",target=/out \
             -e FACTORY_GCP_WIF_PROVIDER -e FACTORY_GCP_SERVICE_ACCOUNT -e FACTORY_STATE_BUCKET \
-            -e FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT -e FACTORY_COMMIT \
+            -e FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT -e FACTORY_COMMIT -e FACTORY_RECEIVER_URL \
             -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
             -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN \
             "$CHECK_IMAGE" /opt/factory/gateway serve -listen 0.0.0.0:8443 -listen-any \

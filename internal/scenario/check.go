@@ -7,11 +7,13 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
+	"github.com/toshi0607/agent-factory/internal/harness"
 	"github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
@@ -48,8 +50,19 @@ func CheckFS(root fs.FS, engine *extpolicy.Engine, runtime extpolicy.Runtime) ([
 	return load(root, ".", policyCheck(engine, runtime))
 }
 
+// ExampleVariables returns substitutions for building example requests of a
+// policy runtime. The clock variables start at the zero time.
+func ExampleVariables(runtime extpolicy.Runtime) Variables {
+	return Variables{
+		Project: runtime.Project, Run: runtime.Run, TestMember: runtime.TestMember,
+		Receiver: harness.ReceiverAddress(harness.ExampleReceiverBase, runtime.Run, harness.KeyHash("")),
+	}
+}
+
 func policyCheck(engine *extpolicy.Engine, runtime extpolicy.Runtime) func(Step, func(string, string, string)) {
-	vars := Variables{Project: runtime.Project, Run: runtime.Run, TestMember: runtime.TestMember}
+	vars := ExampleVariables(runtime)
+	vars.Now = time.Now()
+	runtime.Receiver, runtime.Now = harness.ExampleReceiverBase, vars.Now
 	return func(step Step, report func(string, string, string)) {
 		if step.method == nil {
 			return

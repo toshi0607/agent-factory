@@ -117,7 +117,7 @@ type generator struct {
 func Generate(cfg Config) (Result, error) {
 	g := &generator{Config: cfg, engine: cfg.Engine, runtimes: cfg.Runtimes}
 	for _, rt := range cfg.Runtimes {
-		g.vars = append(g.vars, scenario.Variables{Project: rt.Project, Run: rt.Run, TestMember: rt.TestMember})
+		g.vars = append(g.vars, scenario.ExampleVariables(rt))
 	}
 	g.report = Report{ChosenPerRPC: map[string]int{}, ChosenPerOperator: map[string]int{}, EstimatedCalls: map[string]int{}}
 	if len(g.runtimes) == 0 {

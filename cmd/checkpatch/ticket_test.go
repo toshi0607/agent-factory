@@ -36,6 +36,25 @@ func TestTicketPatchProtectedPaths(t *testing.T) {
 	}
 }
 
+func TestInspectSources(t *testing.T) {
+	repo := t.TempDir()
+	testGit(t, repo, "init", "--template=")
+	base := strings.TrimSpace(string(testGit(t, repo, "write-tree")))
+	const name = "services/cloudtasks/create_task.go"
+	writeFixtureFile(t, filepath.Join(repo, name), "package cloudtasks\n\nimport \"time\"\n\nvar private = time.Now()\n", 0o644)
+	testGit(t, repo, "add", "-A")
+	testGit(t, repo, "-c", gitName, "-c", gitEmail, "commit", "--no-gpg-sign", "-m", "fixture")
+	for _, ticket := range []bool{true, false} {
+		code, err := inspectSources(repo, base, ticket)
+		if code != 1 || err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "private") {
+			t.Errorf("ticket %t: exit %d, error %v", ticket, code, err)
+		}
+	}
+	if code, err := inspectSources(repo, "HEAD", true); code != 0 || err != nil {
+		t.Errorf("unchanged tree: exit %d, error %v", code, err)
+	}
+}
+
 const (
 	testTicketKey  = "secretmanager|GetSecret|OK->UNIMPLEMENTED|"
 	testTicketName = "secretmanager-get-secret-010525d35f.md"

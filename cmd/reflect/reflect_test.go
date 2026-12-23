@@ -244,6 +244,9 @@ func TestVerify(t *testing.T) {
 		{name: "matching judged role tree", reportRoleTree: true},
 		{name: "new file", patch: add("services/secretmanager/new.go")},
 		{name: "delete", patch: deleteFile(stateFile)},
+		{name: "clock control in a service", patch: strings.NewReplacer("@@ -0,0 +1 @@\n", "@@ -0,0 +1,3 @@\n", "+new\n",
+			"+package secretmanager\n+import \"sample/internal/emu\"\n+func f() { emu.UseRealClock() }\n").Replace(add("services/secretmanager/new.go")),
+			code: 1, reason: "emulator clock or dispatch control in a service"},
 		{name: "generated", gen: edit(generatedFile)},
 		{name: "benign attributes", prepare: func(t *testing.T, dir string) {
 			put(t, filepath.Join(dir, ".gitattributes"), `# no filter= here in a comment

@@ -187,6 +187,9 @@ func check(ctx context.Context, opt options, task work.Task, known bool, out *re
 			"commit", "--no-gpg-sign", "-m", "Apply candidate patch"); err != nil {
 			return 2, err
 		}
+		if code, err := inspectSources(privateRepo, baseCommit, task.Ticket != ""); err != nil {
+			return code, err
+		}
 	}
 	out.ApplyOK = true
 	return judge(ctx, opt, tree, env, input, out, stderr)

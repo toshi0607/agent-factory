@@ -103,7 +103,6 @@ external:
     queue: "projects/{project}/locations/*/queues/{run}-*"
     task: "projects/{project}/locations/*/queues/{run}-*/tasks/{run}-*"
   lists:
-    receiver_urls: []  # Until configured, all HTTP targets are refused.
     test_members: ["serviceAccount:{test_member}"]
     iam_roles: ["roles/secretmanager.secretAccessor"]
     queue_iam_roles: ["roles/cloudtasks.viewer"]
@@ -333,14 +332,19 @@ external:
             - {id: resource, expr: 'request.resource', pattern: queue}
         ListTasks:
           category: tasks-read
-          fields: [parent, page_size, page_token]
+          fields: [parent, page_size, page_token, response_view]
           resources:
             - {id: parent, expr: 'request.parent', pattern: queue}
           conditions:
             - {id: list-tasks-page-size, expr: 'request.page_size >= 1 && request.page_size <= 100'}
         GetTask:
           category: tasks-read
-          fields: [name]
+          fields: [name, response_view]
+          resources:
+            - {id: name, expr: 'request.name', pattern: task}
+        RunTask:
+          category: tasks-write
+          fields: [name, response_view]
           resources:
             - {id: name, expr: 'request.name', pattern: task}
         DeleteTask:
@@ -359,6 +363,8 @@ external:
             - task.http_request.http_method
             - task.http_request.headers
             - task.http_request.body
+            - task.schedule_time.*
+            - task.dispatch_deadline.*
             - response_view
           resources:
             - {id: parent, expr: 'request.parent', pattern: queue}
@@ -366,8 +372,26 @@ external:
           conditions:
             - id: task-parent
               expr: '!has(request.task.name) || request.task.name.startsWith(request.parent + "/tasks/")'
+            # The gateway takes the receiver address from its environment. While it is unset, all HTTP targets are refused.
             - id: task-receiver
-              expr: 'has(request.task.http_request) && request.task.http_request.url in receiver_urls'
+              expr: >-
+                has(request.task.http_request) && receiver != "" &&
+                request.task.http_request.url.startsWith(receiver + "/r/" + run + "/") &&
+                request.task.http_request.url.matches("^https://[a-z0-9.-]+/r/[a-z0-9]+/[0-9a-f]{64}/(200|404|429|500|503)([.](200|404|429|500|503)){0,9}/[a-z0-9-]{1,40}$")
+            - id: task-headers
+              expr: >-
+                request.task.http_request.headers.size() <= 8 &&
+                request.task.http_request.headers.all(name, name.matches("^(?i:content-type|x-test-[a-z0-9-]{1,40})$") &&
+                bytes(request.task.http_request.headers[name]).size() <= 256)
+            - {id: task-body, expr: 'request.task.http_request.body.size() <= 8192'}
+            - id: task-schedule
+              expr: >-
+                !has(request.task.schedule_time) || (request.task.schedule_time <= now + duration("10s") &&
+                request.task.schedule_time + duration("1h") >= now)
+            - id: task-dispatch-deadline
+              expr: >-
+                !has(request.task.dispatch_deadline) || (request.task.dispatch_deadline > duration("0s") &&
+                request.task.dispatch_deadline <= duration("30s"))
 
 # This set is provisional. Changes require the owner's approval.
 compare:
@@ -389,3 +413,4 @@ compare:
     - {message: google.cloud.tasks.v2.Attempt, field: response_time, kind: time}
     - {message: google.cloud.tasks.v2.ListQueuesResponse, field: next_page_token, kind: value}
     - {message: google.cloud.tasks.v2.ListTasksResponse, field: next_page_token, kind: value}
+    - {message: factory.harness.v1.DeliveryHeaders, field: generated_task_name, kind: value}

@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/toshi0607/agent-factory/internal/compare"
+	"github.com/toshi0607/agent-factory/internal/harness"
 	"github.com/toshi0607/agent-factory/internal/policy"
 	"github.com/toshi0607/agent-factory/internal/recording"
 	"github.com/toshi0607/agent-factory/internal/scenario"
@@ -179,7 +180,19 @@ func loadPair(scenarios string, root fs.FS, name string) (scenario.Scenario, map
 func replayScenario(ctx context.Context, opts options, start emulatorStarter, s scenario.Scenario, recorded map[string]recording.Step,
 	rules *policy.Compare, issues *ticket.Set,
 ) (matching, pending int, results []stepResult, errs []error) {
-	conn, stop, err := start(opts.emulator, opts.emulatorArgs...)
+	var env *deliveryEnv // Only for services with deliveries.
+	if s.Service().Deliveries {
+		var err error
+		if env, err = newDeliveryEnv(opts.socketDir); err != nil {
+			return 0, 0, nil, []error{err}
+		}
+		defer func() {
+			if err := env.close(); err != nil {
+				errs = append(errs, fmt.Errorf("close delivery receiver: %w", err))
+			}
+		}()
+	}
+	conn, stop, err := start(opts.emulator, emulatorArgs(opts.emulatorArgs, env)...)
 	if err != nil {
 		return 0, 0, nil, []error{err}
 	}
@@ -198,7 +211,7 @@ func replayScenario(ctx context.Context, opts options, start emulatorStarter, s 
 	for group, steps := range [][]scenario.Step{s.Steps, s.Cleanup} {
 		cleanup := group == 1
 		for i, step := range steps {
-			candidate, transportFailed, err := execute(ctx, conn, step, cleanup, responses)
+			candidate, transportFailed, err := execute(ctx, conn, env, step, cleanup, responses)
 			// A cancelled call says nothing about the emulator. Stop without scoring it.
 			if ctx.Err() != nil {
 				return matching, pending, nil, append(errs, fmt.Errorf("step %s: %w", step.ID, errInterrupted))
@@ -247,12 +260,49 @@ func replayScenario(ctx context.Context, opts options, start emulatorStarter, s 
 	return matching, pending, results, errs
 }
 
-// execute reports whether the call failed in the local transport.
-func execute(ctx context.Context, conn *grpc.ClientConn, step scenario.Step, cleanup bool, responses map[string]proto.Message) (recording.Step, bool, error) {
+// execute runs one step and, with a delivery environment, the timers that the
+// step made due. It reports whether the call failed in the local transport.
+func execute(ctx context.Context, conn *grpc.ClientConn, env *deliveryEnv, step scenario.Step, cleanup bool, responses map[string]proto.Message) (recording.Step, bool, error) {
+	if env == nil {
+		return call(ctx, conn, nil, step, cleanup, responses)
+	}
+	if harness.IsStep(step.RPC) {
+		// An exhausted limit fails the advance in progress, which counts as a
+		// transport failure. The caller's context stays valid.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, harnessLimit)
+		defer cancel()
+	}
+	result, transportFailed, err := call(ctx, conn, env, step, cleanup, responses)
+	if err != nil {
+		return result, transportFailed, err
+	}
+	if !transportFailed && env.advance(ctx, 0) != nil {
+		// A timer callback crashed the emulator or never returned.
+		result.Response, result.Skipped = nil, ""
+		result.Error, transportFailed = transportError(), true
+	}
+	return result, transportFailed, env.redact(&result)
+}
+
+func transportError() *recording.RPCError {
+	return &recording.RPCError{Code: "UNAVAILABLE", Message: "emulator transport failed", Details: []json.RawMessage{}}
+}
+
+func call(ctx context.Context, conn *grpc.ClientConn, env *deliveryEnv, step scenario.Step, cleanup bool, responses map[string]proto.Message) (recording.Step, bool, error) {
 	result := recording.Step{ID: step.ID, RPC: step.RPC, Cleanup: cleanup}
-	request, err := step.Resolve(scenario.Variables{
+	vars := scenario.Variables{
 		Project: recording.ExampleProject, Run: recording.ExampleRun, TestMember: recording.ExampleTestMember,
-	}, responses)
+	}
+	clockFailed := false
+	if env != nil {
+		vars.Receiver = env.receiver.Address()
+		if step.UsesClock() {
+			now, err := env.now(ctx)
+			vars.Now, clockFailed = now, err != nil
+		}
+	}
+	request, err := step.Resolve(vars, responses)
 	if err != nil {
 		if unresolved, ok := errors.AsType[*scenario.ResolutionError](err); ok {
 			result.Skipped = unresolved.Error()
@@ -268,13 +318,33 @@ func execute(ctx context.Context, conn *grpc.ClientConn, step scenario.Step, cle
 	if err != nil {
 		return result, false, fmt.Errorf("encode request: %w", err)
 	}
+	if clockFailed {
+		result.Error = transportError()
+		return result, true, nil
+	}
+	if harness.IsStep(step.RPC) {
+		if env == nil {
+			return result, false, errors.New("harness step without a delivery environment")
+		}
+		response, err := env.run(ctx, step.RPC, request)
+		if errors.Is(err, errClock) {
+			result.Error = transportError()
+			return result, true, nil
+		}
+		if err != nil {
+			return result, false, err
+		}
+		responses[step.ID] = response
+		result.Response, err = recording.MarshalProto(response)
+		return result, false, err
+	}
 	response := dynamicpb.NewMessage(method.Output())
 	var receivedStatus atomic.Bool
 	ctx, cancel := context.WithTimeout(context.WithValue(ctx, statusKey{}, &receivedStatus), callLimit)
 	defer cancel()
 	if err := conn.Invoke(ctx, "/"+step.RPC, request, response); err != nil {
 		if !receivedStatus.Load() {
-			result.Error = &recording.RPCError{Code: "UNAVAILABLE", Message: "emulator transport failed", Details: []json.RawMessage{}}
+			result.Error = transportError()
 			return result, true, nil
 		}
 		st := status.Convert(err)

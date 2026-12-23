@@ -33,6 +33,8 @@ type auditRecord struct {
 	RequestBytes   int       `json:"request_bytes"`
 	ResponseBytes  int       `json:"response_bytes"`
 	DurationMS     int64     `json:"duration_ms"`
+
+	receiver bool // A receiver log call, which reaches no Google API and spends no budget.
 }
 
 type CategoryCounts struct {
@@ -47,6 +49,7 @@ type Summary struct {
 	Month         string                    `json:"month"`
 	Categories    map[string]CategoryCounts `json:"categories"`
 	Rules         map[string]uint64         `json:"rules"`
+	ReceiverCalls uint64                    `json:"receiver_calls,omitzero"` // Forwarded receiver log calls, outside Categories.
 	FirstSeq      uint64                    `json:"first_seq"`
 	LastSeq       uint64                    `json:"last_seq"`
 	CleanShutdown bool                      `json:"clean_shutdown"`
@@ -107,6 +110,13 @@ func (a *auditLog) append(rec *auditRecord) error {
 		if a.err == nil && rec.Decision == intent {
 			a.err = a.file.Sync()
 		}
+	}
+	if rec.receiver && rec.Decision == forwarded {
+		a.summary.ReceiverCalls++
+		if a.err != nil {
+			a.summary.Rules["audit"]++
+		}
+		return a.err
 	}
 	if rec.Decision != intent {
 		counts := a.summary.Categories[rec.Category]

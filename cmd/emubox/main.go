@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -72,11 +73,17 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 		return errors.New("invalid wrapper arguments")
 	}
 
-	sockets, err := os.MkdirTemp(*socketRoot, "s-")
+	sockets, emulatorArgs, err := deliverySockets(*socketRoot, flags.Args())
 	if err != nil {
-		return errors.New("cannot create emulator socket directory")
+		return err
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(sockets)) }()
+	if sockets == "" {
+		sockets, err = os.MkdirTemp(*socketRoot, "s-")
+		if err != nil {
+			return errors.New("cannot create emulator socket directory")
+		}
+		defer func() { err = errors.Join(err, os.RemoveAll(sockets)) }()
+	}
 	uid, gid := os.Getuid(), os.Getgid()
 	if uid == 0 {
 		uid = 65534
@@ -120,7 +127,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 			collectCoverage(collectCtx, sockets, coverDir)
 		}
 	}()
-	if !dockerControl(ctx, createArgs(name, *label, *image, *binaryDir, sockets, uid, gid, coverDir != "", flags.Args())...) {
+	if !dockerControl(ctx, createArgs(name, *label, *image, *binaryDir, sockets, uid, gid, coverDir != "", emulatorArgs)...) {
 		return errors.New("cannot create emulator container")
 	}
 	if ctx.Err() != nil {
@@ -172,6 +179,43 @@ func run(ctx context.Context, args []string, stdout io.Writer) (err error) {
 		return errors.New("emulator container exited unsuccessfully")
 	}
 	return nil
+}
+
+// deliverySockets finds the directory that replay prepared for the emulator's
+// admin and delivery sockets, and points those arguments at its mount. It
+// returns "" when args name neither socket. The directory is mounted writable,
+// so only a real directory directly inside the socket root is accepted. Replay
+// removes it.
+func deliverySockets(socketRoot string, args []string) (string, []string, error) {
+	invalid := errors.New("invalid delivery socket arguments")
+	names := map[string]string{"-admin": "admin.sock", "-dispatch-via": "recv.sock"}
+	rewritten := slices.Clone(args)
+	dir := ""
+	found := 0
+	for i := 0; i+1 < len(args); i++ {
+		name, ok := names[args[i]]
+		if !ok {
+			continue
+		}
+		path, isUnix := strings.CutPrefix(args[i+1], "unix:")
+		parent := filepath.Dir(path)
+		if !isUnix || filepath.Base(path) != name || (dir != "" && dir != parent) || strings.ContainsAny(path, ":,") {
+			return "", nil, invalid
+		}
+		dir = parent
+		rewritten[i+1] = "unix:/sock/" + name
+		delete(names, args[i])
+		found++
+		i++
+	}
+	if found == 0 {
+		return "", rewritten, nil
+	}
+	info, err := os.Lstat(dir)
+	if found != 2 || err != nil || !info.IsDir() || socketRoot == "" || filepath.Dir(dir) != filepath.Clean(socketRoot) {
+		return "", nil, invalid
+	}
+	return dir, rewritten, nil
 }
 
 func dockerControl(ctx context.Context, args ...string) bool {

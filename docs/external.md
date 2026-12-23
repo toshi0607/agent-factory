@@ -5,7 +5,9 @@ scenarios against the recording project. The caller template is `poc/caller/fact
 It reads the repository variables `FACTORY_GCP_WIF_PROVIDER`,
 `FACTORY_GCP_EXT_STATE_SERVICE_ACCOUNT`, `FACTORY_GCP_EXT_RECORD_SERVICE_ACCOUNT`,
 `FACTORY_STATE_BUCKET`, `FACTORY_RECORD_PROJECT`, `FACTORY_RECORD_PROJECT_NUMBER`,
-and `FACTORY_RECORD_TEST_MEMBER`.
+and `FACTORY_RECORD_TEST_MEMBER`. `FACTORY_RECEIVER_URL` is optional. It holds
+the address of the [delivery receiver](receiver.md) as `https://<host>`, with no
+port or path. The workflow masks it in logs and passes it only to the gateway.
 
 ## Acceptance mode
 
@@ -103,6 +105,57 @@ or a sweep that cannot verify an empty prefix also ends the run as incomplete.
 On SIGTERM, the recorder runs the current scenario's remaining cleanup and
 its sweep with a fresh 60-second limit, then exits. The workflow allows 75
 seconds after SIGTERM before it kills the container.
+
+### Task deliveries
+
+The policy allows CreateTask only for an HTTP target on the receiver. The gateway
+takes the receiver address from `FACTORY_RECEIVER_URL`, because the policy file
+is public. Without the variable it refuses every HTTP target. A task must also
+meet these conditions:
+
+- its URL is `<receiver>/r/<run prefix>/<64 hex digits>/<script>/<label>`, and
+  the script is 1 to 10 statuses from 200, 404, 429, 500, and 503, separated by
+  dots
+- it has no OIDC token, OAuth token, or App Engine target
+- its body has at most 8,192 bytes
+- it has at most 8 headers, each `Content-Type` or starting with `X-Test-`, with
+  a value of at most 256 bytes
+- `schedule_time` is unset, or at most 1 hour before and 10 seconds after the
+  gateway's clock
+- `dispatch_deadline` is unset, or above zero and at most 30 seconds
+
+The gateway also refuses a Timestamp or Duration that a condition reads, such as
+these two and the queue's retry backoffs, when it is outside the range of its
+protobuf type. Its bound would otherwise be checked on a different value.
+
+The recorder has no route to the receiver. For each scenario that uses it, the
+recorder generates a random key and sends it to the gateway in a
+`factory.harness.v1.ReceiverLog` call. The gateway derives the log's address from
+the key, its own run prefix, and the configured host, and sends a GET or a
+DELETE there. No Google credential goes with the request. These calls are in the
+gateway audit, without the key or its hash, and in `receiver_calls` of the
+summary. They use no budget and reconciliation ignores them. One gateway run
+sends at most 2,000 of them, reads and deletions together. Further calls are
+refused with the rule `receiver-budget`, which the audit records. AwaitDeliveries
+reads about once a second, so a record job whose scenarios wait long can reach
+this limit. A refused read ends the scenario, whose cleanup and sweep still run.
+Later scenarios that use the receiver are refused before they create anything,
+and the others continue.
+
+The first read happens before the scenario's first call. If it fails, the
+scenario is not recorded and nothing is created. After the cleanup and the sweep,
+the recorder deletes the log. A failed deletion does not fail the scenario. It is
+counted in `receiver_logs_left` of the recorder report, and the receiver deletes
+the log itself after an hour. The holdout artifact does not include this count.
+
+Reconciliation has two limits here:
+
+- CreateTask leaves no Cloud Audit Logs entry, so a CreateTask call made outside
+  the gateway is not detected. The arrivals are not compared with the forwarded
+  CreateTask calls either, because that would require the gateway evidence to
+  hold receiver data.
+- The RunTask mapping assumes a Data Access entry with the full task name. No
+  RunTask entry has been observed yet.
 
 The recorder report has these lists. Each entry names the scenario and step.
 

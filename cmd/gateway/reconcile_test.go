@@ -16,6 +16,7 @@ import (
 
 	"github.com/toshi0607/agent-factory/internal/extpolicy"
 	"github.com/toshi0607/agent-factory/internal/gcprest"
+	"github.com/toshi0607/agent-factory/internal/harness"
 	"github.com/toshi0607/agent-factory/internal/recordservice"
 )
 
@@ -496,9 +497,9 @@ func TestReconcileRecordingMethods(t *testing.T) {
 func TestReconcileUnmappedForwardedCalls(t *testing.T) {
 	const tasksService = recordservice.CloudTasks
 	audit := reconcileFixture(t, "audit.jsonl", fmt.Sprintf(
-		`{"seq":1,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"RunTask","resources":["location","queue"],"upstream_code":"OK"}
+		`{"seq":1,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"UploadQueueYaml","resources":["location","queue"],"upstream_code":"OK"}
 {"seq":2,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"RotateSecret","resources":["version"],"upstream_code":"OK"}
-{"seq":3,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"RunTask","resources":["location","queue"],"upstream_code":"ALREADY_EXISTS"}
+{"seq":3,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"UploadQueueYaml","resources":["location","queue"],"upstream_code":"ALREADY_EXISTS"}
 {"seq":4,"time":"2026-11-29T03:00:00Z","decision":"forwarded","service":%q,"method":"GetSecret","upstream_code":"OK"}
 {"seq":5,"time":"2026-11-29T03:00:00Z","decision":"refused","service":%q,"method":"DeleteQueue"}
 `, tasksService, secretManagerService, tasksService, tasksService, tasksService))
@@ -506,7 +507,7 @@ func TestReconcileUnmappedForwardedCalls(t *testing.T) {
 	want := []unmappedCount{
 		{unmappedCall{secretManagerService, "RotateSecret", "version"}, 1},
 		{unmappedCall{tasksService, "GetSecret", ""}, 1},
-		{unmappedCall{tasksService, "RunTask", "location"}, 2},
+		{unmappedCall{tasksService, "UploadQueueYaml", "location"}, 2},
 	}
 	if run.code != 1 || run.err != nil || run.result.Matched || run.result.Outcome != "mismatch" ||
 		!slices.Equal(run.result.UnreconciledForwarded, want) {
@@ -586,6 +587,19 @@ func TestReconcileAuditSequence(t *testing.T) {
 				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 			}
 		})
+	}
+}
+
+func TestReconcileIgnoresReceiverLogCalls(t *testing.T) {
+	data, err := os.ReadFile(auditFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const read = `{"seq":%d,"time":"2026-11-29T03:01:00Z","service":"` + harness.ReceiverLogService + `","method":"Read","resources":["receiver-log/run"],"decision":%q,"upstream_code":%q}` + "\n"
+	audit := string(data) + fmt.Sprintf(read, 100, "intent", "") + fmt.Sprintf(read, 100, "forwarded", "UNAVAILABLE")
+	run := runReconcile(t, &fakeGoogle{t: t}, "-audit", reconcileFixture(t, "audit.jsonl", audit))
+	if run.code != 0 || run.err != nil || run.result.Expected != 8 {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
 	}
 }
 
@@ -798,6 +812,7 @@ func TestReconcileCloudTasks(t *testing.T) {
 		{recordservice.CloudTasks, "UpdateQueue", queue, []string{queue}},
 		{recordservice.CloudTasks, "ListQueues", parent, []string{parent}},
 		{recordservice.CloudTasks, "DeleteQueue", queue, []string{queue}},
+		{recordservice.CloudTasks, "RunTask", queue + "/tasks/" + recRun + "-task", []string{queue + "/tasks/" + recRun + "-task"}},
 		{recordservice.CloudTasks, "TestIamPermissions", "", []string{queue}},
 		{recordservice.SecretManager, "GetIamPolicy", secretName("a"), []string{secretName("a")}},
 		{recordservice.CloudTasks, "GetIamPolicy", queue, []string{queue}},
@@ -847,7 +862,7 @@ func TestReconcileCloudTasks(t *testing.T) {
 			}
 			run := runReconcile(t, google, "-audit", path, "-project-number", number)
 			got := run.result
-			if run.code != tc.code || run.err != nil || got.Expected != 7 || got.Actual != 6 || got.UnloggedOptional != 1 ||
+			if run.code != tc.code || run.err != nil || got.Expected != 8 || got.Actual != 7 || got.UnloggedOptional != 1 ||
 				len(got.MissingInCloudLogs) != 0 || len(got.UnexpectedInCloudLogs) != 0 || !slices.Equal(got.LeftoverResources, tc.leak) {
 				t.Fatalf("reconcile = %+v", run)
 			}

@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/toshi0607/agent-factory/internal/delivery"
+	"github.com/toshi0607/agent-factory/internal/harness"
 	"github.com/toshi0607/agent-factory/internal/recording"
 	"github.com/toshi0607/agent-factory/internal/recordservice"
 	"github.com/toshi0607/agent-factory/internal/scenario"
@@ -64,6 +65,9 @@ type recorder struct {
 	result     report
 	called     bool
 	stopped    bool
+
+	identifiers map[string]string // Pairs of the run's redactor.
+	receiverKey string            // Read key of the current scenario's receiver log, if it has one.
 }
 
 // stop ends the run after the current scenario and marks it incomplete.
@@ -82,6 +86,13 @@ func (r *recorder) recordScenario(ctx context.Context, s scenario.Scenario) {
 	if !r.affordable(s, ctx.Err() == nil) {
 		r.stop()
 		return
+	}
+	if s.UsesReceiver() {
+		restore, err := r.openReceiver(ctx, s.Name)
+		defer restore()
+		if err != nil {
+			return
+		}
 	}
 	out := filepath.Join(r.out, filepath.FromSlash(s.Name)+".jsonl")
 	if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
@@ -157,6 +168,10 @@ func (r *recorder) runScenario(ctx context.Context, s scenario.Scenario, writer 
 			r.stop()
 		}
 	}
+	if r.receiverKey != "" {
+		detach()
+		r.closeReceiver(active)
+	}
 	if failed == nil && r.stopped {
 		return errStopped
 	}
@@ -196,7 +211,9 @@ func (r *recorder) category(rpc string) string {
 
 func (r *recorder) execute(ctx context.Context, name string, step scenario.Step, responses map[string]proto.Message) (recording.Step, error) {
 	line := recording.Step{ID: step.ID, RPC: step.RPC}
-	req, err := step.Resolve(r.vars, responses)
+	vars := r.vars
+	vars.Now = time.Now()
+	req, err := step.Resolve(vars, responses)
 	if unresolved, ok := errors.AsType[*scenario.ResolutionError](err); ok {
 		line.Skipped = unresolved.Error()
 		return line, nil
@@ -211,6 +228,17 @@ func (r *recorder) execute(ctx context.Context, name string, step scenario.Step,
 	method, err := scenario.Method(step.RPC)
 	if err != nil {
 		return line, r.invalid(name, step.ID, reasonRequest)
+	}
+	if harness.IsStep(step.RPC) {
+		res, err := r.harnessStep(ctx, name, step.ID, step.RPC, req)
+		if err != nil {
+			return line, err
+		}
+		responses[step.ID] = res
+		if line.Response, err = recording.MarshalProto(res); err != nil {
+			return line, r.invalid(name, step.ID, reasonResult)
+		}
+		return line, nil
 	}
 	res := dynamicpb.NewMessage(method.Output())
 	received, err := r.invoke(ctx, step.RPC, req, res)

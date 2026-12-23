@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/toshi0607/agent-factory/internal/harness"
 	"github.com/toshi0607/agent-factory/internal/policy"
 	"github.com/toshi0607/agent-factory/internal/recording"
 )
@@ -21,6 +22,24 @@ func failed(code, message string, detail ...string) recording.Step {
 		e.Details = append(e.Details, json.RawMessage(data))
 	}
 	return recording.Step{RPC: service + "/GetSecret", Error: e}
+}
+
+func TestDeliveries(t *testing.T) {
+	rules := &policy.Compare{Opaque: []policy.OpaqueField{{Message: "factory.harness.v1.DeliveryHeaders", Field: "generated_task_name", Kind: "value"}}}
+	step := func(headers string) recording.Step {
+		return recording.Step{RPC: harness.AwaitDeliveries, Response: json.RawMessage(`{"deliveries":[{"label":"a","method":"POST","headers":{` + headers + `}}]}`)}
+	}
+	for _, tc := range []struct{ name, a, b, path string }{
+		{"generated task ID", `"generatedTaskName":"1"`, `"generatedTaskName":"2"`, ""},
+		{"task name", `"taskName":"r0-a"`, `"taskName":"r0-b"`, "deliveries[0].headers.task_name"},
+		{"retry count", `"taskRetryCount":"0"`, `"taskRetryCount":"1"`, "deliveries[0].headers.task_retry_count"},
+		{"header names", `"names":["user-agent"]`, `"names":["x-cloudtasks-tasketa"]`, "deliveries[0].headers.names[0]"},
+	} {
+		diffs := NewSession(rules).Step(step(tc.a), step(tc.b))
+		if (tc.path == "") != (len(diffs) == 0) || len(diffs) > 0 && diffs[0].Path != tc.path {
+			t.Errorf("%s: %+v", tc.name, diffs)
+		}
+	}
 }
 
 func TestDiffKinds(t *testing.T) {

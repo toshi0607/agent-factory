@@ -223,6 +223,15 @@ def mutations(source):
         source, "          CORPUS_NAME: ${{ inputs.corpus_name }}\n          FACTORY_GCP_WIF_PROVIDER",
         "          CORPUS_NAME: ${{ inputs.corpus_name }}\n          DEBUG: '1'\n          FACTORY_GCP_WIF_PROVIDER",
     ), PINNED_ENV
+    receiver = "pass receiver_url only to the validation and gateway steps"
+    yield "receiver address in the recorder step", replace(
+        source, "          RECORDER_ACCOUNT: ${{ inputs.gcp_ext_record_service_account }}\n",
+        "          RECORDER_ACCOUNT: ${{ inputs.gcp_ext_record_service_account }}\n          RECEIVER_URL: ${{ inputs.receiver_url }}\n",
+    ), receiver
+    yield "fixed receiver address", replace(
+        source, "          FACTORY_RECEIVER_URL: ${{ inputs.receiver_url }}\n",
+        "          FACTORY_RECEIVER_URL: https://receiver.example # receiver_url\n",
+    ), receiver
     reserve_step = "      - name: Reserve the job's external calls\n"
     yield "extra upload-artifact step", replace(
         source, reserve_step, "      - uses: actions/upload-artifact@v7.0.2\n        with:\n          name: debug\n"

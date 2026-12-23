@@ -30,10 +30,15 @@ import (
 	"github.com/toshi0607/agent-factory/internal/factorystate"
 	"github.com/toshi0607/agent-factory/internal/gateway"
 	"github.com/toshi0607/agent-factory/internal/gcprest"
+	"github.com/toshi0607/agent-factory/internal/harness"
 	"github.com/toshi0607/agent-factory/internal/policy"
 )
 
-const envExternalServiceAccount = "FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT"
+const (
+	envExternalServiceAccount = "FACTORY_GCP_EXTERNAL_SERVICE_ACCOUNT"
+	// envReceiverURL is optional. Without it, the policy refuses HTTP tasks.
+	envReceiverURL = "FACTORY_RECEIVER_URL"
+)
 
 type options struct {
 	listen, policy, audit, summary string
@@ -83,6 +88,13 @@ func parseFlags(args []string, getenv func(string) string) (options, error) {
 	}
 	if !factorystate.ValidWorkID(opts.workID) {
 		return opts, errors.New("invalid -work-id")
+	}
+	if raw := getenv(envReceiverURL); raw != "" {
+		base, err := harness.ParseReceiverBase(raw)
+		if err != nil {
+			return opts, fmt.Errorf("invalid %s: %w", envReceiverURL, err)
+		}
+		opts.runtime.Receiver = base
 	}
 	if err := opts.runtime.Validate(); err != nil {
 		return opts, err

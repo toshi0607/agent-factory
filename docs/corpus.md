@@ -70,6 +70,77 @@ cleanup:
 
 See [Adding a service](adding-a-service.md) for the registry and policy wiring.
 
+### Task deliveries
+
+A Cloud Tasks scenario can create HTTP tasks and check how they are delivered.
+Recording sends the tasks to the [receiver](receiver.md). Replay starts the
+emulator on a virtual clock and answers its deliveries in the replay process.
+
+```yaml
+name: cloudtasks/retry-until-success
+rpc_under_test: CreateTask
+cost: free
+steps:
+  - id: queue
+    rpc: google.cloud.tasks.v2.CloudTasks/CreateQueue
+    request:
+      parent: 'projects/${PROJECT}/locations/us-central1'
+      queue:
+        name: 'projects/${PROJECT}/locations/us-central1/queues/${RUN}-retry-until-success-q'
+        retry_config: {max_attempts: 4, min_backoff: 1s, max_backoff: 2s}
+  - id: task
+    rpc: google.cloud.tasks.v2.CloudTasks/CreateTask
+    request:
+      parent: 'projects/${PROJECT}/locations/us-central1/queues/${RUN}-retry-until-success-q'
+      task:
+        name: 'projects/${PROJECT}/locations/us-central1/queues/${RUN}-retry-until-success-q/tasks/${RUN}-retry-until-success-t'
+        schedule_time: '${NOW+1s}'
+        http_request: {url: '${RECEIVER}/500.500.200/retried', body: aGVsbG8=}
+  - id: deliveries
+    rpc: harness/AwaitDeliveries
+    request: {count: 3, max_wait: 30s}
+cleanup:
+  - id: delete
+    rpc: google.cloud.tasks.v2.CloudTasks/DeleteQueue
+    request:
+      name: 'projects/${PROJECT}/locations/us-central1/queues/${RUN}-retry-until-success-q'
+```
+
+- `${RECEIVER}` is the receiver address of this run of the scenario. It is
+  allowed only in `task.http_request.url`, as `${RECEIVER}/<script>/<label>`.
+  The script lists 1 to 10 statuses, one per attempt, from 200, 404, 429, 500,
+  and 503, and its last status repeats. Recordings contain `${RECEIVER}` in
+  place of the address.
+- `${NOW+<duration>}` is allowed only in `task.schedule_time`, up to 10 seconds
+  ahead. Recording uses the wall clock and replay the emulator's clock.
+- `harness/Sleep {duration}` waits up to 10 seconds. Replay advances the clock.
+- `harness/AwaitDeliveries {count, max_wait}` waits until the receiver holds
+  `count` requests (1 to 20) or `max_wait` (up to 30 seconds) is over. It
+  returns every request received so far, which can be fewer or more than
+  `count`, sorted by label and attempt. Recording checks about once a second.
+  Replay advances the clock in steps of 250 ms.
+
+Durations use the protojson form, such as `0.25s`. The harness steps go in
+`steps`, not in `cleanup`. They never reach Google Cloud and cost no budget.
+CreateTask and RunTask count as `tasks-write`.
+
+`corpus check` also requires the following:
+
+- The queue of an HTTP task is created earlier in the scenario, and every create
+  or update of it sets `max_attempts` from 1 to 4, `min_backoff` of at least 1
+  second, and `max_backoff` of at most 4 seconds. An update whose mask leaves
+  `retry_config` alone may omit them.
+- The scenario can cause at most 20 deliveries. Each task counts the attempts
+  up to the first 200 in its script, or `max_attempts` if that is lower, and
+  each RunTask counts as one more.
+- A task has a body of at most 8 KiB and at most 8 headers with values of up to
+  256 bytes. The harness steps wait at most 60 seconds in total.
+- Each request meets the gateway policy, including the
+  [bounds on times](external.md#task-deliveries).
+
+In replay, a harness step may take 60 seconds of real time. Beyond that it fails
+like a call whose transport failed, and the scenario goes on from there.
+
 ## Recordings
 
 Store one JSON Lines file per scenario and pass at
@@ -138,7 +209,36 @@ Two skipped steps match. Field diffs use proto paths such as
 Opaque values listed in `compare.opaque` must keep a one-to-one mapping
 across steps. Opaque timestamps must also keep their relative ordering.
 
+For the response of `AwaitDeliveries`, `double` and replay compare:
+
+- the number of deliveries, and the label, attempt index, HTTP method, and body
+  of each one. The receiver keeps the first 8 KiB of a body
+- the set of names among the `X-CloudTasks-*`, `Content-Type`, and `User-Agent`
+  headers
+- the values of `Content-Type`, `User-Agent`, `X-CloudTasks-QueueName`,
+  `X-CloudTasks-TaskRetryCount`, and `X-CloudTasks-TaskExecutionCount`
+- the value of `X-CloudTasks-TaskName` when the scenario named the task. An ID
+  that the service generated is opaque
+
+They do not compare:
+
+- when a request arrived, the gap between attempts, or the order of requests
+  with different labels or attempts. The first delivery arrived 1 to 7 seconds
+  after CreateTask, and gaps with a `min_backoff` of 1 second varied from 1.1 to
+  2.2 seconds (observed 2026-12-24)
+- the value of `X-CloudTasks-TaskETA`. It is not recorded
+- any other header, including the `x-test-*` headers that a task may set. The
+  receiver does not store them
+- whether a body was longer than 8 KiB
+
+The generated ID of an unnamed task is also part of `Task.name` in API
+responses, where it is compared exactly. A scenario that creates an unnamed
+task is therefore unstable between passes. Name the tasks.
+
 ## Mutation
+
+The operators do not change harness steps. Neighbours of a scenario with
+deliveries keep them as they are.
 
 `mutate` derives neighbouring scenarios from the training scenarios with the
 operators, rules, selection, and naming in
