@@ -164,7 +164,7 @@ rounds' keys, and the per-job call budgets.
    per create-shaped step). Skip a candidate whose cost would push the
    chosen set over the job budget left after the scenarios already
    recorded in the same job, less a 10% margin. The default budget is
-   `record_job_calls` (1000 reads and 1000 writes); passes 1 and 2 each
+   `record_job_calls` (1200 reads and 1200 writes); passes 1 and 2 each
    spend it.
 8. **Output** the chosen candidates in selection order, together with
    their keys, so the next round can exclude them.

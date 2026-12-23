@@ -71,7 +71,7 @@ and accepts at most 1,000 files of up to 64 KiB each. The runner validates eithe
 set with `corpus check -min-per-rpc 0` before starting the gateway. It reports the
 violation count.
 
-`gateway reserve -job-budget record_job_calls` reserves 1,000 reads and 1,000
+`gateway reserve -job-budget record_job_calls` reserves 1,200 reads and 1,200
 writes against the monthly limits of 12,000 reads and 12,000 writes. If the
 monthly budget is exhausted, record mode skips recording and fails the workflow
 after the audit job finishes. The audit still records `external=success`, so
