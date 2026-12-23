@@ -1,0 +1,21 @@
+{
+	"name": "gce-receiver",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "cf build",
+		"test": "vitest run",
+		"typecheck": "cf workers types && tsc"
+	},
+	"devDependencies": {
+		"@cloudflare/vite-plugin": "^2.2.3",
+		"@cloudflare/vitest-plugin": "^1.13.2",
+		"cf": "^1.3.0",
+		"typescript": "^7.0.2",
+		"vite": "^8.4.5",
+		"vitest": "^5.1.2"
+	},
+	"engines": {
+		"node": "^22.19.0 || ^24.11.0 || >=26.0.0"
+	}
+}

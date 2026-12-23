@@ -1,0 +1,138 @@
+{
+	"valid": [
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+			"arrivals_before": 0,
+			"want_status": 200
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+			"arrivals_before": 7,
+			"want_status": 200
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/503.200/task-1",
+			"arrivals_before": 0,
+			"want_status": 503
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/503.200/task-1",
+			"arrivals_before": 1,
+			"want_status": 200
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/503.200/task-1",
+			"arrivals_before": 2,
+			"want_status": 200
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200.500/task-1",
+			"arrivals_before": 0,
+			"want_status": 200
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200.500/task-1",
+			"arrivals_before": 1,
+			"want_status": 500
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200.500/task-1",
+			"arrivals_before": 5,
+			"want_status": 500
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/429.500.503.404/task-1",
+			"arrivals_before": 0,
+			"want_status": 429
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/429.500.503.404/task-1",
+			"arrivals_before": 1,
+			"want_status": 500
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/429.500.503.404/task-1",
+			"arrivals_before": 2,
+			"want_status": 503
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/429.500.503.404/task-1",
+			"arrivals_before": 3,
+			"want_status": 404
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/429.500.503.404/task-1",
+			"arrivals_before": 4,
+			"want_status": 404
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/500.500.500.500.500.500.500.500.500.200/task-1",
+			"arrivals_before": 8,
+			"want_status": 500
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/500.500.500.500.500.500.500.500.500.200/task-1",
+			"arrivals_before": 9,
+			"want_status": 200
+		},
+		{
+			"path": "/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/500.500.500.500.500.500.500.500.500.200/task-1",
+			"arrivals_before": 10,
+			"want_status": 200
+		},
+		{
+			"path": "/r/a/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/404/-",
+			"arrivals_before": 0,
+			"want_status": 404
+		},
+		{
+			"path": "/r/0--------------------------------------------------------------/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+			"arrivals_before": 0,
+			"want_status": 200
+		}
+	],
+	"invalid": [
+		"/",
+		"/r",
+		"/r/",
+		"/log",
+		"/favicon.ico",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1/",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1/extra",
+		"//r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+		"/R/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+		"/x/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+		"/r//0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+		"/r/-run/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+		"/r/Run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+		"/r/run_1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+		"/r/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+		"/r/r%31/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+		"/r/run-1/0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF/200/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde/200/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0/200/task-1",
+		"/r/run-1/g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef//task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/201/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/301/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/302/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/0200/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/20/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200.301/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200..500/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/.200/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200./task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200,500/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200-500/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/abc/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200.200.200.200.200.200.200.200.200.200.200/task-1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/Task",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task_1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task.1",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"/r/run-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/200/task%0A"
+	]
+}
