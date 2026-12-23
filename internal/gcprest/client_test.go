@@ -39,3 +39,26 @@ func TestListResourceNamesLimitsLocationPages(t *testing.T) {
 		t.Fatalf("queue page sizes = %q", queuePages)
 	}
 }
+
+func TestListLogEntriesReadsRequestQueueName(t *testing.T) {
+	const name = "projects/test-project/locations/region-a/queues/a"
+	for payload, want := range map[string]string{
+		`{"request":{"@type":"type.googleapis.com/google.cloud.tasks.v2.UpdateQueueRequest","queue":{"name":"` + name + `","state":"RUNNING"}}}`: name,
+		`{}`:                                  "",
+		`{"request":null}`:                    "",
+		`{"request":"text"}`:                  "",
+		`{"request":["text"]}`:                "",
+		`{"request":{"name":"` + name + `"}}`: "",
+		`{"request":{"queue":"text"}}`:        "",
+		`{"request":{"queue":{"name":1}}}`:    "",
+	} {
+		client := New(&http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			body := `{"entries":[{"insertId":"1","protoPayload":` + payload + `}]}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}, staticToken("synthetic"))
+		entries, err := client.ListLogEntries(t.Context(), "test-project", "")
+		if err != nil || len(entries) != 1 || entries[0].InsertID != "1" || entries[0].ProtoPayload.Request.QueueName != want {
+			t.Errorf("payload %s: entries = %+v, %v, want queue %q", payload, entries, err, want)
+		}
+	}
+}

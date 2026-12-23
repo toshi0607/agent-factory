@@ -49,6 +49,7 @@ var (
 	projectNumber = regexp.MustCompile(`^[0-9]{1,20}$`)
 	runPrefix     = regexp.MustCompile(`^[a-z][a-z0-9]{5,20}$`)
 	projectIDFlag = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+	queueID       = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 	resourceHash  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 	errAuditSequence = errors.New("non-increasing -audit sequence or duplicate final record")
@@ -85,18 +86,23 @@ var serviceLogs = map[string]map[string]logMapping{
 		"EnableSecretVersion":  {resource: 0},
 		"DestroySecretVersion": {resource: 0},
 		"GetIamPolicy":         {resource: 0},
-		// Google documents no Cloud Audit Logs entry for this method; splitOptional
+		// Google documents no Cloud Audit Logs entry for this method; mayBeUnlogged
 		// accepts its absence.
 		"TestIamPermissions": {resource: 0},
 	},
-	// Observed on 2026-12-24 with one real call per method. CreateQueue is logged
-	// on the location, unlike CreateSecret, and the other calls on the requested
-	// resource or list parent, also for NOT_FOUND. TestIamPermissions and
-	// CreateTask left no entry.
+	// Observed on 2026-12-24 with one real call per method and a recording of 74
+	// scenarios. CreateQueue is logged on the location, unlike CreateSecret, and
+	// the other calls on the requested resource or list parent. An UpdateQueue that
+	// creates its queue is also logged on the location, and only
+	// protoPayload.request.queue.name identifies the queue. GetQueue,
+	// DeleteQueue, and RunTask are also logged for NOT_FOUND, and RunTask for
+	// RESOURCE_EXHAUSTED. GetIamPolicy and SetIamPolicy left no entry for
+	// NOT_FOUND, and TestIamPermissions and CreateTask left none at all.
 	recordservice.CloudTasks: {
-		"CreateQueue":        {resource: 0},
-		"ListQueues":         {resource: 0},
-		"GetQueue":           {resource: 0},
+		"CreateQueue": {resource: 0},
+		"ListQueues":  {resource: 0},
+		"GetQueue":    {resource: 0},
+		// Logged on the location when it creates the queue; see upsertedQueue.
 		"UpdateQueue":        {resource: 0},
 		"DeleteQueue":        {resource: 0},
 		"PurgeQueue":         {resource: 0},
@@ -108,8 +114,7 @@ var serviceLogs = map[string]map[string]logMapping{
 		"ListTasks":          {resource: 0},
 		"GetTask":            {resource: 0},
 		"DeleteTask":         {resource: 0},
-		// Not observed; assumed to be logged on the requested task.
-		"RunTask": {resource: 0},
+		"RunTask":            {resource: 0},
 		// Google documents that CreateTask does not generate an audit log.
 		"CreateTask": {resource: 0},
 	},
@@ -247,7 +252,7 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 	deadline := c.now().Add(opts.wait)
 	// With no call that must appear, an early match proves nothing: wait the
 	// full period so that a call from outside the gateway can still show up.
-	_, optional := splitOptional(difference(expected, nil))
+	_, optional := missingCalls(expected, nil)
 	waitFull := optional == result.Expected
 	previousMatch := false
 	var actual map[callIdentity]int
@@ -259,7 +264,7 @@ func (c commands) reconcile(ctx context.Context, args []string) (int, error) {
 		result.Polls++
 		actual = loggedCalls(entries, opts, expected)
 		result.Actual = total(actual)
-		result.MissingInCloudLogs, result.UnloggedOptional = splitOptional(difference(expected, actual))
+		result.MissingInCloudLogs, result.UnloggedOptional = missingCalls(expected, actual)
 		result.UnexpectedInCloudLogs = difference(actual, expected)
 		if len(result.UnexpectedInCloudLogs) > 0 {
 			// A later poll can fill in missing entries, but cannot resolve this discrepancy.
@@ -458,12 +463,16 @@ func loggedCalls(entries []gcprest.LogEntry, opts reconcileOptions, expected map
 			service = config.Proto
 		}
 		resource := entry.ProtoPayload.ResourceName
-		if config := recordservice.ByProto(service); config.Regional {
+		config := recordservice.ByProto(service)
+		if config.Regional {
 			resource = strings.TrimPrefix(resource, "//"+config.Host+"/")
 		}
-		if opts.number != "" {
-			if rest, ok := strings.CutPrefix(resource, "projects/"+opts.number); ok && (rest == "" || rest[0] == '/') {
-				resource = "projects/" + opts.project + rest
+		resource = withProjectID(resource, opts.number, opts.project)
+		if service == recordservice.CloudTasks && method == "UpdateQueue" {
+			// The request holds the name as the caller sent it, with either project form.
+			name := withProjectID(entry.ProtoPayload.Request.QueueName, opts.number, opts.project)
+			if queue := upsertedQueue(config, resource, name, opts.project); queue != "" {
+				resource = queue
 			}
 		}
 		if mapping, ok := serviceLogs[service][method]; ok && mapping.normalize != nil {
@@ -479,21 +488,61 @@ func loggedCalls(entries []gcprest.LogEntry, opts reconcileOptions, expected map
 	return actual
 }
 
-// splitOptional separates missing calls that Cloud Audit Logs does not
-// reliably record: TestIamPermissions and CreateTask (documented as unlogged) and calls the
-// service rejected with INVALID_ARGUMENT or ABORTED (observed 2026-12-01 and
-// 2026-12-02: most such calls were not logged). When such a call is logged, it must still match a forwarded call.
-func splitOptional(missing []callCount) ([]callCount, int) {
-	required := []callCount{}
-	optional := 0
-	for _, call := range missing {
-		if call.Method == "TestIamPermissions" || call.Method == "CreateTask" || call.Code == "INVALID_ARGUMENT" || call.Code == "ABORTED" {
-			optional += call.Count
-			continue
-		}
-		required = append(required, call)
+// upsertedQueue returns the queue that an UpdateQueue entry logged on location
+// names in its request. It returns "" if location is not a location, or if the
+// name is absent, malformed, or in another location. The entry then stays on
+// the location, where it matches no forwarded call.
+func upsertedQueue(service recordservice.Service, location, name, project string) string {
+	if location == "" || service.Parent(location, project) != location ||
+		!queueID.MatchString(service.ResourceID(name, location)) {
+		return ""
 	}
-	return required, optional
+	return name
+}
+
+// withProjectID replaces the project number in a resource name, if number is set.
+func withProjectID(name, number, project string) string {
+	if number != "" {
+		if rest, ok := strings.CutPrefix(name, "projects/"+number); ok && (rest == "" || rest[0] == '/') {
+			return "projects/" + project + rest
+		}
+	}
+	return name
+}
+
+// missingCalls lists the expected calls beyond their count in actual. It counts
+// calls that Cloud Audit Logs does not reliably record separately.
+func missingCalls(expected, actual map[callIdentity]int) ([]callCount, int) {
+	required := make(map[callIdentity]int)
+	optional := 0
+	for call, count := range expected {
+		n := count - actual[call]
+		switch {
+		case n <= 0:
+		case mayBeUnlogged(call):
+			optional += n
+		default:
+			required[call] = n
+		}
+	}
+	return difference(required, nil), optional
+}
+
+// mayBeUnlogged reports whether Cloud Audit Logs may omit a call:
+// TestIamPermissions and CreateTask (documented as unlogged), calls the service
+// rejected with INVALID_ARGUMENT or ABORTED (observed 2026-12-01 and 2026-12-02:
+// most such calls were not logged), and Cloud Tasks GetIamPolicy and SetIamPolicy
+// with NOT_FOUND (observed 2026-12-24: none was logged). When such a call is
+// logged, it must still match a forwarded call.
+func mayBeUnlogged(call callIdentity) bool {
+	switch {
+	case call.Method == "TestIamPermissions", call.Method == "CreateTask",
+		call.Code == "INVALID_ARGUMENT", call.Code == "ABORTED":
+		return true
+	case call.Method == "GetIamPolicy", call.Method == "SetIamPolicy":
+		return call.service == recordservice.CloudTasks && call.Code == "NOT_FOUND"
+	}
+	return false
 }
 
 // difference lists the calls in a beyond their count in b.

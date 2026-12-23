@@ -84,7 +84,27 @@ type LogEntry struct {
 		Status       *struct {
 			Code *int32 `json:"code"`
 		} `json:"status"`
+		Request LogRequest `json:"request"`
 	} `json:"protoPayload"`
+}
+
+// LogRequest holds the queue name of a logged request, or "" for a request
+// without one. Its shape depends on the method, so any shape is accepted.
+type LogRequest struct {
+	QueueName string
+}
+
+func (r *LogRequest) UnmarshalJSON(data []byte) error {
+	var request struct {
+		Queue struct {
+			Name string `json:"name"`
+		} `json:"queue"`
+	}
+	r.QueueName = ""
+	if json.Unmarshal(data, &request) == nil {
+		r.QueueName = request.Queue.Name
+	}
+	return nil
 }
 
 // StatusCode returns the numeric gRPC status code; an absent status is OK.

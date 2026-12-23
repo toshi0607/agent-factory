@@ -869,3 +869,157 @@ func TestReconcileCloudTasks(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileCloudTasksObservedLogging(t *testing.T) {
+	const (
+		tasks   = recordservice.CloudTasks
+		secrets = recordservice.SecretManager
+	)
+	parent := "projects/" + recProject + "/locations/example-region"
+	otherParent := "projects/" + recProject + "/locations/other-region"
+	queue, queueB := parent+"/queues/"+recRun+"-a", parent+"/queues/"+recRun+"-b"
+	longQueue := parent + "/queues/" + recRun + "-" + strings.Repeat("x", 240)
+	type call struct {
+		service, method, resource string
+		code                      int
+		request                   any // protoPayload.request of a logged entry
+	}
+	codes := map[int]string{0: "OK", 5: "NOT_FOUND"}
+	update := func(resource string) call { return call{tasks, "UpdateQueue", resource, 0, nil} }
+	// upsert is the entry of an UpdateQueue that created the queue called name.
+	upsert := func(location, name string) call {
+		return call{tasks, "UpdateQueue", location, 0, map[string]any{
+			"@type": "type.googleapis.com/google.cloud.tasks.v2.UpdateQueueRequest", "queue": map[string]any{"name": name}}}
+	}
+	badRequest := func(request any) call { return call{tasks, "UpdateQueue", parent, 0, request} }
+	count := func(c call, n int) callCount {
+		return callCount{callKey{c.method, extpolicy.AuditResourceName(c.resource), codes[c.code]}, n}
+	}
+	getIAM, setIAM := call{tasks, "GetIamPolicy", queue, 5, nil}, call{tasks, "SetIamPolicy", queue, 5, nil}
+	getIAMOK, setIAMOK := call{tasks, "GetIamPolicy", queue, 0, nil}, call{tasks, "SetIamPolicy", queue, 0, nil}
+	secretGetIAM, secretSetIAM := call{secrets, "GetIamPolicy", secretName("a"), 5, nil}, call{secrets, "SetIamPolicy", secretName("a"), 5, nil}
+	getQueue, deleteQueue := call{tasks, "GetQueue", queue, 5, nil}, call{tasks, "DeleteQueue", queue, 5, nil}
+	createQueue := call{tasks, "CreateQueue", parent, 0, map[string]any{"parent": parent, "queue": map[string]any{"name": queue}}}
+	failedUpdate := upsert(parent, queue)
+	failedUpdate.code = 5
+	const number = "123456789012"
+	numbered := func(name string) string { return strings.Replace(name, "projects/"+recProject, "projects/"+number, 1) }
+	hostPrefix := "//" + recordservice.ByProto(tasks).Host + "/"
+
+	for _, tc := range []struct {
+		name                string
+		forwarded, logged   []call
+		exit, optional      int
+		polls               int // checked when set
+		args                []string
+		missing, unexpected []callCount
+	}{
+		{name: "upsert logged on the location", forwarded: []call{update(queue)}, logged: []call{upsert(parent, queue)}},
+		{name: "upsert of a shortened queue name", forwarded: []call{update(longQueue)}, logged: []call{upsert(parent, longQueue)}},
+		{name: "create then update", forwarded: []call{update(queue), update(queue)}, logged: []call{upsert(parent, queue), update(queue)}},
+		{name: "upserts of two queues", forwarded: []call{update(queue), update(queueB)}, logged: []call{upsert(parent, queueB), upsert(parent, queue)}},
+		{name: "upsert with project numbers", forwarded: []call{update(queue)}, args: []string{"-project-number", number},
+			logged: []call{upsert(hostPrefix+numbered(parent), numbered(queue))}},
+		{name: "upsert with a project number only in the resource name", forwarded: []call{update(queue)}, args: []string{"-project-number", number},
+			logged: []call{upsert(hostPrefix+numbered(parent), queue)}},
+		{name: "one upsert entry for two calls", forwarded: []call{update(queue), update(queue)}, logged: []call{upsert(parent, queue)},
+			exit: 4, missing: []callCount{count(update(queue), 1)}},
+		{name: "update without an entry", forwarded: []call{update(queue)}, exit: 4, missing: []callCount{count(update(queue), 1)}},
+		{name: "upsert of another queue", forwarded: []call{update(queue)}, logged: []call{upsert(parent, queueB)},
+			exit: 1, missing: []callCount{count(update(queue), 1)}, unexpected: []callCount{count(update(queueB), 1)}},
+		{name: "extra upsert entry", forwarded: []call{update(queue)}, logged: []call{update(queue), upsert(parent, queue)},
+			exit: 1, unexpected: []callCount{count(update(queue), 1)}},
+		{name: "upsert with another code", forwarded: []call{update(queue)}, logged: []call{failedUpdate},
+			exit: 1, missing: []callCount{count(update(queue), 1)},
+			unexpected: []callCount{{callKey{"UpdateQueue", queue, "NOT_FOUND"}, 1}}},
+		{name: "surplus CreateQueue entry", forwarded: []call{update(queue)}, logged: []call{createQueue},
+			exit: 1, missing: []callCount{count(update(queue), 1)}, unexpected: []callCount{count(createQueue, 1)}},
+		{name: "location entry without a request", forwarded: []call{update(queue)}, logged: []call{update(parent)},
+			exit: 1, missing: []callCount{count(update(queue), 1)}, unexpected: []callCount{count(update(parent), 1)}},
+		{name: "request of another shape", forwarded: []call{update(queue)}, logged: []call{badRequest("text")},
+			exit: 1, missing: []callCount{count(update(queue), 1)}, unexpected: []callCount{count(update(parent), 1)}},
+		{name: "request queue of another shape", forwarded: []call{update(queue)}, logged: []call{badRequest(map[string]any{"queue": queue})},
+			exit: 1, missing: []callCount{count(update(queue), 1)}, unexpected: []callCount{count(update(parent), 1)}},
+		{name: "malformed request name", forwarded: []call{update(queue)}, logged: []call{upsert(parent, queue+"/tasks/t")},
+			exit: 1, missing: []callCount{count(update(queue), 1)}, unexpected: []callCount{count(update(parent), 1)}},
+		{name: "empty queue ID", forwarded: []call{update(queue)}, logged: []call{upsert(parent, parent+"/queues/")},
+			exit: 1, missing: []callCount{count(update(queue), 1)}, unexpected: []callCount{count(update(parent), 1)}},
+		{name: "request name in another location", forwarded: []call{update(queue)}, logged: []call{upsert(parent, otherParent+"/queues/"+recRun+"-a")},
+			exit: 1, missing: []callCount{count(update(queue), 1)}, unexpected: []callCount{count(update(parent), 1)}},
+
+		{name: "IAM NOT_FOUND unlogged", forwarded: []call{getIAM, getIAM, setIAM}, optional: 3, polls: 7},
+		{name: "IAM NOT_FOUND logged", forwarded: []call{getIAM, setIAM}, logged: []call{getIAM, setIAM}},
+		{name: "IAM NOT_FOUND logged but not forwarded", forwarded: []call{getIAM}, logged: []call{getIAM, setIAM},
+			exit: 1, unexpected: []callCount{count(setIAM, 1)}},
+		{name: "IAM OK unlogged", forwarded: []call{getIAMOK, setIAMOK}, exit: 4,
+			missing: []callCount{count(getIAMOK, 1), count(setIAMOK, 1)}},
+		{name: "Secret Manager IAM NOT_FOUND unlogged", forwarded: []call{secretGetIAM, secretSetIAM}, exit: 4,
+			missing: []callCount{count(secretGetIAM, 1), count(secretSetIAM, 1)}},
+		{name: "queue NOT_FOUND unlogged", forwarded: []call{getQueue, deleteQueue}, exit: 4,
+			missing: []callCount{count(deleteQueue, 1), count(getQueue, 1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var audit strings.Builder
+			for i, c := range tc.forwarded {
+				data, err := json.Marshal(map[string]any{
+					"seq": i + 1, "time": recStart, "decision": "forwarded", "service": c.service, "method": c.method,
+					"resources": []string{extpolicy.AuditResourceName(c.resource)}, "resource_sha256": []string{extpolicy.ResourceDigest(c.resource)},
+					"upstream_code": codes[c.code],
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				audit.Write(append(data, '\n'))
+			}
+			logs := []map[string]any{}
+			for i, c := range tc.logged {
+				log := entry(fmt.Sprint(i), c.method, c.resource, c.code)
+				payload := log["protoPayload"].(map[string]any)
+				payload["methodName"], payload["serviceName"] = c.service+"."+c.method, recordservice.ByProto(c.service).Host
+				if c.request != nil {
+					payload["request"] = c.request
+				}
+				logs = append(logs, log)
+			}
+			google := &fakeGoogle{t: t, logPages: func(int) [][]map[string]any { return [][]map[string]any{logs} },
+				tasksPages: map[string][]string{}}
+			args := append([]string{"-audit", reconcileFixture(t, "audit.jsonl", audit.String())}, tc.args...)
+			run := runReconcile(t, google, args...)
+			got := run.result
+			if run.code != tc.exit || run.err != nil || got.Matched != (tc.exit == 0) ||
+				tc.polls != 0 && (got.Polls != tc.polls || run.sleeps != tc.polls-1) ||
+				got.Expected != len(tc.forwarded) || got.Actual != len(tc.logged) || got.UnloggedOptional != tc.optional ||
+				!slices.Equal(got.MissingInCloudLogs, tc.missing) || !slices.Equal(got.UnexpectedInCloudLogs, tc.unexpected) {
+				t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, got)
+			}
+		})
+	}
+}
+
+func TestReconcileOutsideUpsertBeforeForwardedEntry(t *testing.T) {
+	parent := "projects/" + recProject + "/locations/example-region"
+	queue, outside := parent+"/queues/"+recRun+"-a", parent+"/queues/"+recRun+"-z"
+	audit := fmt.Sprintf(
+		`{"seq":1,"time":%q,"decision":"forwarded","service":%q,"method":"UpdateQueue","resources":[%q],"resource_sha256":[%q],"upstream_code":"OK"}`+"\n",
+		recStart.Format(time.RFC3339), recordservice.CloudTasks, queue, extpolicy.ResourceDigest(queue))
+	upsert := func(id, name string) map[string]any {
+		log := entry(id, "UpdateQueue", parent, 0)
+		payload := log["protoPayload"].(map[string]any)
+		payload["methodName"], payload["serviceName"] = recordservice.CloudTasks+".UpdateQueue", recordservice.ByProto(recordservice.CloudTasks).Host
+		payload["request"] = map[string]any{"queue": map[string]any{"name": name}}
+		return log
+	}
+	google := &fakeGoogle{t: t, tasksPages: map[string][]string{}, logPages: func(poll int) [][]map[string]any {
+		logs := []map[string]any{upsert("1", outside)}
+		if poll > 1 {
+			logs = append(logs, upsert("2", queue))
+		}
+		return [][]map[string]any{logs}
+	}}
+	run := runReconcile(t, google, "-audit", reconcileFixture(t, "audit.jsonl", audit))
+	want := []callCount{{callKey{"UpdateQueue", outside, "OK"}, 1}}
+	if run.code != 1 || run.err != nil || run.result.Outcome != "mismatch" || run.result.Matched ||
+		!slices.Equal(run.result.UnexpectedInCloudLogs, want) {
+		t.Fatalf("exit %d, err %v, result %+v", run.code, run.err, run.result)
+	}
+}

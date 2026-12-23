@@ -216,9 +216,21 @@ for the object layout.
 
 Google documents that `TestIamPermissions` on both services and Cloud Tasks
 `CreateTask` produce no Cloud Audit Logs entry. Calls the service rejects with `INVALID_ARGUMENT`
-or `ABORTED` were mostly absent from the logs (observed 2026-12-01 and 2026-12-02). Reconciliation accepts
+or `ABORTED` were mostly absent from the logs (observed 2026-12-01 and 2026-12-02).
+Cloud Tasks `GetIamPolicy` and `SetIamPolicy` calls that answered `NOT_FOUND`
+left no entry (observed 2026-12-24). Reconciliation accepts
 the absence of these entries and reports their number as `unlogged_optional`;
-an entry that is logged must still match a forwarded call. The gateway audit
+an entry that is logged must still match a forwarded call.
+
+Cloud Tasks logs `CreateQueue` on the location. It logs `UpdateQueue` on the
+queue, or on the location when the call creates the queue (observed
+2026-12-24). For an `UpdateQueue` entry on a location, reconciliation reads the
+queue from `protoPayload.request.queue.name`, applies the project number
+substitution to it, and compares that name like any other logged resource. If
+the name is absent, malformed, or in another location, the entry stays on the
+location and is reported as unexpected.
+
+The gateway audit
 shortens resource names to 200 bytes in `resources` and records the SHA-256
 of each full name in the parallel `resource_sha256` list. Reconciliation
 compares a logged resource name by the SHA-256 of the full name, after the
