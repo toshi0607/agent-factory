@@ -35,6 +35,7 @@ type method struct {
 	conditionFields                   map[string]bool
 	resources                         []resourceRule
 	conditions                        []expression
+	routing                           []routingParam
 }
 
 type expression struct {
@@ -88,6 +89,9 @@ func Load(p policy.Policy, files Resolver) (*Engine, error) {
 			}
 			m, err := loadMethod(md.Input(), spec.Methods[name], p.External.ResourcePatterns, conditionVars)
 			if err != nil {
+				return nil, fmt.Errorf("external service %q method %q: %w", service, name, err)
+			}
+			if m.routing, err = routingParams(md); err != nil {
 				return nil, fmt.Errorf("external service %q method %q: %w", service, name, err)
 			}
 			m.service, m.name, m.upstream = service, name, spec.Upstream

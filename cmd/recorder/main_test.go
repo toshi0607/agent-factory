@@ -118,6 +118,13 @@ func recorderRun(t *testing.T, ctx context.Context, g *fakeGateway, files map[st
 	options []grpc.DialOption, extra ...string,
 ) (report, int, string, []string) {
 	t.Helper()
+	return recorderRunStderr(t, ctx, io.Discard, g, files, isolated, options, extra...)
+}
+
+func recorderRunStderr(t *testing.T, ctx context.Context, stderr io.Writer, g *fakeGateway, files map[string]string, isolated bool,
+	options []grpc.DialOption, extra ...string,
+) (report, int, string, []string) {
+	t.Helper()
 	var mu sync.Mutex
 	var calls []string
 	listener := bufconn.Listen(1 << 20)
@@ -161,7 +168,7 @@ func recorderRun(t *testing.T, ctx context.Context, g *fakeGateway, files map[st
 	}
 	dial := grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) })
 	var stdout bytes.Buffer
-	exit := run(ctx, args, &stdout, io.Discard, check, "../../policy/google-cloud-emulator.yaml", append([]grpc.DialOption{dial}, options...)...)
+	exit := run(ctx, args, &stdout, stderr, check, "../../policy/google-cloud-emulator.yaml", append([]grpc.DialOption{dial}, options...)...)
 	var report report
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatal(err)
@@ -377,6 +384,40 @@ func TestRecorderSweep(t *testing.T) {
 				}
 				absent(t, out, "first")
 				absent(t, out, "second")
+			}
+		})
+	}
+}
+
+func TestRecorderNamesFailedSweep(t *testing.T) {
+	list := func(name string) func(*smpb.ListSecretsRequest) (*smpb.ListSecretsResponse, error) {
+		return func(*smpb.ListSecretsRequest) (*smpb.ListSecretsResponse, error) {
+			return &smpb.ListSecretsResponse{Secrets: []*smpb.Secret{{Name: name}}}, nil
+		}
+	}
+	leftover := testParent + "/secrets/" + testRun + "-leftover"
+	for _, tc := range []struct {
+		stage string
+		g     *fakeGateway
+	}{
+		{"sweep-list", &fakeGateway{list: func(*smpb.ListSecretsRequest) (*smpb.ListSecretsResponse, error) {
+			return nil, status.Error(codes.InvalidArgument, "bad "+testParent)
+		}}},
+		{"sweep-delete", &fakeGateway{list: list(leftover), delete: func(req *smpb.DeleteSecretRequest) (*emptypb.Empty, error) {
+			if req.Name == leftover {
+				return nil, status.Error(codes.PermissionDenied, "gateway refused: resource:name")
+			}
+			return new(emptypb.Empty), nil
+		}}},
+		{"sweep-verify", &fakeGateway{list: list(leftover)}},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			var stderr bytes.Buffer
+			files := map[string]string{"first": getScenario("first"), "second": getScenario("second")}
+			result, exit, _, _ := recorderRunStderr(t, t.Context(), &stderr, tc.g, files, true, nil)
+			want := "recorder: stopping: " + tc.stage + " failed in scenario secretmanager/first\nrecorder: run incomplete\n"
+			if exit != 1 || !result.Incomplete || stderr.String() != want {
+				t.Fatalf("exit %d, stderr %q, want %q", exit, stderr.String(), want)
 			}
 		})
 	}

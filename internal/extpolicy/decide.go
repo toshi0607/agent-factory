@@ -39,6 +39,7 @@ type Decision struct {
 	Resources                           []string // Resource names checked, in evaluation order.
 	ResourceSHA256                      []string // Hex SHA-256 of each full resource name, parallel to Resources.
 	Forward                             []byte   // Deterministic protobuf encoding, set only when allowed.
+	RoutingParams                       string   // Value for x-goog-request-params, set only when allowed.
 }
 
 const (
@@ -159,6 +160,7 @@ func (e *Engine) Decide(rt Runtime, fullMethod string, wire []byte) (d Decision)
 		return d.deny("decode", "request could not be encoded")
 	}
 	d.Allowed, d.RuleID, d.Forward = true, "", forward
+	d.RoutingParams = encodeRouting(m.routing, msg)
 	return d
 }
 

@@ -140,6 +140,11 @@ func newHarnessWithDenialLimit(t *testing.T, budget int, limit policy.DenialLimi
 			}},
 		}},
 	}}
+	return newPolicyHarness(t, p, runtime, reply)
+}
+
+func newPolicyHarness(t *testing.T, p policy.Policy, runtime extpolicy.Runtime, reply func(grpc.ServerStream, string) error) *harness {
+	t.Helper()
 	engine, err := extpolicy.Load(p, protoregistry.GlobalFiles)
 	if err != nil {
 		t.Fatal(err)
@@ -232,7 +237,7 @@ func upstreamTLS(t *testing.T) (credentials.TransportCredentials, credentials.Tr
 	}
 	now := time.Now()
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1), DNSNames: []string{upstreamDNS},
+		SerialNumber: big.NewInt(1), DNSNames: []string{upstreamDNS, "cloudtasks.googleapis.com"},
 		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
@@ -340,7 +345,10 @@ func TestForwardUsesPolicyBytesCredentialAndIntent(t *testing.T) {
 		!slices.Equal(md.Get(":authority"), []string{upstream}) {
 		t.Fatalf("unexpected upstream authorization or authority: %v", md)
 	}
-	for _, key := range []string{"x-goog-user-project", "x-goog-request-params", "custom-header", "grpc-timeout"} {
+	if got, want := md.Get("x-goog-request-params"), []string{"name=projects%2Frecording-test%2Fsecrets%2Fruntest-allowed"}; !slices.Equal(got, want) {
+		t.Errorf("routing header = %q, want %q", got, want)
+	}
+	for _, key := range []string{"x-goog-user-project", "custom-header", "grpc-timeout"} {
 		if len(md.Get(key)) != 0 {
 			t.Errorf("%s reached the upstream", key)
 		}

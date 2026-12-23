@@ -27,6 +27,7 @@ const (
 	maxPages         = 50
 	logPageSize      = 1000
 	resourcePageSize = 250
+	locationPageSize = 100 // Cloud Tasks answers INVALID_ARGUMENT to 200.
 )
 
 var allowedHosts = func() map[string]bool {
@@ -142,7 +143,7 @@ func (c *Client) ListResourceNames(ctx context.Context, service recordservice.Se
 	base := "https://" + service.Host + "/" + service.Version + "/"
 	parents := []string{root}
 	if service.Regional {
-		locations, err := c.listResources(ctx, base+root, "locations", "")
+		locations, err := c.listResources(ctx, base+root, "locations", "", locationPageSize)
 		if err != nil {
 			return nil, err
 		}
@@ -157,7 +158,7 @@ func (c *Client) ListResourceNames(ctx context.Context, service recordservice.Se
 	}
 	var names []string
 	for _, parent := range parents {
-		items, err := c.listResources(ctx, base+parent, service.Collection, filter)
+		items, err := c.listResources(ctx, base+parent, service.Collection, filter, resourcePageSize)
 		if err != nil {
 			return nil, err
 		}
@@ -173,9 +174,9 @@ type resourceItem struct {
 	LocationID string `json:"locationId"`
 }
 
-func (c *Client) listResources(ctx context.Context, parent, collection, filter string) ([]resourceItem, error) {
+func (c *Client) listResources(ctx context.Context, parent, collection, filter string, pageSize int) ([]resourceItem, error) {
 	operation := collection + ".list"
-	query := url.Values{"pageSize": {fmt.Sprint(resourcePageSize)}}
+	query := url.Values{"pageSize": {fmt.Sprint(pageSize)}}
 	if filter != "" {
 		query.Set("filter", filter)
 	}

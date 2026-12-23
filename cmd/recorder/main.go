@@ -131,7 +131,7 @@ func record(ctx context.Context, opts options, stderr io.Writer, policyFile stri
 		opts.vars.Run:        recording.ExampleRun,
 	}
 	r := recorder{
-		options: opts, categories: categories, modules: moduleVersions(),
+		options: opts, stderr: stderr, categories: categories, modules: moduleVersions(),
 		result: newReport(calls), identifiers: identifiers, redactor: recording.NewRedactor(identifiers),
 	}
 	scenarios, violations, err := scenario.Load(opts.scenarios)

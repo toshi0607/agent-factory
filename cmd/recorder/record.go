@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -57,6 +58,7 @@ const (
 
 type recorder struct {
 	options
+	stderr     io.Writer
 	conn       *grpc.ClientConn
 	categories map[string]string
 	reserved   map[string]int
@@ -156,15 +158,20 @@ func (r *recorder) runScenario(ctx context.Context, s scenario.Scenario, writer 
 		}
 	}
 	service := s.Service()
+	sweepFailed := false
 	for _, parent := range s.SweepParents(r.vars.Project) {
 		detach()
-		swept := r.sweepParent(active, s.Name, service, parent)
-		if !swept && active == ctx && ctx.Err() != nil {
+		stage := r.sweepParent(active, s.Name, service, parent)
+		if stage != "" && active == ctx && ctx.Err() != nil {
 			// Repeat only the sweep that was interrupted.
 			detach()
-			swept = r.sweepParent(active, s.Name, service, parent)
+			stage = r.sweepParent(active, s.Name, service, parent)
 		}
-		if !swept {
+		if stage != "" {
+			if !sweepFailed {
+				fmt.Fprintf(r.stderr, "recorder: stopping: %s failed in scenario %s\n", stage, r.safe(s.Name))
+			}
+			sweepFailed = true
 			r.stop()
 		}
 	}
@@ -347,12 +354,14 @@ func (r *recorder) safe(value string) string {
 	return value
 }
 
-func (r *recorder) sweepParent(ctx context.Context, name string, service recordservice.Service, parent string) bool {
+// sweepParent deletes the run's resources under parent until a list shows none
+// left. It returns the stage that failed, or an empty string.
+func (r *recorder) sweepParent(ctx context.Context, name string, service recordservice.Service, parent string) string {
 	listRPC, deleteRPC := service.RPC(service.List), service.RPC(service.Delete)
 	list, listErr := scenario.Method(listRPC)
 	del, deleteErr := scenario.Method(deleteRPC)
 	if listErr != nil || deleteErr != nil {
-		return false
+		return "sweep-list"
 	}
 	prefix := r.vars.Run + "-"
 	request := scenario.Step{RPC: listRPC, Request: map[string]any{
@@ -362,12 +371,12 @@ func (r *recorder) sweepParent(ctx context.Context, name string, service records
 	for range 5 {
 		req, err := request.Resolve(r.vars, nil)
 		if err != nil {
-			return false
+			return "sweep-list"
 		}
 		res := dynamicpb.NewMessage(list.Output())
 		_, err = r.invoke(ctx, listRPC, req, res)
 		if r.refused(name, "sweep-list", err) || err != nil {
-			return false
+			return "sweep-list"
 		}
 		fields := res.Descriptor().Fields()
 		resources := res.Get(fields.ByName(protoreflect.Name(service.Collection))).List()
@@ -378,19 +387,19 @@ func (r *recorder) sweepParent(ctx context.Context, name string, service records
 			// The service can return canonical names containing a project number.
 			path := cmp.Or(service.ResourceID(fullName, parent), service.ResourceID(fullName, numericParent))
 			if path == "" {
-				return false
+				return "sweep-list"
 			}
 			if !strings.HasPrefix(path, prefix) {
 				if service.SubstringFilter {
 					continue
 				}
-				return false
+				return "sweep-list"
 			}
 			deleteRequest := dynamicpb.NewMessage(del.Input())
 			deleteRequest.Set(del.Input().Fields().ByName("name"), protoreflect.ValueOfString(parent+"/"+service.Collection+"/"+path))
 			_, err := r.invoke(ctx, deleteRPC, deleteRequest, dynamicpb.NewMessage(del.Output()))
 			if r.refused(name, "sweep-delete", err) {
-				return false
+				return "sweep-delete"
 			}
 			if err == nil {
 				r.result.Swept++
@@ -404,11 +413,11 @@ func (r *recorder) sweepParent(ctx context.Context, name string, service records
 		}
 		next := res.Get(fields.ByName("next_page_token")).String()
 		if next == "" {
-			return true
+			return ""
 		}
 		request.Request["page_token"] = next
 	}
-	return false
+	return "sweep-verify"
 }
 
 type redactedWriter struct {

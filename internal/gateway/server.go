@@ -255,6 +255,11 @@ func (s *Server) handle(_ any, stream grpc.ServerStream) error {
 		return s.refuse(ctx, rec, start, body, codes.PermissionDenied, "audit")
 	}
 
+	// Regional APIs answer INVALID_ARGUMENT without the routing header that
+	// Google's clients derive from the request.
+	if decision.RoutingParams != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, "x-goog-request-params", decision.RoutingParams)
+	}
 	var response []byte
 	err = conn.Invoke(ctx, fullMethod, decision.Forward, &response, grpc.PerRPCCredentials(bearerToken(token)))
 	rec.Decision = forwarded
