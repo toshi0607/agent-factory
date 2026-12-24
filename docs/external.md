@@ -218,7 +218,9 @@ Google documents that `TestIamPermissions` on both services and Cloud Tasks
 `CreateTask` produce no Cloud Audit Logs entry. Calls the service rejects with `INVALID_ARGUMENT`
 or `ABORTED` were mostly absent from the logs (observed 2026-12-01 and 2026-12-02).
 Cloud Tasks `GetIamPolicy` and `SetIamPolicy` calls that answered `NOT_FOUND`
-left no entry (observed 2026-12-24). Reconciliation accepts
+left no entry (observed 2026-12-24). A Cloud Tasks call that answered
+`PERMISSION_DENIED` left none either (one call, observed 2026-12-24), and the
+rule assumes the same for every Cloud Tasks method. Reconciliation accepts
 the absence of these entries and reports their number as `unlogged_optional`;
 an entry that is logged must still match a forwarded call.
 

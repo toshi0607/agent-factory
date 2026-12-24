@@ -532,12 +532,15 @@ func missingCalls(expected, actual map[callIdentity]int) ([]callCount, int) {
 // TestIamPermissions and CreateTask (documented as unlogged), calls the service
 // rejected with INVALID_ARGUMENT or ABORTED (observed 2026-12-01 and 2026-12-02:
 // most such calls were not logged), and Cloud Tasks GetIamPolicy and SetIamPolicy
-// with NOT_FOUND (observed 2026-12-24: none was logged). When such a call is
-// logged, it must still match a forwarded call.
+// with NOT_FOUND (observed 2026-12-24: none was logged), and Cloud Tasks calls
+// rejected with PERMISSION_DENIED (observed 2026-12-24: one was not logged; assumed for every method).
+// When such a call is logged, it must still match a forwarded call.
 func mayBeUnlogged(call callIdentity) bool {
 	switch {
 	case call.Method == "TestIamPermissions", call.Method == "CreateTask",
 		call.Code == "INVALID_ARGUMENT", call.Code == "ABORTED":
+		return true
+	case call.service == recordservice.CloudTasks && call.Code == "PERMISSION_DENIED":
 		return true
 	case call.Method == "GetIamPolicy", call.Method == "SetIamPolicy":
 		return call.service == recordservice.CloudTasks && call.Code == "NOT_FOUND"

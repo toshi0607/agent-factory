@@ -884,7 +884,7 @@ func TestReconcileCloudTasksObservedLogging(t *testing.T) {
 		code                      int
 		request                   any // protoPayload.request of a logged entry
 	}
-	codes := map[int]string{0: "OK", 5: "NOT_FOUND"}
+	codes := map[int]string{0: "OK", 5: "NOT_FOUND", 7: "PERMISSION_DENIED"}
 	update := func(resource string) call { return call{tasks, "UpdateQueue", resource, 0, nil} }
 	// upsert is the entry of an UpdateQueue that created the queue called name.
 	upsert := func(location, name string) call {
@@ -899,6 +899,7 @@ func TestReconcileCloudTasksObservedLogging(t *testing.T) {
 	getIAMOK, setIAMOK := call{tasks, "GetIamPolicy", queue, 0, nil}, call{tasks, "SetIamPolicy", queue, 0, nil}
 	secretGetIAM, secretSetIAM := call{secrets, "GetIamPolicy", secretName("a"), 5, nil}, call{secrets, "SetIamPolicy", secretName("a"), 5, nil}
 	getQueue, deleteQueue := call{tasks, "GetQueue", queue, 5, nil}, call{tasks, "DeleteQueue", queue, 5, nil}
+	deniedIAM, secretDenied := call{tasks, "GetIamPolicy", queue, 7, nil}, call{secrets, "GetIamPolicy", secretName("a"), 7, nil}
 	createQueue := call{tasks, "CreateQueue", parent, 0, map[string]any{"parent": parent, "queue": map[string]any{"name": queue}}}
 	failedUpdate := upsert(parent, queue)
 	failedUpdate.code = 5
@@ -955,6 +956,13 @@ func TestReconcileCloudTasksObservedLogging(t *testing.T) {
 			missing: []callCount{count(getIAMOK, 1), count(setIAMOK, 1)}},
 		{name: "Secret Manager IAM NOT_FOUND unlogged", forwarded: []call{secretGetIAM, secretSetIAM}, exit: 4,
 			missing: []callCount{count(secretGetIAM, 1), count(secretSetIAM, 1)}},
+		{name: "PERMISSION_DENIED unlogged", forwarded: []call{deniedIAM}, optional: 1, polls: 7},
+		{name: "PERMISSION_DENIED unlogged on another method", forwarded: []call{{tasks, "GetQueue", queue, 7, nil}}, optional: 1, polls: 7},
+		{name: "PERMISSION_DENIED logged", forwarded: []call{deniedIAM}, logged: []call{deniedIAM}},
+		{name: "PERMISSION_DENIED logged but not forwarded", forwarded: []call{getIAMOK}, logged: []call{getIAMOK, deniedIAM},
+			exit: 1, unexpected: []callCount{count(deniedIAM, 1)}},
+		{name: "Secret Manager PERMISSION_DENIED unlogged", forwarded: []call{secretDenied}, exit: 4,
+			missing: []callCount{count(secretDenied, 1)}},
 		{name: "queue NOT_FOUND unlogged", forwarded: []call{getQueue, deleteQueue}, exit: 4,
 			missing: []callCount{count(deleteQueue, 1), count(getQueue, 1)}},
 	} {
